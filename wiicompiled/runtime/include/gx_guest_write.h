@@ -8,6 +8,7 @@
 
 #include "memory.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -208,6 +209,51 @@ inline void NotifyWrite(uint32_t addr, uint32_t size) noexcept {
     const size_t lastFine = static_cast<size_t>((clampedEnd - 1) >> kFineGranuleShift);
     for (size_t granule = firstFine; granule <= lastFine; ++granule) {
         g_fineGenerations[granule].fetch_add(1u, std::memory_order_release);
+    }
+}
+
+// Rollback restores rewrite guest memory without notifications: memory goes back to a snapshot, so a range written
+// (and notified) since the snapshot holds its older bytes again under the newer generation. The restore notes what it
+// wrote (NoteRestoredRange, from its copy workers) and then bumps the fine counters of those pages once
+// (BumpRestoredPages), so the display-list scan cache - whose hits may stand in for the bytes themselves: Aurora keeps
+// a hit's list by reference - and the deferred draw's list mirror take a new digest of what the restore wrote. No dirty
+// mark (the restore's contract) and no coarse counter (their consumers, texture caches, are left as they were). Only
+// tracked pages: no consumer has taken a generation anywhere else.
+inline std::array<std::atomic<uint64_t>, (kTrackedPageCount + 63) / 64> g_restoredPages{};
+
+// [addr, addr + size) (any alias) was rewritten by a restore. Any thread; a load per page once noted.
+inline void NoteRestoredRange(uint32_t addr, uint32_t size) noexcept {
+    if (size == 0) {
+        return;
+    }
+    const uint64_t start = static_cast<uint64_t>(CanonicalizeGxMainRamAddress(addr));
+    if (start >= kTrackedSpan) {
+        return;
+    }
+    const uint64_t end = std::min<uint64_t>(start + size, kTrackedSpan);
+    for (uint64_t page = start >> kTrackedPageShift; page <= (end - 1) >> kTrackedPageShift; ++page) {
+        const uint64_t bit = uint64_t{1} << (page & 63);
+        if ((g_trackedPages[page >> 6].load(std::memory_order_relaxed) & bit) != 0 &&
+            (g_restoredPages[page >> 6].load(std::memory_order_relaxed) & bit) == 0) {
+            g_restoredPages[page >> 6].fetch_or(bit, std::memory_order_relaxed);
+        }
+    }
+}
+
+// After the restore's copies (its workers joined): one bump per noted page, and the notes cleared.
+inline void BumpRestoredPages() noexcept {
+    static_assert(kFineGranuleShift == kTrackedPageShift, "one tracked page per fine granule");
+    for (size_t w = 0; w < g_restoredPages.size(); ++w) {
+        uint64_t bits = g_restoredPages[w].load(std::memory_order_relaxed);
+        if (bits == 0) {
+            continue;
+        }
+        g_restoredPages[w].store(0, std::memory_order_relaxed);
+        while (bits != 0) {
+            const size_t page = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+            bits &= bits - 1;
+            g_fineGenerations[page].fetch_add(1u, std::memory_order_release);
+        }
     }
 }
 
