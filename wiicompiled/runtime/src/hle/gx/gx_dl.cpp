@@ -1,5 +1,7 @@
 extern "C" void aurora_spm_vtx_state(uint8_t* desc26, uint8_t* fmt8x26x3);
 extern "C" void GXCallDisplayListCompiled(const void* data, uint32_t nbytes, uint64_t digest);  // GXDispList.cpp
+extern "C" void GXCallDisplayListStored(const void* data, uint32_t nbytes, uint32_t* id);        // GXDispList.cpp
+extern "C" void GXClearStoredDisplayLists();                                                    // GXDispList.cpp
 extern "C" void aurora_gx_sync();  // aurora.cpp: wait for Aurora's GX thread (no-op when it is off)
 #include "gx_internal.h"
 #include "runtime_log.h"
@@ -542,6 +544,14 @@ struct DlScanCacheRecord {
     DlScanCacheEntry result{};
     std::vector<DlCpWrite> cpWrites{};
     std::vector<uint8_t> flattened{};
+    // The GX thread's id for the one stream a hit on this record hands Aurora (GXCallDisplayListStored), lists with
+    // draws only: the list's own bytes, or `flattened`. The flattened stream is fixed once stored; the list's bytes
+    // are the ones the digest was taken from on a hit, by the write generations (rollback restores bump them too,
+    // gx_guest_write.h BumpRestoredPages) or a new digest - the same trust a hit already puts in the recorded CP
+    // writes, index ranges and flattened copy. So the stream equals the bytes first sent under this id. 0: none yet;
+    // a replaced record starts again at 0. Set on the first hit (misses keep plain copies). Register-only lists stay
+    // copies (see their call).
+    mutable uint32_t storedListId = 0;
 };
 
 // A direct-mapped front for the map, by the same key: a hit reads this table's slot and the record's first line,
@@ -684,6 +694,7 @@ static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layout
         s_cache.entries.clear();
         s_cache.ClearFront();
         s_cache.storedCommandBytes = 0;
+        GXClearStoredDisplayLists();  // the records' ids went with them: drop what they named, in stream order
         replacing = false;
         replacedBytes = 0;
     }
@@ -1572,6 +1583,10 @@ extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes) {
             }
             EnsureAuroraFrameActive();
             GXMarkFrameWork();
+            // Always copied, never by reference (GXCallDisplayListStored): register-only lists include material
+            // TEV color lists the game animates with plain stores and no data-cache flush, so a hit (write
+            // generations) does not mean their bytes are unchanged. Only mayContainDraw is taken from such a
+            // record, and it stays right.
             GXCallDisplayList(list, nbytes);
             // The republish is required even for register-only lists (verified by
             // experiment: dropping it corrupts in-race geometry decode). It is
@@ -1702,7 +1717,11 @@ extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes) {
                 HZ_DL_MARK(hzAurora);
                 EnsureAuroraFrameActive();
                 GXMarkFrameWork();
-                GXCallDisplayList(auroraStream, auroraStreamBytes);
+                // A hit's stream is its record's (the list, or the record's flattened copy): sent by reference.
+                if (cached != nullptr)
+                    GXCallDisplayListStored(auroraStream, auroraStreamBytes, &cached->storedListId);
+                else
+                    GXCallDisplayList(auroraStream, auroraStreamBytes);
                 HZ_DL_SPAN(kHzDlAuroraTicks, hzAurora);
                 // No flip back to GX_DIRECT here
                 HZ_DL_MARK(hzSync);
@@ -1732,6 +1751,8 @@ extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes) {
                 // by the list's content digest (GXCallDisplayListCompiled falls back to decoding the bytes).
                 if (g3dn::g_nativeDraw && probe.digestValid)
                     GXCallDisplayListCompiled(list, nbytes, probe.contentDigest);
+                else if (cached != nullptr)
+                    GXCallDisplayListStored(list, nbytes, &cached->storedListId);
                 else
                     GXCallDisplayList(list, nbytes);
                 HZ_DL_SPAN(kHzDlAuroraTicks, hzAurora);
