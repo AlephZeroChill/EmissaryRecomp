@@ -474,14 +474,18 @@ void Shutdown() {
 
 void RunLoop(CpuContext* ctx, Pass pass) {
     CtxScope scope(ctx);
-    // In a match, the controllers again for the frame that starts here: the retrace latched them about 3 ms ago (the
-    // game's other threads run between it and the loop top), and Dolphin's loop top takes its newest SI poll, about
-    // 1 ms old. BRAWL_LOOPTOP_READ=0: the retrace's read, as before (docs/design/brawl-online-core.md §10.6).
+    // The controllers again for the frame that starts here: the retrace latched them about 3 ms ago (the game's other
+    // threads run between it and the loop top), and Dolphin's loop top takes its newest SI poll, about 1 ms old. Every
+    // live frame, offline too: outside a match nothing else refreshes SDL's controllers between the present (where
+    // aurora pumps its events) and the retrace, so an offline frame played the GameCube adapter as it was ~12 ms
+    // before (Sarah's board: offline Versus on the TV "there was so much delay", Dolphin after it fine). Not in a
+    // rollback's re-run (it replays the inputs it had) or a load wait. BRAWL_LOOPTOP_READ=0: the retrace's read, as
+    // before (docs/design/brawl-online-core.md §10.6).
     static const bool loopTopRead = [] {
         const char* env = std::getenv("BRAWL_LOOPTOP_READ");
         return env == nullptr || env[0] != '0';
     }();
-    if (loopTopRead && DetClock::MatchPacing()) FrameInput::Relatch();
+    if (loopTopRead && DetClock::LiveFrame()) FrameInput::Relatch();
     for (;;) {
         uint32_t call = 0;
         switch (B::CoreLoopTop(&call)) {

@@ -32,7 +32,7 @@ bool Active();
 // Latches the channels for the frame that starts at this retrace.
 void Latch(uint32_t retraceCount);
 // The GameCube ports read again now, as a look (no harness poll, no Wii Remotes), into the latched frame: at the game's
-// loop top in a match, so the frame's input is the controller as the frame starts, not as it was at the retrace.
+// loop top of each live frame, so the frame's input is the controller as the frame starts, not as it was at the retrace.
 void Relatch();
 const Remote& Get(uint32_t chan);
 

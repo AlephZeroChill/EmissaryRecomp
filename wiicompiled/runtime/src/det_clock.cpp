@@ -377,6 +377,8 @@ void SetPresentPacing(bool on, LeadFn lead) noexcept {
 
 bool MatchPacing() noexcept { return g_presentPacing && !g_resimulating && !g_loadWait; }
 
+bool LiveFrame() noexcept { return !g_resimulating && !g_loadWait; }
+
 PacingStats Stats() noexcept { return g_stats; }
 
 Clock::time_point NowTimePoint() noexcept {
