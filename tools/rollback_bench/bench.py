@@ -53,7 +53,8 @@ DEFAULT_BRAWLONLINE = ROOT.parent / "brawlonline.net"
 BRAWL_ONLINE_NETPLAY = Path.home() / ".config/Brawl Online/netplay"  # a Brawl Online install's netplay folder
 RECOMP_TOML = (
     "video.resolution_multiplier=1.0;video.frame_interpolation_fps=0;video.vsync=false;video.msaa=1;"
-    "video.window_width=1280;video.window_height=720"
+    "video.window_width=1280;video.window_height=720;"
+    "controller.rumble=false"  # a replay's rumble must not reach a controller plugged into the PC
 )
 
 
