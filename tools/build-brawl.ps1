@@ -1,14 +1,16 @@
 # Windows release build of Super Smash Bros. Brawl: build.cmake (the same build as on Linux) with the release's
 # pinned llvm-mingw toolchain, the engine as a DLL started by a small loader exe, and the C++/WinRT headers for the
 # media-session monitor. The result is copied to Play\, which tools\package-brawl.ps1 packages.
-#   powershell -ExecutionPolicy Bypass -File tools\build-brawl.ps1 [-Game <extracted disc>] [-Jobs N] [-OldCpu]
+#   powershell -ExecutionPolicy Bypass -File tools\build-brawl.ps1 [-Disc <image> | -Game <extracted disc>] [-Jobs N] [-OldCpu]
 #       [-BrawlOnline lock|off|<brawlonline.net checkout>] [-ReleaseVersion v0.7.0] [-NoPlay]
-# Extract the disc first (extract.cmake, see README.md); -Game defaults to Disc\DATA, like build.cmake.
+# -Disc builds from a disc image (only its code is extracted, into the build folder); without it the build reads the
+# extracted disc in -Game, default Disc\DATA, like build.cmake.
 # -BrawlOnline: Brawl Online's online core, linked in-process (default: lock, the commit brawl_online.lock pins; off:
 # the standalone game). -NoPlay leaves Play\ alone (tools\release.py packages straight from the build folder).
 [CmdletBinding()]
 param(
     [string]$Game,
+    [string]$Disc,
     [int]$Jobs = 0,
     # The engine for processors without AVX2/FMA (x86-64-v2): engine_usa_v2.dll, built in build\release-v2\; the
     # loader picks it on such a CPU.
@@ -43,7 +45,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $cppWinRt 'winrt\base.h'))) {
 $env:PATH = "$toolchain\llvm-mingw\bin;$toolchain\CMake\bin;$toolchain\Ninja;$env:PATH"
 
 $release = "-DMKW_ENGINE_MODULE=ON;-DMKW_ENGINE_MODULE_NAME=$module;-DMKW_CPPWINRT_INCLUDE_DIR=$($cppWinRt.Replace('\', '/'))"
-$extra = @(if ($OldCpu) { '-DMKW_HOST_ISA=v2' }) + @(if ($Game) { "-DGAME=$Game" }) +
+$extra = @(if ($OldCpu) { '-DMKW_HOST_ISA=v2' }) + @(if ($Game) { "-DGAME=$Game" }) + @(if ($Disc) { "-DDISC=$Disc" }) +
     @("-DBRAWL_ONLINE=$BrawlOnline", "-DRELEASE_VERSION=$ReleaseVersion")
 & cmake "-DBUILD_DIR=$build" "-DJOBS=$Jobs" "-DNATIVE_ARGS=$release" @extra -P (Join-Path $root 'build.cmake')
 if ($LASTEXITCODE -ne 0) { throw "build.cmake failed with exit code $LASTEXITCODE." }

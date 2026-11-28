@@ -45,6 +45,8 @@ wiicompiled/buildtools/artifacts/
 launcher/linux/bin/
 launcher/linux/obj/
 launcher/linux/publish/
+launcher/tests/bin/
+launcher/tests/obj/
 
 # The matchmaking Worker's local tooling
 /server/worker/node_modules/

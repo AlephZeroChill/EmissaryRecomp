@@ -1,6 +1,7 @@
 #include "netplay/game_layout.h"
 
 #include "display_settings.h"
+#include "dvd_root.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 
@@ -69,6 +70,13 @@ bool ReadDiscFile(const std::string& dvdPath, std::vector<uint8_t>& out) {
     std::string relative = dvdPath;
     while (!relative.empty() && relative.front() == '/') {
         relative.erase(relative.begin());
+    }
+    if (DvdRoot::IsImage(root)) {
+        if (!DvdRoot::ReadImageFile(root, "files/" + relative, out)) {
+            RT_LOGF(RT_TAG_RUNTIME, "netplay ui: %s is not in the game image\n", dvdPath.c_str());
+            return false;
+        }
+        return !out.empty();
     }
     std::ifstream in(root / "files" / std::filesystem::u8path(relative), std::ios::binary);
     if (!in) {

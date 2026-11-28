@@ -137,7 +137,8 @@ if(MKW_JIT)
     # src/jit is part of SOURCES (CMakeLists.txt); every product takes its objects from this library.
     target_include_directories(mkw_runtime_common SYSTEM PRIVATE "${MKW_JIT_XBYAK_DIR}")
 endif()
-target_link_libraries(mkw_runtime_common PRIVATE mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls mkw::fatfs)
+target_link_libraries(mkw_runtime_common PRIVATE mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls mkw::fatfs
+    mkw::disc)
 # Save states compress their snapshots with zstd (aurora's pipeline cache brings it in).
 if(TARGET libzstd_static)
     target_link_libraries(mkw_runtime_common PRIVATE libzstd_static)
@@ -297,7 +298,7 @@ function(mkw_configure_product target)
     # include the same fat translated headers; bound them by the same pool.
     mkw_bound_translated_compiles(${target})
     target_link_libraries(${target} PRIVATE
-        mkw_platform mkw_base_shared mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls mkw::fatfs)
+        mkw_platform mkw_base_shared mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls mkw::fatfs mkw::disc)
 
     target_link_libraries(${target} PRIVATE
         aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx)

@@ -254,8 +254,8 @@ inline void EnsureConfigFile() {
     // Brawl Recompiled defaults: borderless 1080p (2.25 x 480 lines; 4.5 = 4K, 0 = the screen's own size), the
     // game's own 16:9 mode, HD textures on. Frame interpolation stays off until it is verified on Brawl.
     output << "# Brawl Recompiled user configuration\n"
-              "# paths.dvd_root is your Super Smash Bros. Brawl (USA, RSBE01) extracted to a DATA folder; the\n"
-              "# launcher's Game disc page fills it in from a .iso/.ciso/.wbfs.\n\n"
+              "# paths.dvd_root is your Super Smash Bros. Brawl (USA, RSBE01) extracted to a DATA folder, or the\n"
+              "# disc image itself (.iso, .ciso, .wbfs, .gcz, .wia, .rvz); the launcher's Game disc page fills it in.\n\n"
               "[video]\n"
               "widescreen = true\n"
               "force_16_9 = false\n"
@@ -302,6 +302,7 @@ inline void EnsureConfigFile() {
               "# client_id = \"123456789012345678\"\n\n"
               "[paths]\n"
               "# dvd_root = \"D:\\\\Games\\\\SuperSmashBrosBrawl\\\\DATA\"\n"
+              "# dvd_root = \"D:\\\\Games\\\\SuperSmashBrosBrawl.rvz\"\n"
               "# nand_root = \"D:\\\\WiiNand\"\n"
               "# overlay_roots = [\"D:\\\\BrawlMods\"]\n";
 }

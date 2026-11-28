@@ -40,6 +40,7 @@
 #include <io.h>
 #include <crtdbg.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <mmsystem.h>
 #include <dbghelp.h>
 #else
@@ -77,7 +78,9 @@ extern "C" int HorizonDisplaySize(unsigned* width, unsigned* height);  // platfo
 extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint32_t* height);
 #include "frame_input.h"
 #include "det_clock.h"
+#include "dvd_root.h"
 #include "game_folder.h"
+#include "nand_path.h"
 #include "abi_bridge.h"
 #include "guest_flat_memory.h"
 #include "fault_report.h"
@@ -1333,6 +1336,35 @@ int RuntimeMain(int argc, char** argv) {
     // Must run before the transcript duplicates stdout/stderr: it decides what
     // those descriptors are mirrored to now that the products are GUI-subsystem.
     AttachParentConsoleForDiagnostics();
+#if !defined(__SWITCH__)
+    // A launcher asking whether the runtime reads a disc image (dvd_root.h): nothing else runs, nothing is written.
+    if (argc == 3 && std::strcmp(argv[1], "--probe-disc") == 0) {
+#if defined(_WIN32)
+        // argv is in the ANSI code page; the image's name may not be.
+        int wideCount = 0;
+        LPWSTR* wide = ::CommandLineToArgvW(::GetCommandLineW(), &wideCount);
+        const std::filesystem::path image =
+            wide && wideCount >= 3 ? std::filesystem::path(wide[wideCount - 1]) : RuntimeConfigFile::PathFromUtf8(argv[2]);
+        if (wide) {
+            ::LocalFree(wide);
+        }
+#else
+        const std::filesystem::path image = RuntimeConfigFile::PathFromUtf8(argv[2]);
+#endif
+        return DvdRoot::Probe(image);
+    }
+    // A launcher asking where this game's saves are, to import one there: the configured nand_root, or the
+    // managed NAND for dvd_root (save_key.h), whose records it writes as starting the game would. Prints one line,
+    // "save-dir: <path>" (UTF-8).
+    if (argc == 2 && std::strcmp(argv[1], "--save-dir") == 0) {
+        const std::string configured = RuntimeConfigFile::NandRoot();
+        const std::filesystem::path nand = configured.empty() ? RuntimeNandPath::ManagedNandRootPath()
+                                                              : RuntimeNandPath::ResolveConfiguredPath(configured);
+        std::printf("save-dir: %s\n", RuntimeConfigFile::PathToUtf8(nand).c_str());
+        std::fflush(stdout);
+        return 0;
+    }
+#endif
 #if defined(_WIN32)
     ConfigureWindowsFatalDialogBehavior();
     SetUnhandledExceptionFilter(UnhandledSehFilter);
@@ -1376,7 +1408,7 @@ int RuntimeMain(int argc, char** argv) {
     try {
 #if !defined(__SWITCH__)  // Horizon's homebrew loader supplies argv itself; none of it comes from a player
         if (argc != 1) {
-            throw std::invalid_argument("The game runtime does not accept command-line options; use Config.toml through the installed host.");
+            throw std::invalid_argument("The game runtime does not accept command-line options (other than --probe-disc <image> and --save-dir); use Config.toml through the installed host.");
         }
 #endif
         RuntimeConfigFile::LogLoadedConfig();

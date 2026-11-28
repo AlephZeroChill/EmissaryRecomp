@@ -1,7 +1,9 @@
 #pragma once
 
 #include "runtime_config.h"
+#include "dvd_root.h"
 #include "nand_settings.h"
+#include "save_key.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
 
@@ -57,77 +59,31 @@ inline std::filesystem::path ResolveConfiguredPath(const std::string& value) {
     return RuntimeConfigFile::ResolveRelativeToConfig(value);
 }
 
-// NSMBW: which game folder this is, as a fingerprint of its files (relative path and size of each),
-// so a mod of the game (New Super Mario Bros. Wii 2 - The Next Levels...) is told apart from the
-// original. Empty when there is no readable game folder.
-inline std::string GameSaveKey() {
-    const std::filesystem::path root = RuntimeConfigFile::ResolvedDvdRoot();
-    std::error_code ec;
-    if (root.empty() || !std::filesystem::is_directory(root, ec)) {
-        return {};
-    }
-    std::vector<std::pair<std::string, uint64_t>> files;
-    for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code fileError;
-        if (it->is_regular_file(fileError)) {
-            // Lexical: the iterator's paths are under root as written, and relative() would stat every
-            // component of both paths for each of the disc's thousands of files.
-            const auto relative = it->path().lexically_relative(root).generic_u8string();
-            files.emplace_back(std::string(relative.begin(), relative.end()), it->file_size(fileError));
-        }
-    }
-    if (files.empty()) {
-        return {};
-    }
-    std::sort(files.begin(), files.end());
-    uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&hash](const void* data, size_t size) {
-        for (size_t i = 0; i < size; ++i) {
-            hash = (hash ^ static_cast<const uint8_t*>(data)[i]) * 1099511628211ull;
-        }
+// The saves of the game at dvd_root (save_key.h has the rules).
+inline SaveKey::Keys GameSaveKeys(const std::filesystem::path& root) {
+    static constexpr SaveKey::ImageAccess kImages{
+        DvdRoot::IsImage,
+        DvdRoot::ListImageFiles,
+        [](const std::filesystem::path& image, std::string& gameId) {
+            std::vector<uint8_t> boot;
+            if (!DvdRoot::ReadImageFile(image, "sys/boot.bin", boot) || boot.size() < 6) {
+                return false;
+            }
+            gameId.assign(boot.begin(), boot.begin() + 6);
+            return true;
+        },
     };
-    for (const auto& [name, size] : files) {
-        mix(name.data(), name.size());
-        mix(&size, sizeof(size));
-    }
-    char text[17];
-    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
-    return text;
+    return SaveKey::OfRoot(root, &kImages);
 }
 
-// The saves: NAND in the user data folder belongs to the first game played with it (its key in
-// NAND/.game); every other game gets Saves/<key>/NAND, so the original and a mod don't share files.
 inline std::filesystem::path ManagedNandRootPath() {
     static const std::filesystem::path path = [] {
-        const std::filesystem::path shared = RuntimeConfigFile::ApplicationDataDirectory() / "NAND";
-        const std::string key = GameSaveKey();
-        if (key.empty()) {
-            return shared;
-        }
-        const std::filesystem::path owner = shared / ".game";
-        std::string ownerKey;
-        {
-            std::ifstream in(owner);
-            std::getline(in, ownerKey);
-        }
-        // .game written on Windows ends its lines with CR LF (a text-mode stream): on Linux the CR
-        // would make the same game's key differ, and its saves would go to an empty Saves/<key>/NAND.
-        while (!ownerKey.empty() && std::isspace(static_cast<unsigned char>(ownerKey.back()))) {
-            ownerKey.pop_back();
-        }
-        if (ownerKey.empty()) {
-            std::error_code ec;
-            std::filesystem::create_directories(shared, ec);
-            std::ofstream out(owner, std::ios::trunc);
-            out << key << "\n" << RuntimeConfigFile::PathToUtf8(RuntimeConfigFile::ResolvedDvdRoot()) << "\n";
-            return shared;
-        }
-        if (ownerKey == key) {
-            return shared;
-        }
-        const std::filesystem::path own = RuntimeConfigFile::ApplicationDataDirectory() / "Saves" / key / "NAND";
-        RT_LOGF(RT_TAG_NAND, "this game's saves: %s\n", RuntimeConfigFile::PathToUtf8(own).c_str());
-        return own;
+        const std::filesystem::path root = RuntimeConfigFile::ResolvedDvdRoot();
+        const SaveKey::Choice choice = SaveKey::Choose(RuntimeConfigFile::ApplicationDataDirectory(),
+                                                       GameSaveKeys(root), root, GameSaveKeys);
+        RT_LOGF(RT_TAG_NAND, "this game's saves (%s): %s\n", choice.why,
+                RuntimeConfigFile::PathToUtf8(choice.nand).c_str());
+        return choice.nand;
     }();
     return path;
 }

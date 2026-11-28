@@ -5,6 +5,7 @@
 
 #include "isa/big_endian.h"
 #include "hle/storage/riivolution.h"
+#include "dvd_root.h"
 #include "runtime_log.h"
 
 // ============================================================================
@@ -333,22 +334,8 @@ struct U8Node {
     uint32_t size;
 };
 
-static bool ExtractFromU8(const std::filesystem::path& archivePath, const char* targetName,
-                          std::vector<uint8_t>& outData) {
-    std::ifstream file(archivePath, std::ios::binary);
-    if (!file) {
-        return false;
-    }
-
-    file.seekg(0, std::ios::end);
-    const std::streamsize size = file.tellg();
-    if (size < 0x20) {
-        return false;
-    }
-    file.seekg(0, std::ios::beg);
-
-    std::vector<uint8_t> data(static_cast<size_t>(size));
-    if (!file.read(reinterpret_cast<char*>(data.data()), size)) {
+static bool ExtractFromU8(std::vector<uint8_t> data, const char* targetName, std::vector<uint8_t>& outData) {
+    if (data.size() < 0x20) {
         return false;
     }
 
@@ -425,8 +412,17 @@ bool SeedFaceLibResource(const std::filesystem::path& hostPath) {
     if (const auto dvdRoot = RuntimeConfigFile::ResolvedDvdRoot(); !dvdRoot.empty()) {
         const auto arcPath = dvdRoot / "files" / "contents" / "RFLRes01.arc";
         std::error_code ec;
-        if (std::filesystem::exists(arcPath, ec)) {
-            ExtractFromU8(arcPath, kFaceLibResourceName, payload);
+        std::vector<uint8_t> archive;
+        if (DvdRoot::IsImage(dvdRoot)) {
+            if (DvdRoot::ReadImageFile(dvdRoot, "files/contents/RFLRes01.arc", archive)) {
+                ExtractFromU8(std::move(archive), kFaceLibResourceName, payload);
+            }
+        } else if (std::filesystem::exists(arcPath, ec)) {
+            std::ifstream file(arcPath, std::ios::binary);
+            if (file) {
+                archive.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+                ExtractFromU8(std::move(archive), kFaceLibResourceName, payload);
+            }
         }
     }
 

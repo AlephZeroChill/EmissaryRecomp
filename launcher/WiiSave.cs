@@ -16,8 +16,9 @@ static class WiiSave
     // The game's title id from its disc id ("RSBE01" -> 0001000052534245): saves live under it.
     public static ulong TitleIdOf(string gameId) => 0x0001000000000000UL | BinaryPrimitives.ReadUInt32BigEndian(System.Text.Encoding.ASCII.GetBytes(gameId.PadRight(4)[..4]));
 
-    // The save folder the game uses for this disc. Like the runtime (nand_path.h ManagedNandRootPath): UserData\NAND
-    // belongs to the first disc played (its key in NAND\.game), every other disc gets Saves\<key>\NAND.
+    // The save folder the game uses for this disc, when the game itself can't be asked (DiscSetup.SaveDataDir asks it:
+    // save_key.h has its full rules). UserData\NAND belongs to the first disc played (its key in NAND\.game), every
+    // other disc gets Saves\<key>\NAND.
     public static string DataDir(string userData, string discRoot, string gameId)
     {
         string nand = Path.Combine(userData, "NAND");

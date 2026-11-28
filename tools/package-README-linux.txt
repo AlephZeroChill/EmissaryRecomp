@@ -4,8 +4,10 @@ Start: open "Brawl Recompiled". The game starts straight away. (If your file man
 Properties > allow running as a program, or run  ./"Brawl Recompiled"  in a terminal.) Steam Deck: add it to Steam
 as a non-Steam game and play in Game Mode with the controller.
 
-First time only: a window asks for your Super Smash Bros. Brawl disc image (.iso / .ciso / .wbfs, USA RSBE01). It is
-extracted into the Disc folder here (about 7 GB), then the game starts.
+First time only: a window asks for your Super Smash Bros. Brawl disc image (.iso / .ciso / .wbfs, or Dolphin's
+.rvz / .wia / .gcz; USA RSBE01), then the game starts. The game reads the image where it is, every time it runs:
+keep it there. If you move, rename or delete it (or it is on a drive that isn't connected), the launcher says so and
+asks for it again.
 
 Options: F10, or Home (or Back and Start together) on a controller, opens the options menu in the game: graphics,
 audio, controls, gameplay, cheats, mods, online play, updates and quitting. Other keys:
