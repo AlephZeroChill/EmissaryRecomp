@@ -34,7 +34,8 @@ kept up; the picture didn't:
 
 - **Present hold** (`aurora_set_paced_present_schedule`, aurora.cpp `PresentHold`; vi.cpp gives the frame's due time,
   `DetClock::TakeFrameDue`, the target of the frame boundary's pacing wait). Dolphin's rule: a window of the last 120
-  frames' arrivals after their due times, their 95th percentile without the stalls (a whole game frame past the
+  frames' arrivals after their due times, their 95th percentile (99th since 2026-11-28, below) without the stalls
+  (a whole game frame past the
   window's median), at most 8 ms; the frame's own image waits until then and its inserted frames follow from there. Only
   a match's paced frames (`DetClock::MatchPacing`); menus show at once. Not on macOS, where frames present on the game's
   own thread (a hold would hold the game; `AURORA_PRESENT_HOLD=1` to measure it there).
@@ -160,6 +161,44 @@ Replay 004 (6,558 frames), before -> after, two runs each where given; "uneven" 
 
 (Windows lean on the same replay: 44 over 20 ms, jitter 0.86 ms.) Card 970's loaded Mac had flat at ~1,000 over 20 ms;
 one or four unthrottled flat recomps playing replay 012 did not reproduce that.
+
+## The hold's 99th percentile (2026-11-28)
+
+Board card (Sarah): her Unranked match on v0.7.6 "felt really good, but not perfect ... some sort of very small, but
+perceivable stutter from time to time". The match (vs Knuckles, 141 s, ping 63-67 ms, auto delay 1 Aggressive, Predict
+at 240 on a 240 Hz screen, 2.25x MSAA 4x, borderless 2560x1440): 52% of frames rolled back, re-runs 1.9 ms; `recomp
+display:` 232 shown a second, uneven 1.9%, 141 frames alone, 180 frames over 2 ms off, hold avg 1.77 ms.
+
+- **The late frames.** 4,089 of 4,364 rollbacks ran in the pacing wait; the other ~275 (~2 a second) started at the
+  boundary because the other player's input came in the wait's last ms (the wait's final 3 ms is one sleep that does
+  not look again, and a rollback needs ~3 ms anyway). Each such frame is ~2-6 ms late. At ~65 ms ping half the round
+  trip is ~2 game frames less ~1 ms, so with the clocks balanced the inputs land just before the boundary on both
+  sides; at other pings they land mid-wait and this doesn't happen.
+- **Why the hold missed them.** The 95th percentile of 120 frames is the 6th latest. ~4 late frames in 2 s is under
+  that, so the hold stayed at the on-time frames' spread and each late frame was shown late: a picture out of step,
+  about twice a second. The 99th (the 3rd latest) covers them once they are that common.
+- **Other things in the match** (not changed here): two stalls of the game's thread mid-match (frames 49 and 38 ms
+  apart, no rollback, disc, shader or interpreter cause in the logs; the PC's other work is the likeliest), the match
+  start (87, 350 and 50 ms frames: the snapshot region set and first-run code before the countdown), and ~1 frame a
+  second Predict shows alone (camera jolts, low-match frames; as in every arm above).
+
+Paired matches, two v0.7.6 recomps (the released build) in one Direct match through netsim at 65 ms ± 4 ms round trip,
+Aggressive delay, Predict 240, 1x, windowed on the 240 Hz LG, one side `AURORA_PRESENT_HOLD_PERCENTILE=95` and the other
+99, sides swapped each match (kit: E:\brawl-online-testing\hold-pct). Numbers from each side's `recomp display:`:
+
+| inputs (frames rolled back) | arm | uneven | frames >2 ms off | hold avg |
+|---|---|---|---|---|
+| kit's script (~10%), 4 pairs | 95th | 1.6, 1.7, 1.7, 1.8% | 75, 85, 69, 93 | 1.70-1.87 ms |
+| | 99th | 1.4, 1.2, 1.2, 1.4% | 75, 49, 77, 71 | 2.31-2.87 ms |
+| dense dash dances (25-34%), 4 pairs | 95th | 1.7, 1.8, 1.6, 1.6% | 43, 64, 56, 65 | 1.30-1.42 ms |
+| | 99th | 1.4, 1.4, 1.2, 1.2% | 55, 48, 55, 33 | 1.48-1.83 ms |
+
+Less uneven motion in 8 of 8 pairs (~22% less); frames over 2 ms off 463 vs 550 in all; the cost is the hold, 0.35 ms
+more on average with dense rollbacks and ~0.8 ms with sparse ones (frames reach the screen that much later). Not
+measured: other pings, LAN, a slow PC, a GPU that can't keep up (two recomps at 2.25x MSAA 4x on the 4070 were GPU-bound
+in both arms, 160-180 presents a second, and say nothing either way). Dolphin's hold (PresentStats) stays at the 95th.
+What would remove the late frames at their source instead is the whole-machine sessions' hold_rx (the table below): an
+input in the boundary's last ms waits for the next frame's wait, so its correction is shown a frame later.
 
 ## Dolphin's frame-pacing work, and the recomp
 

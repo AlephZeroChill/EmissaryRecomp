@@ -899,8 +899,13 @@ void pacing_note_hold(double ms) {
 }
 
 // The present hold (aurora_set_paced_present_schedule), as Dolphin's PresentStats::HoldOffsetMs/PresentHoldUntil: a
-// window of the last 120 frames' arrivals (ms after their due times), their 95th percentile less those a whole game
+// window of the last 120 frames' arrivals (ms after their due times), their 99th percentile less those a whole game
 // frame or more past the window's median (stalls), at most 8 ms of hold. Frame worker thread.
+// The 99th, not Dolphin's 95th: a frame whose rollback starts at its boundary (the other player's input came in the
+// last few ms of the pacing wait, as at ~65 ms ping) is ~2-6 ms late. Such frames came ~2 a second in a prod match
+// (3% of frames), under the 95th's 6 of 120, so the hold skipped them and each was shown late. With the 99th (3 of
+// 120) paired matches had less uneven motion in 8 of 8 (1.2-1.4% vs 1.6-1.8%) for 0.35-0.8 ms more hold on average
+// (docs/frame-pacing.md).
 struct PresentHold {
   static constexpr size_t Window = 120;
   static constexpr size_t MinSamples = 20;
@@ -921,10 +926,10 @@ struct PresentHold {
       if (arrivals[i] < line) kept[m++] = arrivals[i];
     }
     if (m < MinSamples) return std::nullopt;
-    // AURORA_PRESENT_HOLD_PERCENTILE (A/B runs): the percentile of the arrivals held to (95, as Dolphin's).
+    // AURORA_PRESENT_HOLD_PERCENTILE (A/B runs): the percentile of the arrivals held to (99; 95 = Dolphin's).
     static const double quantile = [] {
       const char* v = std::getenv("AURORA_PRESENT_HOLD_PERCENTILE");
-      const double p = v != nullptr ? std::atof(v) : 95.0;
+      const double p = v != nullptr ? std::atof(v) : 99.0;
       return std::clamp(p, 1.0, 100.0) / 100.0;
     }();
     const auto nth = kept.begin() + static_cast<ptrdiff_t>(quantile * static_cast<double>(m - 1));
