@@ -258,6 +258,12 @@ public:
     void CrDiffImm(bool isSigned, uint32_t imm, bool flags);
     void CrDiffGpr(bool isSigned, uint32_t reg);
     void CrStore(uint32_t field);
+#if defined(_WIN32)
+    // The same from cold code: `snap` is the GPR cache as it was where the cold code branched off (SnapshotGprs there), which
+    // the out-of-line call stores and reloads around it (struct GprSnapshot is declared below).
+    struct GprSnapshot;
+    void CrStore(uint32_t field, const GprSnapshot& snap);
+#endif
     // The other whole-register CR operations, which call a noexcept helper (they are rare): eax = the packed CR (mfcr), and
     // crnor ... cror (op as PpcCrvLogic's) on CR bits bt, ba, bb as the instruction numbers them. Clobber every scratch register.
     void CrPack();

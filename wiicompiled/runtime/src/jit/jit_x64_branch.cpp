@@ -241,16 +241,29 @@ void EmitBcLive(BlockEmitter& e, const Op& bc, const Compare& c) {
     e.Cold([&taken, cmp, target, snap](BlockEmitter& cold) {
         cold.a.L(taken);
         cold.EmitFlushSnapshot(snap);
+#if defined(_WIN32)
+        cold.CrStore(cmp.field, snap);  // the cache where the cold code branched off (BlockEmitter::CrStore)
+#else
         cold.CrStore(cmp.field);
+#endif
         cold.ExitLinked(target);
     });
     if (ctrFail != nullptr) {
+#if defined(_WIN32)
+        e.Cold([ctrFail, &join, cmp, snap](BlockEmitter& cold) {
+            cold.a.L(*ctrFail);
+            EmitCompareValue(cold, cmp, false);
+            cold.CrStore(cmp.field, snap);  // the cache where the cold code branched off (BlockEmitter::CrStore)
+            cold.a.jmp(join, CodeGenerator::T_NEAR);
+        });
+#else
         e.Cold([ctrFail, &join, cmp](BlockEmitter& cold) {
             cold.a.L(*ctrFail);
             EmitCompareValue(cold, cmp, false);
             cold.CrStore(cmp.field);
             cold.a.jmp(join, CodeGenerator::T_NEAR);
         });
+#endif
     }
     BlockEmitter::NoteCr(BlockEmitter::CrEvent::FusedLive);
 }

@@ -184,6 +184,29 @@ void BlockEmitter::CrStore(uint32_t field) {
     NoteCr(CrEvent::CompactWrite);
 }
 
+#if defined(_WIN32)
+// From cold code, CrStore's own snapshot is the cache at the block's end, not where the cold code branched off: the call would
+// keep the wrong registers. It shows on Windows, where the helper's call clobbers r8-r11 (the GPR cache's volatile registers).
+void BlockEmitter::CrStore(uint32_t field, const GprSnapshot& snap) {
+    if (!MKW_LEAN_FLAGS) {
+        Xbyak::Label& so = NewLabel();
+        Xbyak::Label& store = NewLabel();
+        a.cmp(Xer(), 0);
+        a.js(so);
+        a.L(store);
+        Cold([&so, &store, snap](BlockEmitter& cold) {
+            cold.a.L(so);
+            cold.EmitFlushSnapshot(snap);
+            cold.CallHelper(&PpcCrvWithSo, rax);
+            cold.EmitReloadSnapshotVolatile(snap);
+            cold.a.jmp(store);
+        });
+    }
+    a.mov(Crv(field), rax);
+    NoteCr(CrEvent::CompactWrite);
+}
+#endif
+
 // mfcr: the interpreter's code (PpcGetCr) behind a noexcept call.
 namespace {
 
