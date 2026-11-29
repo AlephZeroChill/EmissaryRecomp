@@ -102,7 +102,21 @@ bool MapSharedViews(uint64_t size, const View* views, int count, std::string* er
     return true;
 }
 
-uint32_t Protect(uint8_t*, uint64_t, bool) { return 1; }
+// VirtualProtect changes one allocation at a time (each view is one): the range a piece at a time, as VirtualQuery splits it.
+uint32_t Protect(uint8_t* at, uint64_t size, bool writable) {
+    uint8_t* const end = at + size;
+    while (at < end) {
+        MEMORY_BASIC_INFORMATION info;
+        if (VirtualQuery(at, &info, sizeof(info)) == 0) return static_cast<uint32_t>(GetLastError());
+        uint8_t* const regionEnd = static_cast<uint8_t*>(info.BaseAddress) + info.RegionSize;
+        const SIZE_T bytes = static_cast<SIZE_T>((regionEnd < end ? regionEnd : end) - at);
+        DWORD previous = 0;
+        if (!VirtualProtect(at, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &previous))
+            return static_cast<uint32_t>(GetLastError());
+        at += bytes;
+    }
+    return 0;
+}
 
 #elif defined(__SWITCH__)
 

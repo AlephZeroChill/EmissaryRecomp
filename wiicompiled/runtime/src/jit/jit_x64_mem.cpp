@@ -54,6 +54,12 @@
 #include <signal.h>
 #include <ucontext.h>
 #define MKW_JIT_FAULT_STORES 1
+#elif defined(_WIN32) && defined(__x86_64__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#define MKW_JIT_FAULT_STORES 1
 #else
 #define MKW_JIT_FAULT_STORES 0
 #endif
@@ -69,6 +75,8 @@ namespace PpcInterpreter::detail::x64 {
 // window (LeanTryStore's fast path) or calls the checked path's routine. The handler also patches the store instruction into a
 // jump to the slow entry (every store instruction here is at least 8 bytes: its displacement is a disp32), so a site faults at
 // most once per compile. Any other fault goes to the handler that was installed before (the runtime's report, or the default).
+// Windows: a vectored handler, first in the list, does the same for an access violation and answers EXCEPTION_CONTINUE_SEARCH
+// for anything else (the frames' handlers, a debugger and the unhandled-exception filter see it as before).
 //
 // A chunk's table is written only by the thread whose code cache owns the chunk, while it compiles (never while it runs that
 // chunk's code), and read only by the handler on a thread that faulted in that chunk's code: the same thread.
@@ -94,7 +102,9 @@ std::atomic<uint64_t> g_faultSites{0}, g_faults{0}, g_faultRepeats{0}, g_faultCh
 
 #if MKW_JIT_FAULT_STORES
 uintptr_t g_storeLo = 0, g_storeSpan = 0;  // where a store through the store view can fault
+#if !defined(_WIN32)
 struct sigaction g_previousSegv;
+#endif
 
 // The slow entry of the store instruction at rip, or 0 when rip is no registered site.
 uintptr_t FindFaultSite(uintptr_t rip) {
@@ -109,6 +119,31 @@ uintptr_t FindFaultSite(uintptr_t rip) {
     return 0;
 }
 
+#if defined(_WIN32)
+// Makes the store instruction at `site` a jump to its slow entry `slow` (as OnStoreFault on Linux does).
+void PatchFaultSite(uintptr_t site, uintptr_t slow) {
+    uint8_t* const code = reinterpret_cast<uint8_t*>(site);
+    if (code[0] == 0xE9u) g_faultRepeats.fetch_add(1, std::memory_order_relaxed);
+    const int32_t rel = static_cast<int32_t>(static_cast<intptr_t>(slow) - static_cast<intptr_t>(site + 5));
+    code[0] = 0xE9u;  // jmp rel32 over the store instruction's first bytes (it is longer; the rest is never reached)
+    std::memcpy(code + 1, &rel, sizeof(rel));
+    g_faults.fetch_add(1, std::memory_order_relaxed);
+}
+
+LONG CALLBACK OnStoreFault(EXCEPTION_POINTERS* info) {
+    const EXCEPTION_RECORD* const record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t at = static_cast<uintptr_t>(record->ExceptionInformation[1]);
+    if (at - g_storeLo >= g_storeSpan) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT* const context = info->ContextRecord;
+    const uintptr_t site = static_cast<uintptr_t>(context->Rip);
+    const uintptr_t slow = FindFaultSite(site);
+    if (slow == 0) return EXCEPTION_CONTINUE_SEARCH;  // not a store of compiled code
+    PatchFaultSite(site, slow);
+    context->Rip = static_cast<DWORD64>(slow);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#else
 void OnStoreFault(int sig, siginfo_t* info, void* context) {
     ucontext_t* const uc = static_cast<ucontext_t*>(context);
     const uintptr_t at = reinterpret_cast<uintptr_t>(info != nullptr ? info->si_addr : nullptr);
@@ -139,13 +174,20 @@ void OnStoreFault(int sig, siginfo_t* info, void* context) {
     signal(sig, SIG_DFL);  // the instruction runs again and the default action ends the process
 }
 #endif
+#endif
 
 }  // namespace
 
 bool FaultStoresInit() {
     static const bool ok = [] {
         if (!LeanWindow::g_storeView) return true;
-#if MKW_JIT_FAULT_STORES
+#if MKW_JIT_FAULT_STORES && defined(_WIN32)
+        g_storeLo = reinterpret_cast<uintptr_t>(MemoryInline::g_leanBase) + LeanWindow::kStoreViewOffset - 0x8000u;
+        g_storeSpan = (uintptr_t{1} << 32) + 0x8000u + 2 * LeanWindow::kAliasTail;
+        if (AddVectoredExceptionHandler(1, OnStoreFault) == nullptr) return false;
+        g_faultStores = true;
+        return true;
+#elif MKW_JIT_FAULT_STORES
         struct sigaction action {};
         action.sa_sigaction = OnStoreFault;
         action.sa_flags = SA_SIGINFO | SA_ONSTACK;

@@ -856,16 +856,14 @@ void Memory::Init(const Config& config) {
     // Address space only: BackLeanWindow backs the parts in use. The 64 KiB after it (kLeanGuardSize) stay reserved and
     // unbacked, so a resolved read range's access past the window's end faults (memory_access.h, kLeanRangePolicyOffset).
     // Linux and Windows reserve the aliased view around it (lean_window.h, g_aliased): 64 KiB below, the window and its
-    // four aliases, the tail, 64 KiB after (BRAWL_LEAN_ALIAS=0: the window alone), and Linux makes the store view of it
+    // four aliases, the tail, 64 KiB after (BRAWL_LEAN_ALIAS=0: the window alone), and make the store view of it
     // (g_storeView; BRAWL_LEAN_STORE_VIEW=0: none, every alias read-write).
     static uint8_t* const window = [] {
 #if defined(__linux__) || defined(_WIN32)
         const char* const env = std::getenv("BRAWL_LEAN_ALIAS");
         const bool alias = env == nullptr || env[0] != '0';
-#if defined(__linux__)
         const char* const storeEnv = std::getenv("BRAWL_LEAN_STORE_VIEW");
         LeanWindow::g_storeView = alias && (storeEnv == nullptr || storeEnv[0] != '0');
-#endif
 #else
         const bool alias = false;
 #endif

@@ -19,7 +19,9 @@
 #include "memory.h"
 #include "ppc_interpreter.h"
 #include "../src/jit/jit_x64.h"
+#include "jit/jit_exec_memory.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,7 +29,19 @@
 #include <exception>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#endif
 
 namespace RecompMod {
 extern std::atomic<uint32_t> g_testLastExecutableWrite;  // interpreter_test_support.cpp
@@ -905,9 +919,142 @@ void FaultingStores() {
     SetGuardPage(kToggleChunk + 0x8000u, false);
 }
 
+// Two threads (each its own code cache) run compiled loops of stores into the flagged chunk at the same time: each block's site
+// faults on its own thread (with the store view) and both end with the bytes the interpreter would store.
+void FaultsFromThreads() {
+    const auto mtctr = [](uint32_t r) { return 0x7C0903A6u | (r << 21); };
+    const auto bdnz = [](int32_t back) { return 0x42000000u | (static_cast<uint32_t>(back) & 0xFFFCu); };
+    constexpr int kThreads = 2;
+    constexpr uint32_t kStores = 64;
+    uint32_t entries[kThreads], starts[kThreads];
+    for (int t = 0; t < kThreads; ++t) {
+        if (g_codeNext + 64 >= kCodeLimit) g_codeNext = kCodeBase;
+        entries[t] = g_codeNext;
+        g_codeNext += 64;
+        starts[t] = kFlaggedChunk + 0x4000u + 0x400u * static_cast<uint32_t>(t);
+        const uint32_t words[] = {mtctr(7), D(37, 5, 3, 4), 0x38A50001u, bdnz(-8), kBlr};  // stwu r5, 4(r3); addi r5, r5, 1
+        for (size_t i = 0; i < 5; ++i) Memory::Write32(entries[t] + 4u * static_cast<uint32_t>(i), words[i]);
+    }
+    const uint64_t faultsBefore = PpcInterpreter::detail::JitX64GetFaultStats().faults;
+    PpcInterpreter::SetEngineOverride(Engine::Jit);
+    PpcInterpreter::SetJitThreshold(0);
+    std::atomic<int> ready{0};
+    std::atomic<int> threw{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            ready.fetch_add(1);
+            while (ready.load() < kThreads) {}
+            for (int round = 0; round < 3; ++round) {
+                CpuContext ctx = BaseContext(14000 + static_cast<uint64_t>(t));
+                ctx.xer &= ~0x80000000u;
+                ctx.gpr[3] = starts[t] - 4u;
+                ctx.gpr[5] = 0x1000u * static_cast<uint32_t>(t + 1) + static_cast<uint32_t>(round);
+                ctx.gpr[7] = kStores;
+                CpuContextScope scope(&ctx);
+                try {
+                    PpcInterpreter::Run(&ctx, entries[t]);
+                } catch (...) {
+                    threw.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (std::thread& th : threads) th.join();
+    PpcInterpreter::ClearEngineOverride();
+    bool ok = threw.load() == 0;
+    for (int t = 0; t < kThreads; ++t)
+        for (uint32_t i = 0; i < kStores; ++i)
+            ok = ok && Memory::Read32(starts[t] + 4u * i) == 0x1000u * static_cast<uint32_t>(t + 1) + 2u + i;
+    const uint64_t faults = PpcInterpreter::detail::JitX64GetFaultStats().faults - faultsBefore;
+    ++g_cases;
+    if (!ok || (LeanWindow::g_storeView && std::getenv("BRAWL_JIT_FALLBACK") == nullptr && faults < kThreads)) {
+        ++g_failures;
+        std::printf("FAIL faults from threads: bytes %s, %llu faults handled\n", ok ? "right" : "wrong",
+                    static_cast<unsigned long long>(faults));
+    }
+}
+
+// --- faults that are not the JIT's: passed on to the handler installed beside the JIT's --------------------------------------
+// A store instruction in executable memory that is no registered site (mov dword [arg0], 0x11223344; ret), made to fault at an
+// address in the store view (where the JIT's handler looks) and at one outside it: both reach the test's handler, which skips
+// the store; the JIT counts no fault.
+std::atomic<uintptr_t> g_foreignAt{0};
+const uint8_t* g_foreignCode = nullptr;
+#if defined(_WIN32)
+LONG CALLBACK ForeignHandler(EXCEPTION_POINTERS* info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        info->ContextRecord->Rip != reinterpret_cast<DWORD64>(g_foreignCode))
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_foreignAt.store(static_cast<uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]));
+    info->ContextRecord->Rip += 6;  // past the store, to the ret
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void InstallForeignHandler() { AddVectoredExceptionHandler(0, ForeignHandler); }  // last: after the JIT's
+uint8_t* NoAccessPage() {
+    return static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+}
+#else
+void ForeignHandler(int, siginfo_t* info, void* context) {
+    greg_t& rip = static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP];
+    if (reinterpret_cast<const uint8_t*>(rip) != g_foreignCode) {
+        signal(SIGSEGV, SIG_DFL);
+        return;
+    }
+    g_foreignAt.store(reinterpret_cast<uintptr_t>(info->si_addr));
+    rip += 6;
+}
+// Before the JIT's first code cache: the JIT's handler keeps it as the one before it and passes other faults to it.
+void InstallForeignHandler() {
+    struct sigaction action {};
+    action.sa_sigaction = ForeignHandler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, nullptr);
+}
+uint8_t* NoAccessPage() {
+    void* const p = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+}
+#endif
+
+void ForeignFaults() {
+    JitExecMemory::Region region = JitExecMemory::Allocate(64);
+    uint8_t* const code = static_cast<uint8_t*>(region.base);
+#if defined(_WIN32)
+    const uint8_t store[] = {0xC7, 0x01, 0x44, 0x33, 0x22, 0x11, 0xC3};  // mov dword [rcx], 0x11223344; ret
+#else
+    const uint8_t store[] = {0xC7, 0x07, 0x44, 0x33, 0x22, 0x11, 0xC3};  // mov dword [rdi], 0x11223344; ret
+#endif
+    std::memcpy(code, store, sizeof(store));
+    g_foreignCode = code;
+    const auto storeAt = reinterpret_cast<void (*)(void*)>(code);
+    std::vector<uint8_t*> targets;
+    if (uint8_t* const page = NoAccessPage()) targets.push_back(page + 0x10);
+    // the cached copy of the store view over the flagged chunk is read-only: in the span the JIT's handler looks at
+    if (LeanWindow::g_storeView)
+        targets.push_back(MemoryInline::g_leanBase + LeanWindow::kStoreViewOffset + (kFlaggedChunk + 0xFF00u));
+    const uint64_t faultsBefore = PpcInterpreter::detail::JitX64GetFaultStats().faults;
+    for (uint8_t* const at : targets) {
+        g_foreignAt.store(0);
+        storeAt(at);
+        ++g_cases;
+        if (g_foreignAt.load() != reinterpret_cast<uintptr_t>(at)) {
+            ++g_failures;
+            std::printf("FAIL faults not ours: the fault at %p did not reach the other handler\n", static_cast<void*>(at));
+        }
+    }
+    if (PpcInterpreter::detail::JitX64GetFaultStats().faults != faultsBefore) {
+        ++g_failures;
+        std::printf("FAIL faults not ours: the JIT counted a fault that was not its own\n");
+    }
+    JitExecMemory::Free(region);
+}
+
 }  // namespace
 
 int main() {
+    InstallForeignHandler();
     Memory::Init(Memory::Config::WiiDefaults());
     TranslatedFunctionRegistry::Finalize();
     if (!PpcInterpreter::JitAvailable()) {
@@ -937,6 +1084,8 @@ int main() {
     stage("store groups", StoreGroups);
     stage("wrapping addresses", WrappingAddresses);
     stage("faulting stores", FaultingStores);
+    stage("faults from two threads", FaultsFromThreads);
+    stage("faults not ours", ForeignFaults);
     PpcInterpreter::ClearEngineOverride();
     SetCodeChunk(false);
     std::printf("  reached: %llu cases ended in an exception, %llu with a store into guarded code, %llu with dirty marks set\n",

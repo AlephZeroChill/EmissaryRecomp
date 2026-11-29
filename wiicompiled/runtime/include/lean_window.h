@@ -41,7 +41,7 @@ inline constexpr uint64_t kAliasViews = 5;
 inline constexpr uint64_t kAliasTail = uint64_t{1} << 16;
 extern bool g_aliased;
 
-// The store view (Linux, with the aliased view; BRAWL_LEAN_STORE_VIEW=0 turns it off; Memory::Init sets g_storeView):
+// The store view (Linux and Windows, with the aliased view; BRAWL_LEAN_STORE_VIEW=0 turns it off; Memory::Init sets g_storeView):
 // `base + kStoreViewOffset + ea` (+ d, |d| < 32 KiB) reaches the same bytes as the aliased view one GiB up, and is
 // writable exactly where a guest store at ea takes the lean fast path: the copy at +3 GiB (ea 0x80000000-0xBFFFFFFF,
 // the cached view) is read-write in every chunk whose store policy byte is clear and read-only elsewhere, and every
@@ -53,7 +53,7 @@ inline constexpr uint64_t kStoreViewOffset = uint64_t{1} << 30;
 extern bool g_storeView;
 
 // Read-write or read-only for [at, at + size) of the reservation (backed, 4 KiB aligned): 0, or the OS's error code.
-// POSIX only (elsewhere: a non-zero answer, nothing changed).
+// POSIX and Windows (elsewhere: a non-zero answer, nothing changed).
 uint32_t Protect(uint8_t* at, uint64_t size, bool writable);
 
 }  // namespace LeanWindow
