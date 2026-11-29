@@ -46,6 +46,8 @@ void PaceTo(uint64_t ticks, bool frameBoundary = false);
 // before the controllers are read: Brawl Online's RunLoop calls this there, outside a re-run. The timeline the game sees
 // is the same (only when real time is waited for moves), so nothing the game or the other players see changes.
 void PaceLoopTop();
+// Loop-top pacing is on for this run (BRAWL_LOOPTOP_PACING).
+bool LoopTopPacingOn() noexcept;
 // Forgets the real-time anchor, so the next PaceTo starts a fresh one (after a long host wait).
 void ResetPacing() noexcept;
 // Replayed frames advance guest time without consuming another wall-clock frame.

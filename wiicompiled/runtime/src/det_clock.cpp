@@ -317,6 +317,8 @@ void Pace(uint64_t ticks, bool frameBoundary, bool loopTop) {
 
 void PaceTo(uint64_t ticks, bool frameBoundary) { Pace(ticks, frameBoundary, false); }
 
+bool LoopTopPacingOn() noexcept { return LoopTopPacingEnabled(); }
+
 void PaceLoopTop() {
     if (!g_presentPacing || !LoopTopPacingEnabled()) return;
     // The frame boundary's wait, as the scheduler's at the retrace did it: to the current instant's due time (the

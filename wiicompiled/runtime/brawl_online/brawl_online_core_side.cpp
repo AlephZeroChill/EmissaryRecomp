@@ -262,6 +262,9 @@ public:
         return *stack ? std::string(text) + "; " + stack : std::string(text);
     }
 #endif
+#ifdef BRAWL_ONLINE_ENGINE_PROFILE_DELAY_FRAMES  // the core adds this to its automatic delay profiles
+    int ProfileDelayFrames() const override { return B::ProfileDelayFrames(); }
+#endif
 
 private:
     struct Slot { s64 tag = NO_TAG; int key = 0; };

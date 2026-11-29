@@ -87,6 +87,10 @@ bool LeaveButtonsHeld();
 // For the core's loop watch (Engine::StallReport), from its network thread while the game's thread
 // has not run a session frame for a second or more: the guest clock and which guest context runs.
 void StallReport(char* out, size_t size);
+// Engine::ProfileDelayFrames: the frames added to the delay an automatic profile picks. One while the early present
+// (gx_copy.cpp) and loop-top pacing (det_clock.h) are on: together they show a frame's picture a frame sooner than
+// Dolphin does, so a frame more of delay feels as Dolphin's delay does, with fewer rollbacks.
+int ProfileDelayFrames();
 
 // ---- The core, for the runtime (core side) -----------------------------------------------------
 // What the loop does after the core's loop-top hook.

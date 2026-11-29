@@ -388,6 +388,8 @@ bool SdCardImage(char* out, size_t size) {
     return true;
 }
 
+int ProfileDelayFrames() { return GX_HLE_PresentsAtFrameEnd() && DetClock::LoopTopPacingOn() ? 1 : 0; }
+
 void StallReport(char* out, size_t size) {
     // Any thread: the deterministic clock is an atomic, the scheduler's words are guest memory. The
     // emulated time moves while guest threads wait in the scheduler (which paces it to real time) and
