@@ -4,6 +4,7 @@
 // in its 456-unit-tall layout space, slanted plates for buttons and banners, the Smash Ball, and one input reader for
 // every controller, the keyboard and the mouse.
 
+#include "netplay/font_file_map.h"
 #include "netplay/game_layout.h"
 
 #include <aurora/imgui.h>
@@ -189,14 +190,14 @@ inline const VectorFonts& Fonts() {
             if (file.empty()) return nullptr;
             ImFontConfig config;
             std::snprintf(config.Name, sizeof config.Name, "%s", name);
-            ImFont* font = atlas->AddFontFromFileTTF(file.c_str(), 0.0f, &config);
+            ImFont* font = FontFileMap::AddFontFromFile(atlas, file.c_str(), 0.0f, &config);
             if (font == nullptr) return nullptr;
             // Letters the face lacks (in a controller's name, say) come from Noto Sans, then Noto Sans JP.
             for (const std::string* fallback : {&noto, &notoJp}) {
                 if (fallback->empty() || *fallback == file) continue;
                 ImFontConfig merge;
                 merge.MergeMode = true;
-                atlas->AddFontFromFileTTF(fallback->c_str(), 0.0f, &merge);
+                FontFileMap::AddFontFromFile(atlas, fallback->c_str(), 0.0f, &merge);
             }
             return font;
         };

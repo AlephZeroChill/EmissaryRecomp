@@ -77,8 +77,20 @@ static uint32_t CurrentDiscGameCode() {
 #define DVD_FILEINFO_OFFSET_ADDR  0x30
 #define DVD_FILEINFO_OFFSET_LEN   0x34
 
+// A host path kept as its text alone, and made a path again where it is used. A libstdc++ fs::path also holds every
+// component as a path of its own (some 0.7 KiB for a file deep in the game folder), megabytes over the whole index.
+class StoredHostPath {
+public:
+    StoredHostPath() = default;
+    StoredHostPath(const fs::path& path) : m_native(path.native()) {}
+    operator fs::path() const { return fs::path(m_native); }
+
+private:
+    fs::path::string_type m_native;
+};
+
 struct DVDFileEntry {
-    fs::path hostPath;
+    StoredHostPath hostPath;
     std::string dvdPath;  // Virtual Wii path (e.g., "/Race/Course.szs")
     uint32_t size;
     uint32_t discOffsetWords = 0;
@@ -1019,6 +1031,8 @@ extern "C" void DVDInit_HLE()
     // Load FST mapping so real files keep their physical disc extents.
     LoadFstIndex();
     BuildAndPublishRuntimeFst();
+    // The disc's own file list was only for the extents above (LoadFstIndex runs once).
+    std::vector<FstFileEntry>().swap(g_fstFiles);
 
     // Initialize the translated DVD filesystem so it can use the published FST.
     constexpr uint32_t kDvdFsInitAddress = 0x801F5ED8;
