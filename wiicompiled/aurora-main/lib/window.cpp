@@ -761,7 +761,13 @@ void set_display_mode(AuroraDisplayMode mode) {
       success = SDL_SetWindowFullscreen(g_window, true);
     }
   } else {
-    const SDL_DisplayID display = SDL_GetDisplayForWindow(g_window);
+    // The screen the window is on now. A fullscreen window moved to another screen (Win+Shift+Arrow) is still on its
+    // old screen for SDL_GetDisplayForWindow, so Exclusive took the old screen's mode and the game jumped back there:
+    // moved to the TV in borderless, Exclusive filled the 240 Hz monitor at 2560x1440 instead (Sarah's board, v0.7.7).
+    SDL_DisplayID display = get_fullscreen() ? display_for_window_rect() : 0;
+    if (display == 0) {
+      display = SDL_GetDisplayForWindow(g_window);
+    }
     const SDL_DisplayMode* desktop = display != 0 ? SDL_GetDesktopDisplayMode(display) : nullptr;
     const uint32_t interpolationFps = aurora_get_frame_interpolation_fps();
     const float targetHz = interpolationFps > 60 ? static_cast<float>(interpolationFps) : 60.0f;
