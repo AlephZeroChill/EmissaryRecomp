@@ -244,6 +244,15 @@ void PAD_HLE_PumpHostEvents()
 bool PAD_HLE_PeekLocalPads(FrameInput::GcPad* pads)
 {
     if (WiiRemoteInput::ScriptActive() || std::getenv("BRAWL_PAD_SCRIPT") != nullptr) return false;
+    // SDL_UpdateJoysticks refreshes the controllers, but the keyboard and mouse change only when events are pumped.
+    // Without a pump, a look between frames (input suggestions, the core's read after a rollback) would see the
+    // keys as of the last present. Only when a port plays the keyboard: controller players skip the pump.
+    bool keyboardPort = false;
+    for (uint32_t port = 0; port < PAD_CHANMAX && !keyboardPort; ++port) {
+        u32 count = 0;
+        keyboardPort = PADGetKeyButtonBindings(port, &count) != nullptr;
+    }
+    if (keyboardPort) PAD_HLE_PumpHostEvents();
     SDL_UpdateJoysticks();
     PADStatus statuses[PAD_CHANMAX]{};
     PADPeek(statuses);
