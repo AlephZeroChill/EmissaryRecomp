@@ -2,6 +2,7 @@
 
 #include <condition_variable>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <cstddef>
 #include <cstdint>
@@ -26,13 +27,16 @@ public:
     void SetMasterVolume(float volume);
     void SetMuted(bool muted);
 
-    // Since the start: blocks offered, those dropped because the output queue was full, and what was queued ahead of
-    // each offered block (the output's latency then), for the session's logs. The times the device found the queue
-    // empty and how much it was short (heard as silence), the silence put in after it to fill the queue again, and the
-    // playback rate's range since ResetRateRange (the queue's level control, AudioBackend.cpp).
+    // Since the start: blocks offered, those dropped because the output queue was full (trims included), and what was
+    // queued ahead of each offered block (the output's latency then), for the session's logs. The times the device
+    // found the queue empty and how much it was short (heard as silence), the silence put in after it to fill the queue
+    // again, the times the queue was cut back to its target and how much sound that skipped, and the playback rate's
+    // range since ResetRateRange (the queue's level control, AudioBackend.cpp).
     struct Stats {
         uint64_t blocks = 0;
         uint64_t dropped = 0;
+        uint64_t trims = 0;
+        uint64_t trimmedBytes = 0;
         uint64_t queuedBytesSum = 0;
         uint32_t queuedBytesMax = 0;
         uint32_t bytesPerSecond = 0;
@@ -89,7 +93,11 @@ private:
     float m_rate = 1.0f;                // the stream's frequency ratio now
     std::atomic<uint64_t> m_dryReads{0};     // device reads that found the queue short (OnDeviceRead)
     std::atomic<uint64_t> m_dryBytes{0};     // and the bytes they were short
-    uint64_t m_dryReadsSeen = 0;        // m_dryReads at the last refill
+    uint64_t m_dryReadsSeen = 0;        // m_dryReads when last looked at
+    bool m_refillPending = false;       // the device ran dry: fill the queue at m_refillDue if still low then
+    std::chrono::steady_clock::time_point m_refillDue{};
+    bool m_trimming = false;            // cutting the queue back to its target: blocks dropped until it is there
+    uint64_t m_trimStartBytes = 0;      // the sound this cut has skipped so far
     std::vector<uint8_t> m_silence;
 
 #if defined(__SWITCH__)

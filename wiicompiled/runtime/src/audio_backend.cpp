@@ -46,9 +46,16 @@ void DumpQueued(const void* data, int bytes) {
 // own. A frame shown late (a rollback's re-runs, a slow scene, the GPU behind) delivers its sound late by as much;
 // with nothing kept ahead the device runs out and plays silence: gaps in the sound, heard as choppy audio (Brawl
 // Online bug report #376: frames up to 85 ms late, the queue anywhere from 14 to 88 ms). Like Dolphin's mixer
-// (Config AudioBufferSize, 80 ms), the queue keeps its level: the stream plays a little faster when it holds more
-// than the target and a little slower when it holds less (up to 2%, a third of a semitone), and when the device has
-// run dry the gap is made up to the target at once, so the next late frame finds the sound ahead of it again.
+// (Config AudioBufferSize, 80 ms), the queue keeps its level at the sound's own pitch. When the device has run dry and
+// the game has not made up the time kRefillWaitMs later (a stall of over 100 ms: the timeline starts over from it,
+// DetClock's kMaxLag), the gap is filled to the target with silence, so the next late frame finds the sound ahead of
+// it again. When the queue holds more than kTrimAboveMs over the target, the blocks coming in are dropped until it is
+// back at the target: one skip, as Dolphin's mixer jumps its playhead when its queue is too long. The rate only takes
+// up what is left, the drift between the PC's clock and the sound card's and a dry run's few ms: up to 0.5%, under a
+// tenth of a semitone. Before (bug report #390) the rate went up to 2% and the refill came at once: a frame 60-100 ms
+// late ran the device dry, the refill put the queue back at its target, the frames that made up the time added as much
+// again, and the menus' music played a third of a semitone sharp for 4-5 s after each such frame ("opening and closing
+// the window seems to change the audio pitch at random").
 uint32_t TargetBufferMs() {
     static const uint32_t ms = [] {
         const char* v = std::getenv("WIICOMPILED_AUDIO_BUFFER_MS");
@@ -59,9 +66,16 @@ uint32_t TargetBufferMs() {
     return ms;
 }
 constexpr double kLevelSmoothingSeconds = 0.5;  // the level the rate follows: its average over about this long
-constexpr double kRateGain = 0.04;              // rate change per target's worth off the target
-constexpr float kMaxRateChange = 0.02f;
+constexpr double kRateGain = 0.01;              // rate change per target's worth off the target
+constexpr float kMaxRateChange = 0.005f;
 constexpr float kRateStep = 0.001f;             // smaller changes are not passed on to SDL
+// The queue is cut back when it holds this much over its target: past the frame's own burst of blocks plus a device
+// read (~17 + 10-20 ms), so only sound coming in faster than real time (the frames after a stall) is skipped.
+constexpr uint32_t kTrimAboveMs = 50;
+constexpr uint32_t kTrimToMs = 10;              // ... down to this much over the target
+// After the device has run dry: how long the game has to make up the time (its frames run back to back until they
+// have, a few ms each) before the queue is filled with silence, and under what level it is filled then.
+constexpr auto kRefillWait = std::chrono::milliseconds(50);
 }  // namespace
 
 AudioBackend& AudioBackend::Instance() {
@@ -258,6 +272,8 @@ bool AudioBackend::InstallStreamLocked(SDL_AudioStream* stream, const SDL_AudioS
     m_targetMs = TargetBufferMs();
     m_levelMs = -1.0;
     m_rate = 1.0f;
+    m_trimming = false;
+    m_refillPending = false;
     m_dryReadsSeen = m_dryReads.load();
     SDL_SetAudioStreamGetCallback(stream, &AudioBackend::OnDeviceRead, this);
     if (m_targetMs != 0) {
@@ -365,9 +381,8 @@ uint32_t AudioBackend::BytesForMsLocked(uint32_t ms) const {
 }
 
 uint32_t AudioBackend::QueueLimitBytesLocked() const {
-    // With the level control the rate keeps the queue near its target; the limit only catches what it cannot (sound
-    // coming in much faster than it plays) and sits well above the target, so a block is dropped only then.
-    return BytesForMsLocked(m_targetMs != 0 ? std::max<uint32_t>(120, m_targetMs * 2 + 60) : 120);
+    // With the level control the queue is cut back to its target past kTrimAboveMs over it (QueueHasCapacityLocked).
+    return BytesForMsLocked(m_targetMs != 0 ? m_targetMs + kTrimAboveMs : 120);
 }
 
 AudioBackend::Stats AudioBackend::GetStats() const {
@@ -399,13 +414,22 @@ void SDLCALL AudioBackend::OnDeviceRead(void* self, SDL_AudioStream*, int additi
 // the queue back to its target with silence (the gap is already heard; the sound that follows plays a target's worth
 // ahead again); then move the playback rate toward keeping the target.
 void AudioBackend::KeepLevelLocked(int queued) {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point now = Clock::now();
     const uint64_t dry = m_dryReads.load(std::memory_order_relaxed);
     if (dry != m_dryReadsSeen) {
         m_dryReadsSeen = dry;
         ++m_stats.ranDry;
+        if (m_targetMs != 0 && !m_refillPending) {
+            m_refillPending = true;
+            m_refillDue = now + kRefillWait;
+        }
+    }
+    if (m_refillPending && now >= m_refillDue) {
+        m_refillPending = false;
         if (m_targetMs != 0) {
             const uint32_t target = BytesForMsLocked(m_targetMs);
-            if (static_cast<uint32_t>(queued) < target) {
+            if (static_cast<uint32_t>(queued) < target / 2) {  // the game did not make up the time
                 const uint32_t frame = static_cast<uint32_t>(m_spec.channels) * sizeof(int16_t);
                 uint32_t fill = target - static_cast<uint32_t>(queued);
                 fill -= frame ? fill % frame : 0;
@@ -422,9 +446,7 @@ void AudioBackend::KeepLevelLocked(int queued) {
     if (m_targetMs == 0) {
         return;
     }
-    using Clock = std::chrono::steady_clock;
     static Clock::time_point s_last{};
-    const Clock::time_point now = Clock::now();
     const double bytesPerMs = static_cast<double>(m_spec.freq) * m_spec.channels * sizeof(int16_t) / 1000.0;
     const double levelMs = bytesPerMs > 0 ? queued / bytesPerMs : 0.0;
     if (m_levelMs < 0) {
@@ -460,7 +482,35 @@ bool AudioBackend::QueueHasCapacityLocked(int incomingBytes) {
     KeepLevelLocked(queued);
     queued = std::max(queued, SDL_GetAudioStreamQueued(m_stream));  // with a refill's silence
     const uint32_t maxQueued = QueueLimitBytesLocked();
-    if (static_cast<uint64_t>(queued) + static_cast<uint64_t>(std::max(incomingBytes, 0)) > maxQueued) {
+    const uint64_t after = static_cast<uint64_t>(queued) + static_cast<uint64_t>(std::max(incomingBytes, 0));
+    if (m_targetMs != 0) {
+        // Over the limit: drop what comes in until the queue is back near its target, so the time the queue had over
+        // it is skipped at one point (the dropped blocks are contiguous) instead of played faster.
+        if (m_trimming && after <= BytesForMsLocked(m_targetMs + kTrimToMs)) {
+            m_trimming = false;
+            m_levelMs = -1.0;  // the level starts over here
+            // Rare (a stall's catch-up), so each is logged, up to a limit: a player's log shows the skips.
+            if (m_stats.trims <= 50) {
+                const double bytesPerMs = static_cast<double>(m_spec.freq) * m_spec.channels * sizeof(int16_t) / 1000.0;
+                RT_LOGF(RT_TAG_AUDIO, "output queue over its target by more than %u ms: skipped %.1f ms of sound to it%s\n",
+                        kTrimAboveMs, bytesPerMs > 0 ? static_cast<double>(m_trimStartBytes) / bytesPerMs : 0.0,
+                        m_stats.trims == 50 ? " (no more of these lines)" : "");
+            }
+        }
+        if (!m_trimming && after > maxQueued) {
+            m_trimming = true;
+            ++m_stats.trims;
+            m_trimStartBytes = 0;
+        }
+        if (m_trimming) {
+            ++m_stats.dropped;
+            m_stats.trimmedBytes += static_cast<uint64_t>(std::max(incomingBytes, 0));
+            m_trimStartBytes += static_cast<uint64_t>(std::max(incomingBytes, 0));
+            return false;
+        }
+        return true;
+    }
+    if (after > maxQueued) {
         ++m_stats.dropped;
         // Match Dolphin's FIFO overflow behavior: preserve the continuous audio
         // already queued and discard the new block.  Clearing SDL's entire
