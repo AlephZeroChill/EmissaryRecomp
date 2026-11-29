@@ -93,10 +93,11 @@ inline void LeanMarkBlockPair(uint32_t canonical) {
 // Guarded code (the JIT's, src/jit/jit_x64.cpp): compiled blocks that lie wholly in 4 KiB pages registered as executable
 // (where every guest store takes the checked path, which marks through Mark below) and that skip the dirty-mark test on
 // their linked entries. Instead, a mark of one of their blocks drops them at once, before compiled code can follow a link
-// slot to them: guardChunks has a byte per 64 KiB chunk and guardLines a bit per mark (one per 64 bytes) under guarded
+// slot to them: guardChunks has a byte per 4 KiB page and guardLines a bit per mark (one per 64 bytes) under guarded
 // code, set by the interpreter's block cache, which installs guardedWritten (it drops the guarded blocks under the
 // canonical range written). Every other writer that marks a byte of such a page marks through Mark or LeanMarkRange too
-// (natives that write marks themselves test the store policy first, and the policy flags these pages' chunks).
+// (natives that write marks themselves test the store policy first, and the policy flags these pages).
+inline constexpr uint32_t kGuardPageShift=12;  // guardChunks: kLeanDirtyBlocks*64 >> 12 bytes
 inline uint8_t* guardChunks=nullptr;
 inline uint64_t* guardLines=nullptr;
 inline void (*guardedWritten)(uint32_t canonical,size_t size)=nullptr;
@@ -112,14 +113,17 @@ BRAWL_DIRTY_MEMORY_SLOW inline void GuardedLinesTest(uint32_t canonical,size_t s
     }
 }
 inline void NoteGuarded(uint32_t canonical,size_t size) {
-    if(guardChunks!=nullptr && size!=0 && guardChunks[canonical>>16]!=0) [[unlikely]] GuardedLinesTest(canonical,size);
+    // both ends: a write of up to 64 bytes may cross into the next page
+    if(guardChunks!=nullptr && size!=0 &&
+       (guardChunks[canonical>>kGuardPageShift]|guardChunks[((size_t(canonical)+size-1)&kLeanDirtyMask)>>kGuardPageShift])!=0)
+        [[unlikely]] GuardedLinesTest(canonical,size);
 }
 BRAWL_DIRTY_MEMORY_SLOW inline void LeanMarkRange(uint32_t canonical,size_t size) {
     const size_t first=canonical>>6;
     const size_t last=(size_t(canonical)+size-1)>>6;
     std::memset(leanBlocks+first,1,(last<kLeanDirtyBlocks?last:kLeanDirtyBlocks-1)-first+1);
     if(guardChunks!=nullptr)
-        for(size_t c=first>>10;c<=(last>>10) && c<(size_t{1}<<14);++c)
+        for(size_t c=first>>(kGuardPageShift-6);c<=(last>>(kGuardPageShift-6)) && c<(size_t{1}<<(30-kGuardPageShift));++c)
             if(guardChunks[c]!=0) { GuardedLinesTest(canonical,size); break; }
 }
 #endif
