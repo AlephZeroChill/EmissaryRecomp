@@ -1178,7 +1178,7 @@ void BlockEmitter::Finish() {
         a.lea(rdx, a.ptr[a.rip + exits_[i].slot]);
         JmpAbs(g_shared.exitSlot);
         if (exits_[i].patchOffset != Exit::kNoPatch) {
-            a.L(exits_[i].far);
+            a.L(exits_[i].farJump);
             a.jmp(a.ptr[a.rip + exits_[i].slot]);
         }
     }
@@ -1225,7 +1225,7 @@ void BlockEmitter::Finish() {
         slot->group = 0;
         if (exits_[i].patchOffset != Exit::kNoPatch && codeBase[exits_[i].patchOffset] == 0xE9u) {
             slot->patchSite = codeBase + exits_[i].patchOffset;
-            slot->farTramp = exits_[i].far.getAddress();
+            slot->farTramp = exits_[i].farJump.getAddress();
         } else {
             slot->patchSite = nullptr;
             slot->farTramp = nullptr;

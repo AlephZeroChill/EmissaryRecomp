@@ -371,7 +371,7 @@ private:
         uint32_t pc;
         uint32_t patchOffset;  // offset of 5-byte `jmp rel32` in block buffer, or kNoPatch for indirect
         Xbyak::Label stub;
-        Xbyak::Label far;      // `jmp [rip + slot]` fallback when target lies outside ±2 GiB
+        Xbyak::Label farJump;  // `jmp [rip + slot]` fallback when target lies outside ±2 GiB
         Xbyak::Label slot;
         static constexpr uint32_t kNoPatch = ~0u;
     };
