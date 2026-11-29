@@ -1745,7 +1745,8 @@ void PatchedCallsContract() {
     SubState(0, false);
     BrawlDirtyMemory::MarksCleared();
     std::printf("jit branch: with the patched calls' contract broken on purpose %u failed\n", noticed);
-    if (noticed == 0) {
+    // (a host without call links, no host calls between blocks: x64::kDirectCalls, has no contract to break)
+    if (noticed == 0 && PpcInterpreter::detail::x64::kDirectCalls) {
         std::fprintf(stderr, "FAIL: a guard byte drop or redirect bound move without NotePatchedCallsChanged was not noticed\n");
         ++g_failures;
     }
@@ -2161,14 +2162,17 @@ void SubFramesUsed() {
             }
             return g_subWrapperRuns - before;
         };
+        // a host without host calls between blocks (x64::kDirectCalls: Linux x86-64 only) calls every patched function through its
+        // wrapper: three a run, one with function 1 unpatched
+        const uint64_t wrapped = PpcInterpreter::detail::x64::kDirectCalls ? 0 : 1;
         runs(4, 0, false, true);  // compiled and linked
-        CHECK(runs(10, 0, false, true) == 0);
+        CHECK(runs(10, 0, false, true) == 30 * wrapped);
         const uint64_t translations = g_subTranslationRuns;
-        CHECK(runs(10, 2, false, true) == 0);    // function 1 unpatched: its translation, function 2 not called
+        CHECK(runs(10, 2, false, true) == 10 * wrapped);  // function 1 unpatched: its translation, function 2 not called
         CHECK(g_subTranslationRuns - translations == 10);
         CHECK(runs(10, 0, true, true) == 30);    // the redirect bound: every call through its wrapper
-        CHECK(runs(10, 0, false, false) == 0);   // Run's frame (a jit_enter frame) calls in subcall frames too
-        CHECK(runs(10, 0, false, true) == 0);
+        CHECK(runs(10, 0, false, false) == 30 * wrapped);  // Run's frame (a jit_enter frame) calls in subcall frames too
+        CHECK(runs(10, 0, false, true) == 30 * wrapped);
         PpcInterpreter::ClearEngineOverride();
     }
     SubState(0, false);
