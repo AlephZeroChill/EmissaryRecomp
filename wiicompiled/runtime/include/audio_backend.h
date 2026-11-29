@@ -45,6 +45,7 @@ public:
         uint64_t refillBytes = 0;
         float rateMin = 1.0f;
         float rateMax = 1.0f;
+        uint64_t fadedEdges = 0;  // gaps whose start was faded out (and whose end faded in): "Gap edges"
     };
     Stats GetStats() const;
     void ResetRateRange();
@@ -99,6 +100,18 @@ private:
     bool m_trimming = false;            // cutting the queue back to its target: blocks dropped until it is there
     uint64_t m_trimStartBytes = 0;      // the sound this cut has skipped so far
     std::vector<uint8_t> m_silence;
+
+    // The ends of the gaps in the sound (audio_backend.cpp, "Gap edges"). Read and written only with the stream's own
+    // lock held: SDL holds it around OnDeviceRead, the game thread takes it (SDL_LockAudioStream) in PutBlockLocked
+    // and PutSilenceLocked.
+    bool PutBlockLocked(const int16_t* samples, int bytes);
+    bool PutSilenceLocked(uint32_t bytes);
+    static constexpr int kMaxEdgeChannels = 8;
+    int16_t m_tail[kMaxEdgeChannels] = {};  // the last frame queued: where the sound stands when a gap starts
+    bool m_tailSilent = true;               // the queue ends in silence (a fade out, the prefill, a refill)
+    bool m_blendNext = true;                // the next block starts from m_tail, not at once
+    std::vector<int16_t> m_blendBuffer;
+    std::atomic<uint64_t> m_fadedEdges{0};  // fades out put in by OnDeviceRead and PutSilenceLocked
 
 #if defined(__SWITCH__)
     // SDL3 has no Horizon audio driver: m_stream is a device-less SDL stream (rate conversion and gain), drained into

@@ -293,7 +293,8 @@ void AudioReport(char* out, size_t size) {
     // re-runs and the load waits: what the audio has to follow), the blocks held for re-runs against the re-runs' own
     // time, those played while a re-run ran, and what the output queue did (its latency, blocks it dropped as full,
     // the times the device ran dry and how much silence that was, the silence that filled the queue again after, the
-    // times it was cut back to its target and the sound that skipped, and the playback rate's range: audio_backend.cpp).
+    // times it was cut back to its target and the sound that skipped, the playback rate's range, and the gaps whose
+    // edges were faded: audio_backend.cpp).
     const auto& m = s_pacingMark;
     const AudioHleStats a = Audio_HLE_Stats();
     const AudioBackend::Stats o = AudioBackend::Instance().GetStats();
@@ -309,7 +310,7 @@ void AudioReport(char* out, size_t size) {
                   "recomp audio: played %llu blocks (%.3f s) for %.3f s shown (%.2f%%), held %llu for re-runs (%.3f s; "
                   "re-runs %.3f s), %llu in load waits, %llu played during re-runs, %llu muted; output queue avg %.1f ms, "
                   "max %.1f ms, %llu of %llu blocks dropped (full), ran dry %llu times (%.1f ms short), refilled %.1f ms, "
-                  "trimmed %llu times (%.1f ms), rate [%.4f, %.4f]",
+                  "trimmed %llu times (%.1f ms), rate [%.4f, %.4f], faded %llu gap edges",
                   (unsigned long long)played, double(played) * block, shown,
                   shown > 0 ? 100.0 * double(played) * block / shown : 0.0, (unsigned long long)rerunsHeld,
                   double(rerunsHeld) * block, rerun, (unsigned long long)loadsHeld,
@@ -320,7 +321,7 @@ void AudioReport(char* out, size_t size) {
                   (unsigned long long)offered, (unsigned long long)(o.ranDry - m.output.ranDry),
                   double(o.shortBytes - m.output.shortBytes) * perMs, double(o.refillBytes - m.output.refillBytes) * perMs,
                   (unsigned long long)(o.trims - m.output.trims), double(o.trimmedBytes - m.output.trimmedBytes) * perMs,
-                  double(o.rateMin), double(o.rateMax));
+                  double(o.rateMin), double(o.rateMax), (unsigned long long)(o.fadedEdges - m.output.fadedEdges));
 }
 
 Pad LocalPad(int chan) {
