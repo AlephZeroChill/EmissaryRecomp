@@ -241,13 +241,36 @@ void ProtectVariantRegions() {
             g_guardedPages[index / 32].fetch_or(1u << (index % 32), std::memory_order_release);
         }
     }
+    // Head-open pages (recomp_mod_loader.h, g_headOpenPages), published before the pages are registered (which rebuilds
+    // the store policy): a page here holds no translated function code (Protect, which clears the flag for its pages,
+    // has not run yet), so a store needs the checked path only for the variant words on it. When none lies in the
+    // page's first 8 bytes, a store starting in the page before (at most 8 bytes) cannot reach one, and the page
+    // before need not be flagged for it.
+    const auto wordInHead = [](uint32_t page) {
+        for (const uint32_t v : g_variantsByPage[page]) {
+            const MkwCodeVariant& variant = g_mkwCodeVariants[v];
+            for (uint32_t g = variant.firstGuard; g < variant.firstGuard + variant.guardCount; ++g) {
+                const uint64_t start = g_mkwCodeVariantGuards[g * 3];
+                const uint64_t end = start + uint64_t{g_mkwCodeVariantGuards[g * 3 + 1]} * 4u;
+                if (start < uint64_t{page} + 8u && end > page) return true;
+            }
+        }
+        return false;
+    };
+    size_t headOpen = 0;
+    for (const uint32_t page : pages) {
+        if (wordInHead(page)) continue;
+        RecompMod::g_headOpenPages[RecompMod::HeadOpenIndex(page)].store(1, std::memory_order_relaxed);
+        ++headOpen;
+    }
     for (size_t i = 0; i < pages.size();) {  // consecutive pages as one range
         size_t j = i + 1;
         while (j < pages.size() && pages[j] == pages[j - 1] + kPage) ++j;
         RecompMod::RegisterExecutableRange(pages[i], pages[j - 1] + kPage, "code variant dependencies");
         i = j;
     }
-    RT_LOGF(RT_TAG_MOD, "[mods] code variants: %zu page(s) of hook bodies write-trapped\n", pages.size());
+    RT_LOGF(RT_TAG_MOD, "[mods] code variants: %zu page(s) of hook bodies write-trapped, %zu head-open\n", pages.size(),
+            headOpen);
 }
 
 void DirtyVariantsOnPageLocked(uint32_t page) {
@@ -631,6 +654,10 @@ void Protect(uint32_t start, uint32_t end, const char* name) {
         SnapshotLocked(start, end);
         for (uint64_t page = start / kPage; page * kPage < end; ++page) {
             g_guardedPages[page / 32].fetch_or(1u << (page % 32), std::memory_order_release);
+            // guarded code on the page: a store reaching any of its bytes takes the checked path (before the store
+            // policy is rebuilt for the range below)
+            RecompMod::g_headOpenPages[RecompMod::HeadOpenIndex(static_cast<uint32_t>(page * kPage))].store(
+                0, std::memory_order_relaxed);
         }
         g_active.store(true, std::memory_order_release);
     }

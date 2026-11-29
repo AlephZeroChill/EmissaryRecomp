@@ -60,8 +60,11 @@ inline constexpr uint32_t kLeanChunkShift = 16;
 // itself; as separate globals each cost a reload per access (a guest store may alias any global). Their own
 // pages are policy-flagged, so a stray guest store there takes the checked path instead.
 // A policy byte is set where a store whose FIRST byte lies in the page must take the checked path: the page itself
-// needs it (outside the regions, MMIO, guarded code), or the next page holds guarded code (a store of up to 8 bytes
-// starting in this page may end there; LeanTryStore tests only its first byte). RefreshLeanStorePolicy.
+// needs it (outside the regions, MMIO, guarded code), or the next page holds guarded code and is not head-open (a store
+// of up to 8 bytes starting in this page may end there; LeanTryStore tests only its first byte; a head-open page,
+// RecompMod::g_headOpenPages, needs no checked path for its first 8 bytes). RefreshLeanStorePolicy. So a store may write
+// the first bytes of a flagged page inline: code that relies on every store to a page taking the checked path tests the
+// page before as well (detail::JitGuardedLine).
 inline constexpr uint32_t kLeanDirtyOffset = 0x3E000000u;   // kLeanWindowSize / 64 + 1 bytes
 inline constexpr uint32_t kLeanPolicyOffset = 0x3F800000u;  // kLeanWindowSize >> kLeanPolicyShift bytes (256 KiB)
 // The window's host base, set once by Memory::Init (SetLeanBase) before any guest code runs and never changed after.

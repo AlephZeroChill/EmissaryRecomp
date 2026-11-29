@@ -79,6 +79,7 @@ std::atomic<bool> g_executableWriteGuardEnabled{false};
 std::atomic<uint8_t> g_executableWriteGuardPages[kExecutableWriteGuardPageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardCoarsePages[kExecutableWriteGuardCoarsePageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardMidPages[kExecutableWriteGuardMidPageCount]{};
+std::atomic<uint8_t> g_headOpenPages[kHeadOpenPageCount]{};
 uint32_t CurrentTranslatedExecutionAddress() noexcept { return 0; }
 // The address of the last store the checked path reported as one into code (guest_memory_map_tests reads it).
 std::atomic<uint32_t> g_testLastExecutableWrite{0};

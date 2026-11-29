@@ -2806,7 +2806,13 @@ bool JitGuardedLine(uint32_t segmentStart, uint32_t mark) noexcept {
     const uint32_t address = (segmentStart & ~MemoryInline::kLeanMask) | (mark << 6);
     if (RecompMod::g_executableWriteGuardPages[address >> RecompMod::kExecutableWriteGuardPageShift].load(std::memory_order_relaxed) == 0)
         return false;
-    return MemoryInline::LeanStoreNeedsPolicy(address);
+    if (!MemoryInline::LeanStoreNeedsPolicy(address)) return false;
+    // A page's first line is reached by a store starting in the page before (up to 8 bytes), which takes the checked
+    // path only where that page's policy byte is set (not before a head-open page: RefreshLeanStorePolicy). The byte
+    // before, in the same view (at a view's first byte: the window's last page, which is always flagged).
+    if ((address & ((1u << RecompMod::kExecutableWriteGuardPageShift) - 1u)) < 64u)
+        return MemoryInline::LeanStoreNeedsPolicy(address - 1u);
+    return true;
 #else
     (void)segmentStart;
     (void)mark;

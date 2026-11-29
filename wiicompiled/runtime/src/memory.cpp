@@ -141,11 +141,12 @@ template <typename T>
 void MemoryInline::WriteResolvedFallback(uint32_t addr, T value) {
     HZ_PERF_ADD(kHzFallbackWrites, 1);
 #if MKW_LEAN_MEMORY
-    // The lean policy flags a 4 KiB page that holds guarded code and the page before it (RefreshLeanStorePolicy), so a
-    // store to the page before code, and a store from a runtime native or the interpreter that tests whole pages, may
-    // come here for bytes that hold no code. For a cached-view MEM1/MEM2 store whose pages hold no guarded code, the checked path below ends in exactly the
-    // lean store (WriteScalar: no-op test, dirty mark, HandleExecutableWrite finds no guard, the bytes), so do that
-    // here: dirty marks and the bytes, as LeanTryStore does for an unflagged chunk.
+    // The lean policy flags a 4 KiB page that holds guarded code and, unless the code page is head-open, the page before
+    // it (RefreshLeanStorePolicy), so a store to the page before code, and a store from a runtime native or the
+    // interpreter that tests whole pages, may come here for bytes that hold no code. For a cached-view MEM1/MEM2 store
+    // whose pages hold no guarded code, the checked path below ends in exactly the lean store (WriteScalar: no-op test,
+    // dirty mark, HandleExecutableWrite finds no guard, the bytes), so do that here: dirty marks and the bytes, as
+    // LeanTryStore does for an unflagged chunk.
     {
         const uint32_t offset = addr & 0x0FFFFFFFu;
         const uint32_t top = addr >> 28;
@@ -284,12 +285,15 @@ void StoreViewSync(const uint8_t* policy);
 // window (most of those pages have no backing at all: BackLeanWindow); the MMIO window, so GX FIFO and register writes
 // reach their handlers; every page holding guarded code (the 4 KiB executable write guard), so writes into code still
 // reach GuestCodePatch. Indexing by the masked address makes every view (physical, cached, uncached) of a page share its
-// flag. Then the store policy is `own` plus the page before each page of guarded code: LeanTryStore tests only the
-// first byte's page, and a store of up to 8 bytes may end in the next page (WriteResolvedFallback tests both ends, as
-// the checked path's guard does). The store view (StoreViewSync) follows `own`: a store faults on whichever byte it
-// touches in a read-only page.
+// flag. Then the store policy is `own` plus the page before each page of guarded code that is not head-open: LeanTryStore
+// tests only the first byte's page, and a store of up to 8 bytes may end in the next page (WriteResolvedFallback tests
+// both ends, as the checked path's guard does). A head-open page (RecompMod::g_headOpenPages: guarded only as a code
+// variant dependency, no variant word in its first 8 bytes) needs no checked path for the bytes such a store reaches
+// there, so the page before stays clear for it. The store view (StoreViewSync) follows `own`: a store faults on
+// whichever byte it touches in a read-only page.
 // So a store takes the inline path exactly when no byte of it lies in a page holding guarded code (or outside the
-// regions or in MMIO, as before), which is when WriteResolvedFallback's fast exit did the same marks and bytes.
+// regions or in MMIO, as before), except a store starting in the page before a head-open page that ends in that page's
+// first bytes; elsewhere that is when WriteResolvedFallback's fast exit did the same marks and bytes.
 void RefreshLeanStorePolicy() {
     constexpr uint64_t kChunks = MemoryInline::kLeanWindowSize >> MemoryInline::kLeanPolicyShift;
     constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;
@@ -300,7 +304,8 @@ void RefreshLeanStorePolicy() {
     uint8_t* const rangePolicy = MemoryInline::LeanBaseAtInit() + MemoryInline::kLeanRangePolicyOffset;
     std::memset(rangePolicy, 1, kChunks);
     std::memset(policy, 1, kChunks);
-    static std::vector<uint8_t> own(kChunks), code(kChunks);  // per page: needs the checked path; holds guarded code
+    // per page: needs the checked path; holds guarded code; a store ending in its first bytes needs the checked path
+    static std::vector<uint8_t> own(kChunks), code(kChunks), headNeeds(kChunks);
     std::fill(own.begin(), own.end(), uint8_t{1});
     std::fill(code.begin(), code.end(), uint8_t{0});
     for (const auto& region : Regions()) {
@@ -322,20 +327,34 @@ void RefreshLeanStorePolicy() {
             if (RecompMod::g_executableWriteGuardPages[first + sub].load(std::memory_order_relaxed) != 0)
                 code[(((first + sub) << MemoryInline::kWritableSubPageShift) & MemoryInline::kLeanMask) >> kShift] = 1;
     }
+    // Guarded code whose page is not head-open (recomp_mod_loader.h: its index is the page's window offset, as here).
+    static_assert(RecompMod::kHeadOpenPageCount == kChunks, "one head-open flag per policy page");
+    for (uint64_t chunk = 0; chunk < kChunks; ++chunk)
+        headNeeds[chunk] = static_cast<uint8_t>(
+            code[chunk] != 0 && RecompMod::g_headOpenPages[chunk].load(std::memory_order_relaxed) == 0);
     // A bank's copies (MEM1's mirrors) share their code flags: a store to code through any copy takes the checked path,
-    // where WriteScalar hands GuestCodePatch the code's own address (GuestMemoryMap::Canonical).
+    // where WriteScalar hands GuestCodePatch the code's own address (GuestMemoryMap::Canonical). The head flags merge the
+    // same way (computed before the merge, where only the copy the code was registered at has it), so every copy of a
+    // head-open page is head-open and every copy of any other guarded page is not.
     for (const LeanBankCopies& bank : g_leanBankCopies) {
         if (bank.offsets.size() < 2) continue;
         for (uint64_t chunk = 0; chunk < (bank.size >> kShift); ++chunk) {
-            uint8_t flags = 0;
-            for (const uint64_t offset : bank.offsets) flags |= code[(offset >> kShift) + chunk];
-            for (const uint64_t offset : bank.offsets) code[(offset >> kShift) + chunk] = flags;
+            uint8_t flags = 0, head = 0;
+            for (const uint64_t offset : bank.offsets) {
+                flags |= code[(offset >> kShift) + chunk];
+                head |= headNeeds[(offset >> kShift) + chunk];
+            }
+            for (const uint64_t offset : bank.offsets) {
+                code[(offset >> kShift) + chunk] = flags;
+                headNeeds[(offset >> kShift) + chunk] = head;
+            }
         }
     }
     for (uint64_t chunk = 0; chunk < kChunks; ++chunk) own[chunk] |= code[chunk];
-    // the store policy: own, and the page before guarded code (the window's last page is own: the runtime's tables)
+    // the store policy: own, and the page before guarded code that is not head-open (the window's last page is own: the
+    // runtime's tables)
     for (uint64_t chunk = 0; chunk < kChunks; ++chunk)
-        policy[chunk] = static_cast<uint8_t>(own[chunk] | (chunk + 1 < kChunks ? code[chunk + 1] : uint8_t{1}));
+        policy[chunk] = static_cast<uint8_t>(own[chunk] | (chunk + 1 < kChunks ? headNeeds[chunk + 1] : uint8_t{1}));
     // A resolved write range of at most 4 KiB (kLeanMaxSegmentRange) starting in page c lies in c and c + 1 (the last
     // page's next one is past the window: its byte stays set), and so does every byte of every store in it: its one test
     // reads both pages' own needs (the page after c + 1 cannot matter, as it would for a single store starting there).
