@@ -728,6 +728,9 @@ if(MKW_BUILD_INTERPRETER_TESTS)
         add_executable(mkw_jit_core_tests tests/jit_core_tests.cpp)
         mkw_configure_interpreter_test(mkw_jit_core_tests)
         add_test(NAME mkw_jit_core_tests COMMAND mkw_jit_core_tests)
+        # the inline cache's exact hit counts (hot ways of untranslated targets hit before the counted probe)
+        add_test(NAME mkw_jit_core_nohotways_tests COMMAND mkw_jit_core_tests)
+        set_tests_properties(mkw_jit_core_nohotways_tests PROPERTIES ENVIRONMENT "BRAWL_JIT_HOT_IC_WAYS=0")
     endif()
 
     # The memory map (include/guest_memory_map.h, Memory::Init) against Dolphin's decode, page by page, and MEM1's

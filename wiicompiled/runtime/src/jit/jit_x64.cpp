@@ -78,10 +78,6 @@ bool HotIcWaysOn() {
     static const bool on = SwitchOn("BRAWL_JIT_HOT_IC_WAYS");
     return on;
 }
-bool OutlineIndirectOn() {
-    static const bool on = SwitchOn("BRAWL_JIT_OUTLINE_INDIRECT");
-    return on;
-}
 bool InlineEpochOn() {
     static const bool on = SwitchOn("BRAWL_JIT_INLINE_EPOCH");
     return on;
@@ -178,7 +174,7 @@ namespace {
 struct Counters {
     std::atomic<uint64_t> compiled{0}, compileFailed{0}, codeBytes{0}, links{0}, retires{0}, enters{0}, cachesCreated{0},
         cachesDestroyed{0}, compiledOps{0}, compileNanos{0}, cacheHits{0}, cacheMisses{0}, staleStubs{0}, staleStubFailures{0},
-        selfLoops{0}, guarded{0}, wayPatches{0}, wayFills{0}, orderFlips{0};
+        selfLoops{0}, guarded{0}, wayPatches{0}, wayFills{0}, orderFlips{0}, hotWayFills{0}, hotWayReplaces{0};
 };
 Counters g_counters;
 // Ops compiled, per kind: [0] with native code, [1] as a call to the interpreter's handler (a fused pair counts once, at
@@ -1234,6 +1230,36 @@ void BlockEmitter::EmitWayCall(uint32_t site, uint32_t way, const Xbyak::Label& 
 
 Xbyak::Label& BlockEmitter::WaysRecord(uint32_t site) { return waySites_[site].record; }
 
+static void EmitCount(Xbyak::CodeGenerator& a, std::atomic<uint64_t>& counter);
+
+uint32_t BlockEmitter::NewHotWays() {
+    if (!HotWaysRoom()) throw EmitError{"hot ways"};
+    caches_[1].probed = true;  // the record names cache 1, whose entries must be emitted
+    return hotSiteCount_++;
+}
+
+void BlockEmitter::EmitHotWays(uint32_t site) {
+    HotSite& h = hotSites_[site];
+    for (uint32_t k = 0; k < 2; ++k) {
+        a.db(0x3D);  // cmp eax, imm32 (never the imm8 form: the key is written at run time)
+        h.key[k] = static_cast<uint32_t>(a.getSize());
+        a.dd(JitLink::kNoKey);
+        h.jcc[k] = static_cast<uint32_t>(a.getSize());
+        a.je(h.after, Xbyak::CodeGenerator::T_NEAR);  // 0F 84 rel32, patched like ExitLinkedIf's jcc
+    }
+    a.L(h.after);
+}
+
+void BlockEmitter::ExitHotWaysMiss(uint32_t site) {
+    if (Opts().stats) EmitCount(a, g_counters.cacheMisses);
+    if (diag::ChurnOn()) {  // BRAWL_JIT_CHURN
+        a.mov(r8, reinterpret_cast<uint64_t>(diag::CounterCell(diag::kJitCacheMisses)));
+        a.inc(a.qword[r8]);
+    }
+    a.lea(rdx, a.ptr[a.rip + hotSites_[site].record]);
+    JmpAbs(g_shared.exitSlot);
+}
+
 bool BlockEmitter::EmitOrderSwitch(const Xbyak::Label& cacheFirst) {
     if (!OrderSwitchRoom()) return false;
     orderSwitch_[orderSwitchCount_] = static_cast<uint32_t>(a.getSize());
@@ -1903,6 +1929,11 @@ void BlockEmitter::Finish() {
         a.L(waySites_[i].record);
         for (unsigned w = 0; w < sizeof(JitCallWays) / 8; ++w) a.dq(0);
     }
+    static_assert(sizeof(JitHotWays) % 8 == 0);
+    for (uint32_t i = 0; i < hotSiteCount_; ++i) {  // the hot ways' records (JitHotWays): filled in below
+        a.L(hotSites_[i].record);
+        for (unsigned w = 0; w < sizeof(JitHotWays) / 8; ++w) a.dq(0);
+    }
     const bool orderSwitches = orderSwitchCount_ != 0 && caches_[1].probed;
     if (orderSwitches) {  // the probe-order switches (EmitOrderSwitch): filled in below
         a.L(orderRecord_);
@@ -1943,6 +1974,27 @@ void BlockEmitter::Finish() {
         }
         w->budget = kWayPatches;
         w->reserved = 0;
+    }
+    for (uint32_t i = 0; i < hotSiteCount_; ++i) {
+        JitHotWays* const r = reinterpret_cast<JitHotWays*>(const_cast<uint8_t*>(hotSites_[i].record.getAddress()));
+        const HotSite& h = hotSites_[i];
+        const void* const after = h.after.getAddress();
+        for (uint32_t k = 0; k < 2; ++k) {
+            if (h.key[k] == 0 || h.jcc[k] == 0 || codeBase[h.jcc[k]] != 0x0Fu || codeBase[h.jcc[k] + 1] != 0x84u) throw EmitError{"a hot way"};
+            JitLink& w = r->way[k];
+            w.target = w.unlinked = after;
+            w.next = nullptr;
+            w.prev = nullptr;
+            w.to = nullptr;
+            w.key = JitLink::kNoKey;
+            w.group = JitHotWays::kGroup | k;  // only way[0] is the record (Link)
+            w.patchSite = codeBase + h.jcc[k] + 1;  // as ExitLinkedIf's: patchSite + 1 is the rel32, patchSite + 5 the end
+            w.farTramp = after;  // a target out of a rel32's reach: no way (the code after the ways)
+            r->key[k] = codeBase + h.key[k];
+        }
+        r->cache = reinterpret_cast<JitLink*>(const_cast<uint8_t*>(caches_[1].slots.getAddress()));
+        r->budget = kWayPatches;
+        r->reserved = 0;
     }
     uint64_t* const orders = orderSwitches ? reinterpret_cast<uint64_t*>(const_cast<uint8_t*>(orderRecord_.getAddress())) : nullptr;
     for (uint32_t i = 0; orders != nullptr && i < orderSwitchCount_; ++i) {
@@ -2172,7 +2224,7 @@ bool CompileBlock(JitCodeCache& cache, Block& b) {
     const size_t code = 256 + static_cast<size_t>(b.count) * kMaxBytesPerOp;
     const size_t data = 64 + 8 * (1 + BlockEmitter::kMaxEpochSites) + BlockEmitter::kMaxExits * sizeof(JitLink) + sizeof(StaleCell) +
                         BlockEmitter::kMaxCells * kCellWays * sizeof(JitTargetCell) + BlockEmitter::kMaxWaySites * sizeof(JitCallWays) +
-                        8 * (1 + 2 * BlockEmitter::kMaxOrderSwitches) +
+                        8 * (1 + 2 * BlockEmitter::kMaxOrderSwitches) + BlockEmitter::kMaxWaySites * sizeof(JitHotWays) +
                         (BlockEmitter::kCacheEntries[0] + BlockEmitter::kCacheEntries[1]) * sizeof(JitLink) + 64 * BlockEmitter::kCaches +
                         16 * (BlockEmitter::kMaxConsts + 1);  // the float constants (Const128), 16-byte aligned
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -2370,8 +2422,48 @@ void LinkCached(JitLink& head, Block& to) {
     diag::Add(diag::kJitLinks);
 }
 
+// A site's hot ways (JitHotWays), handed over by its miss (BlockEmitter::ExitHotWaysMiss) with `to` found for the target: cache 1
+// links it as ExitDynamicMiss(1)'s miss would, then a way gets it (the way whose key is to's start, an empty one, or way 1 while the
+// budget lasts). A key is written only with its slot pointed at the code after the ways first: no key matches a slot aimed elsewhere.
+// Called only for a block whose code is not running on another thread (a code cache is a thread's).
+void LinkHotWays(JitHotWays& r, Block& to) {
+    LinkCached(*r.cache, to);
+    int way = -1;
+    uint32_t keys[2];
+    for (int k = 0; k < 2; ++k) std::memcpy(&keys[k], r.key[k], 4);
+    for (int k = 0; k < 2 && way < 0; ++k)
+        if (keys[k] == to.start) way = k;
+    for (int k = 0; k < 2 && way < 0; ++k)
+        if (keys[k] == JitLink::kNoKey) {
+            way = k;
+            Bump(g_counters.hotWayFills);
+        }
+    if (way < 0) {
+        if (r.budget == 0) return;
+        --r.budget;
+        way = 1;
+        Bump(g_counters.hotWayReplaces);
+    }
+    JitLink& w = r.way[way];
+    if (w.to == &to && w.target == to.jitLinked && keys[way] == to.start) return;
+    if (keys[way] != to.start) {
+        Unlink(w);  // off its old block's list, aimed at the code after the ways, then the new key
+        w.target = w.unlinked;
+        PatchDirectJump(w, w.unlinked);
+        w.key = JitLink::kNoKey;
+        std::memcpy(r.key[way], &to.start, 4);
+    }
+    Aim(w, to);
+    Bump(g_counters.links);
+    diag::Add(diag::kJitLinks);
+}
+
 void Link(JitLink& slot, Block& to) {
     if (to.jitLinked == nullptr) return;
+    if ((slot.group & JitHotWays::kGroup) != 0) {  // a hot ways record (its way[0]; way[1] is never handed over: its stub is code)
+        if (slot.group == JitHotWays::kGroup) LinkHotWays(*reinterpret_cast<JitHotWays*>(&slot), to);
+        return;
+    }
     if (slot.group != 0) {
         LinkCached(slot, to);
         return;
@@ -2740,7 +2832,8 @@ JitX64Stats JitX64GetStats() {
                        get(g_counters.cachesDestroyed), get(g_counters.compiledOps), get(g_counters.compileNanos),
                        get(g_counters.cacheHits), get(g_counters.cacheMisses), get(g_counters.staleStubs),
                        get(g_counters.staleStubFailures), get(g_counters.selfLoops), get(g_counters.guarded),
-                       get(g_counters.wayPatches), get(g_counters.wayFills), get(g_counters.orderFlips)};
+                       get(g_counters.wayPatches), get(g_counters.wayFills), get(g_counters.orderFlips),
+                       get(g_counters.hotWayFills), get(g_counters.hotWayReplaces)};
 }
 
 // The x86-64 backend, or null when the host does not run generated code, or guest memory is not the lean window with

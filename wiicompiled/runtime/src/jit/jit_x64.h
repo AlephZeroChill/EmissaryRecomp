@@ -166,12 +166,9 @@ inline constexpr uint32_t kWayPatches = 64;
 //  HotIcWaysOn (BRAWL_JIT_HOT_IC_WAYS=0 off): a bctr or bctrl site (not a switch's table) tests two inline ways of untranslated
 //    targets in its hot code before anything else: `cmp eax, imm32; je rel32`, each je a link slot (JitHotWays) aimed at a target
 //    block's linked entry, so that a site whose targets are code the JIT compiled leaves straight from its hot code.
-//  OutlineIndirectOn (BRAWL_JIT_OUTLINE_INDIRECT=0 off): a bctr's probes after its first inline way of translated targets (the second
-//    way, the cell, the code cache's table, inline cache 1, the cell's other ways) and its tail call's rare returns are far code.
 //  InlineEpochOn (BRAWL_JIT_INLINE_EPOCH=0 off): a block's checked entry (the epoch test of entries from outside compiled code) is
 //    in its hot code, just before the linked entry it falls into, not in its far code.
 bool HotIcWaysOn();
-bool OutlineIndirectOn();
 bool InlineEpochOn();
 // Writes cell entry e into w's way 0 (way 0's old target into way 1), unless e is in a way already, `fill` and way 0 holds a target,
 // w's budget is spent, e's callee reads the cell entry (a shared routine: e's own routine could not be made) or is out of a call's
@@ -488,6 +485,16 @@ public:
     // calls). Once cache 1 links a target (x64::FlipProbeOrder, from LinkCached), each switch of the block becomes a `jmp` to
     // `cacheFirst`, where the site probes cache 1 first and goes on after the switch on a miss: an order, not a decision (every
     // target is found either way). False (nothing emitted) when the block has kMaxOrderSwitches already.
+    // A bctr's or bctrl's hot ways of untranslated targets (HotIcWaysOn; Linux x86-64): NewHotWays makes the site's record
+    // (JitHotWays, data after the block's code); EmitHotWays emits the two `cmp eax, imm32; je rel32` (eax the masked target), each je
+    // a link slot whose unlinked target is the code right after the ways (a key that matches a suspended or retired slot falls through
+    // to the site's other probes). ExitHotWaysMiss leaves for eax's pc through the dispatcher with the record as the link: the
+    // dispatcher's link (x64 Link) then links inline cache 1 as ExitDynamicMiss(1) does, and puts the target in a way. Only the
+    // interpret-here answers of a site go there (targets that are no translated function, the ones cache 1 holds).
+    bool HotWaysRoom() const { return kDirectCalls && HotIcWaysOn() && hotSiteCount_ < kMaxWaySites; }
+    uint32_t NewHotWays();
+    void EmitHotWays(uint32_t site);
+    void ExitHotWaysMiss(uint32_t site);
     static constexpr uint32_t kMaxOrderSwitches = 8;
     bool OrderSwitchRoom() const { return kDirectCalls && orderSwitchCount_ < kMaxOrderSwitches && labelCount_ + 24 < kMaxLabels; }
     bool EmitOrderSwitch(const Xbyak::Label& cacheFirst);
@@ -790,6 +797,12 @@ private:
     };
     WaySite waySites_[kMaxWaySites];
     uint32_t waySiteCount_ = 0;
+    struct HotSite {
+        Xbyak::Label record, after;
+        uint32_t key[2] = {}, jcc[2] = {};  // offsets from the buffer's start: each way's imm32, each way's jcc (its 0F byte)
+    };
+    HotSite hotSites_[kMaxWaySites];
+    uint32_t hotSiteCount_ = 0;
     uint32_t orderSwitch_[kMaxOrderSwitches] = {};  // offsets of the switches' nops
     const Xbyak::Label* orderTarget_[kMaxOrderSwitches] = {};
     uint32_t orderSwitchCount_ = 0;
@@ -823,6 +836,24 @@ struct JitLink {
     static constexpr uint32_t kNoKey = 1;  // no guest pc equals it (pcs are word aligned)
 };
 
+// A bctr's or bctrl's hot ways of untranslated targets (x64::HotIcWaysOn, BlockEmitter::EmitHotWays), data after the block's code.
+// Each way is a `cmp eax, imm32; je rel32` in the hot code; the je is the patch site of way[k], a link slot like ExitLinkedIf's (its
+// patchSite is the jcc's address + 1), so that a target block that is dropped suspends it, one that is retired resets it, and a
+// refresh aims it again, exactly as every other slot aimed at the block: a way enters only a block whose epoch is the current one.
+// Its unlinked target (and far trampoline) is the code after the ways, which goes on probing as if no way had matched: a key whose
+// slot is not aimed at a block is no hit. The site's miss hands the dispatcher &way[0] (group kGroup tells it from a slot or a
+// cache): x64 Link links the block's inline cache 1 (`cache`, its first entry) as before, then aims the way whose key is the
+// target's start, else writes the target into an empty way (key 1 = JitLink::kNoKey), else, while `budget` lasts, into way 1.
+struct JitHotWays {
+    static constexpr uint32_t kGroup = 0x80000000u;
+    JitLink way[2];
+    JitLink* cache;   // the block's inline cache 1 (its first entry)
+    uint8_t* key[2];  // each way's imm32 in the code
+    uint32_t budget;  // way 1 rewrites left once both ways hold targets
+    uint32_t reserved;
+};
+static_assert(sizeof(JitHotWays) == 160);
+
 // Counters of this process's backend (BRAWL_JIT_STATS prints them; the core's unit test reads them).
 struct JitX64Stats {
     uint64_t compiled, compileFailed, codeBytes, links, retires, enters, cachesCreated, cachesDestroyed;
@@ -835,6 +866,8 @@ struct JitX64Stats {
     uint64_t wayPatches = 0; // call sites' inline ways written by a target hit out of line (x64::JitCallWays)
     uint64_t wayFills = 0;   // by a site's first target
     uint64_t orderFlips = 0; // blocks whose bctrl/bctr sites were switched to probe inline cache 1 first (BlockEmitter::EmitOrderSwitch)
+    uint64_t hotWayFills = 0;     // hot ways of untranslated targets written into an empty way (JitHotWays)
+    uint64_t hotWayReplaces = 0;  // written over way 1's target (both ways full)
 };
 JitX64Stats JitX64GetStats();
 // What the condition register analysis did (jit_x64_cr.cpp): blocks analysed, compare and record-form CR writes not emitted,

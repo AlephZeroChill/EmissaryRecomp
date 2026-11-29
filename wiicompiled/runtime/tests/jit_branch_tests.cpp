@@ -2012,6 +2012,80 @@ bool IndirectHotWays() {
     return JitX64GetStats().wayPatches - before >= 3;
 }
 
+// bctrl and bctr sites whose targets are code the JIT compiles (leaf code of the program: no translated function), so that the sites'
+// hot ways (x64::JitHotWays) take them: one target, two alternating, four in turn (more than the ways: the inline cache and the ways'
+// rewrites), and the leaves' own code rewritten by the program while ways are aimed at them (`patch`: a guest store into the first
+// leaf at two points of the run; the runs also write that word before they start). Answers the ways written over all engines' runs.
+uint64_t HotIcWays() {
+    const uint64_t before = JitX64GetStats().hotWayFills + JitX64GetStats().hotWayReplaces;
+    for (int style = 0; style < 2; ++style)
+        for (int targets : {1, 2, 4})
+            for (int patch = 0; patch < 2; ++patch) {
+                constexpr int kCalls = 120;
+                Asm a;
+                Label table = a.NewLabel(), words = a.NewLabel(), loop = a.NewLabel(), done = a.NewLabel(), skip = a.NewLabel();
+                Label leaf[4] = {a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()};
+                a << mflr(0) << stw(0, 0, 1);
+                a.LiLabel(4, table) << stw(4, 4, 1) << li(5, kCalls) << stw(5, 8, 1);
+                a.LiLabel(4, words) << stw(4, 12, 1);
+                a.Bind(loop);
+                a << lwz(5, 8, 1) << cmpwi(0, 5, 0);
+                a.Bc(12, 2, done);
+                a << addi(5, 5, -1) << stw(5, 8, 1);
+                a << lwz(4, 12, 1) << lwz(9, 0, 4) << addi(4, 4, 4) << stw(4, 12, 1) << cmpwi(0, 9, 0);
+                a.Bc(12, 2, skip);
+                a.LiLabel(8, leaf[0]) << stw(9, 0, 8);  // rewrites the first leaf's first instruction
+                a.Bind(skip);
+                a << lwz(4, 4, 1) << lwz(6, 0, 4) << addi(4, 4, 4) << stw(4, 4, 1);
+                if (style == 0) {
+                    a << mtctr(6) << bctrl() << addi(10, 10, 1);
+                    a.B(loop);
+                } else {
+                    Label back = a.NewLabel();
+                    a.LiLabel(7, back) << mtlr(7) << mtctr(6) << bctr();
+                    a.Bind(back);
+                    a.B(loop);
+                }
+                a.Bind(done);
+                a << lwz(0, 0, 1) << mtlr(0) << blr();
+                for (int k = 0; k < 4; ++k) {
+                    a.Bind(leaf[k]);
+                    a << addi(3, 3, 13 + k) << ori(12, 3, 0x50u + static_cast<uint32_t>(k)) << add(11, 11, 3) << blr();
+                }
+                a.Bind(table);
+                const size_t tableIndex = a.Here();
+                for (int e = 0; e < kCalls + 2; ++e) a << 0u;
+                a.Bind(words);
+                const size_t wordsIndex = a.Here();
+                for (int e = 0; e < kCalls + 2; ++e) a << 0u;
+                Scenario s;
+                s.image = a.Finish();
+                const size_t leafAt = static_cast<size_t>(std::find(s.image.words.begin(), s.image.words.end(), addi(3, 3, 13)) - s.image.words.begin());
+                s.runs = [=](uint32_t base, std::vector<RunSpec>& runs) {
+                    Rng local(70 + style * 8 + targets * 2 + patch);
+                    for (int round = 0; round < 3; ++round) {
+                        RunSpec spec;
+                        spec.ctx = BaseState(local);
+                        spec.ctx.gpr[3] = local.Next();
+                        spec.ctx.gpr[11] = 0;
+                        // every leaf is 4 instructions
+                        spec.writes.push_back({static_cast<uint32_t>(4 * leafAt), addi(3, 3, patch != 0 ? 100 + round : 13)});
+                        for (int e = 0; e < kCalls; ++e) {
+                            const int k = targets == 1 ? 0 : targets == 2 ? (e & 1) : (e / 3) & 3;
+                            spec.writes.push_back({static_cast<uint32_t>(4 * (tableIndex + e)), base + 4u * static_cast<uint32_t>(leafAt + 4 * k)});
+                            uint32_t w = 0;
+                            if (patch != 0 && e == 40) w = addi(3, 3, 200 + round);
+                            if (patch != 0 && e == 85) w = addi(3, 3, -7);
+                            spec.writes.push_back({static_cast<uint32_t>(4 * (wordsIndex + e)), w});
+                        }
+                        runs.push_back(std::move(spec));
+                    }
+                };
+                RunCase(Fmt("hot ways %s, %d targets%s", style == 0 ? "bctrl" : "bctr", targets, patch != 0 ? ", leaf rewritten" : ""), s);
+            }
+    return JitX64GetStats().hotWayFills + JitX64GetStats().hotWayReplaces - before;
+}
+
 void CallTests() {
     ThinCalls();
     const uint64_t waysBefore = JitX64GetStats().wayFills, flipsBefore = JitX64GetStats().orderFlips;
@@ -2037,10 +2111,18 @@ void CallTests() {
         ++g_failures;
         std::fprintf(stderr, "FAIL indirect hot ways: the ways were not written by targets hit out of line\n");
     }
+    // the sites' hot ways of untranslated targets (x64::JitHotWays) were written, and only with BRAWL_JIT_HOT_IC_WAYS on
+    const char* hotWays = std::getenv("BRAWL_JIT_HOT_IC_WAYS");
+    const bool hotOn = hotWays == nullptr || *hotWays != '0';
+    if ((HotIcWays() != 0) != hotOn) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL hot ways: %s\n", hotOn ? "no way was written" : "ways written with BRAWL_JIT_HOT_IC_WAYS=0");
+    }
 #else
     (void)waysBefore;
     (void)flipsBefore;
     (void)IndirectHotWays();
+    (void)HotIcWays();
 #endif
     for (int depth : {1, 2, 3, 7, 8, 9, 12})
         for (int ret = 0; ret < 4; ++ret) PatchedChain(depth, ret, false);

@@ -845,6 +845,11 @@ uint32_t EmitBctrl(BlockEmitter& e, uint32_t index) {
         Xbyak::Label& never = e.NewLabel();
         Xbyak::Label& call = e.NewLabel();
         const uint32_t site = e.NewWays();
+        uint32_t hot = ~0u;  // the site's hot ways of untranslated targets (HotIcWaysOn): a hit jumps (lr is set: it is a jump)
+        if (e.HotWaysRoom()) {
+            hot = e.NewHotWays();
+            e.EmitHotWays(hot);
+        }
         EmitCacheFirstSwitch(e);
         a.lea(ArgReg(0), a.ptr[kCtxBase - kCtxBias]);
         e.EmitWayCompare(site, 0);
@@ -873,7 +878,7 @@ uint32_t EmitBctrl(BlockEmitter& e, uint32_t index) {
             g.call(g.qword[rdx + static_cast<int>(offsetof(JitTargetCell, fast))]);
             g.jmp(after, CodeGenerator::T_NEAR);
         });
-        e.Cold([&ways, &hit, &miss, &resume, &cell, index, site](BlockEmitter& c) {
+        e.Cold([&ways, &hit, &miss, &resume, &cell, index, site, hot](BlockEmitter& c) {
             CodeGenerator& g = c.a;
             g.L(ways);
             TableProbe(c, false, cell, hit);
@@ -893,7 +898,8 @@ uint32_t EmitBctrl(BlockEmitter& e, uint32_t index) {
             g.L(notMade);
             g.cmp(ecx, kReturnPending);
             g.je(pending);
-            c.ExitDynamicMiss(1);  // eax: the target
+            if (hot != ~0u) c.ExitHotWaysMiss(hot);  // eax: the target; the dispatcher links cache 1 and a hot way
+            else c.ExitDynamicMiss(1);  // eax: the target
             g.L(pending);
             c.ExitPending();
         });
@@ -1005,6 +1011,18 @@ bool JumpTableSite(const Block& b, uint32_t index) {
     return load != nullptr && load->kind == K::Lwzx && load->d == mtctr->d;
 }
 
+// A bctr's tail call (rdx: the cell entry, or `way` >= 0: that inline way's direct call); keeps rbp (JitFastCallFor: never
+// jit_subcall). The rollback loop frame goes to `generic`.
+void EmitBctrCall(BlockEmitter& e, Xbyak::Label& generic, int way, uint32_t site, const Xbyak::Label* never) {
+    CodeGenerator& g = e.a;
+    EmitLoopFrameTest(e, generic);
+    g.mov(ebp, e.Lr());
+    g.and_(ebp, ~3u);
+    g.lea(ArgReg(0), g.ptr[kCtxBase - kCtxBias]);
+    if (way < 0) g.call(g.qword[rdx + static_cast<int>(offsetof(JitTargetCell, fast))]);
+    else e.EmitWayCall(site, static_cast<uint32_t>(way), *never);
+}
+
 uint32_t EmitBctr(BlockEmitter& e, uint32_t index) {
     CodeGenerator& a = e.a;
     // A cached target is one the registry did not know when the dispatcher linked it, and the registry is fixed once
@@ -1016,66 +1034,69 @@ uint32_t EmitBctr(BlockEmitter& e, uint32_t index) {
     a.mov(eax, e.Ctr());
     a.and_(eax, ~3u);  // the empty entries' keys are 1 (JitTargetCell::kNoKey, JitLink::kNoKey): only a masked ctr never matches them
     uint32_t site = ~0u;  // the site's inline ways (JitCallWays), if it has them
+    uint32_t hot = ~0u;   // the site's hot ways of untranslated targets (JitHotWays), if it has them
     if (kDirectCalls) {
         // The cell holds the last translated targets this site jumped to (a tail call), their records and what to call for each
         // (JitFastCallFor); the inline cache (1) the untranslated ones, plain jumps. The two hold different pcs, so their order is
-        // free: the site's inline ways (JitCallWays: direct calls of its common translated targets), out of line the cell's newest
-        // target, the code cache's table, the inline cache, the cell's other targets; at a switch's table (its targets are code of
-        // the function) the inline cache first and no ways. The first target and one hit out of line 32 times go in the ways.
+        // free: the site's hot ways of untranslated targets (HotIcWaysOn: links to blocks, in the hot code), its inline ways
+        // (JitCallWays: direct calls of its common translated targets), out of line the cell's newest target, the code cache's
+        // table, the inline cache, the cell's other targets; at a switch's table (its targets are code of the function) the inline
+        // cache first and no ways. The first target and one hit out of line 32 times go in the ways.
         Xbyak::Label& hit = e.NewLabel();
         Xbyak::Label& ways = e.NewLabel();
         const bool table = JumpTableSite(e.block, index);
-        // the call (rdx: the cell entry, or `way` >= 0: that inline way's direct call); keeps rbp (JitFastCallFor: never jit_subcall)
-        const auto call = [&e, &generic](int way, uint32_t at, Xbyak::Label* never) {
-            CodeGenerator& g = e.a;
-            EmitLoopFrameTest(e, generic);
-            g.mov(ebp, e.Lr());
-            g.and_(ebp, ~3u);
-            g.lea(ArgReg(0), g.ptr[kCtxBase - kCtxBias]);
-            if (way < 0) g.call(g.qword[rdx + static_cast<int>(offsetof(JitTargetCell, fast))]);
-            else e.EmitWayCall(at, static_cast<uint32_t>(way), *never);
-        };
         if (table) {
             e.CacheProbe(1);
             a.cmp(eax, a.dword[a.rip + cell]);
             a.jne(ways, CodeGenerator::T_NEAR);
             a.lea(rdx, a.ptr[a.rip + cell]);
             a.L(hit);
-            call(-1, 0, nullptr);
+            EmitBctrCall(e, generic, -1, 0, nullptr);
             EmitDirectTailFinish(e);
+            a.L(ways);
+            TableProbe(e, true, cell, hit);
+            CellWays(e, cell, hit, generic);
         } else {
             Xbyak::Label& way1 = e.NewLabel();
             Xbyak::Label& slow = e.NewLabel();
             Xbyak::Label& after = e.NewLabel();
             Xbyak::Label& never = e.NewLabel();
             site = e.NewWays();
+            if (e.HotWaysRoom()) {
+                hot = e.NewHotWays();
+                e.EmitHotWays(hot);
+            }
             EmitCacheFirstSwitch(e);
             e.EmitWayCompare(site, 0);
             a.jne(way1, CodeGenerator::T_NEAR);
-            call(0, site, &never);
+            EmitBctrCall(e, generic, 0, site, &never);
             a.L(after);
+            // way 1, the cell's first entry, then the table, the inline cache and the cell's other entries
+            const auto rest = [&way1, &slow, &after, &never, &hit, &ways, &cell, &generic, site](BlockEmitter& c) {
+                CodeGenerator& g = c.a;
+                g.L(way1);
+                c.EmitWayCompare(site, 1);
+                g.jne(slow, CodeGenerator::T_NEAR);
+                EmitBctrCall(c, generic, 1, site, &never);
+                g.jmp(after, CodeGenerator::T_NEAR);
+                g.L(never);
+                g.ud2();  // a way's call before its key is written: no masked ctr equals kNoKey
+                g.L(slow);
+                g.cmp(eax, g.dword[g.rip + cell]);
+                g.jne(ways, CodeGenerator::T_NEAR);
+                g.lea(rdx, g.ptr[g.rip + cell]);
+                g.L(hit);
+                CountWayHit(c, site, c.NewLabel());
+                EmitBctrCall(c, generic, -1, 0, nullptr);
+                g.jmp(after, CodeGenerator::T_NEAR);
+                g.L(ways);
+                TableProbe(c, true, cell, hit);
+                c.CacheProbe(1);
+                CellWays(c, cell, hit, generic);
+            };
             EmitDirectTailFinish(e);
-            // after the exits (as the probes below): way 1, the cell's first entry
-            a.L(way1);
-            e.EmitWayCompare(site, 1);
-            a.jne(slow, CodeGenerator::T_NEAR);
-            call(1, site, &never);
-            a.jmp(after, CodeGenerator::T_NEAR);
-            a.L(never);
-            a.ud2();  // a way's call before its key is written: no masked ctr equals kNoKey
-            a.L(slow);
-            a.cmp(eax, a.dword[a.rip + cell]);
-            a.jne(ways, CodeGenerator::T_NEAR);
-            a.lea(rdx, a.ptr[a.rip + cell]);
-            a.L(hit);
-            CountWayHit(e, site, e.NewLabel());
-            call(-1, 0, nullptr);
-            a.jmp(after, CodeGenerator::T_NEAR);
+            rest(e);  // after the exits (as the probes below)
         }
-        a.L(ways);
-        TableProbe(e, true, cell, hit);
-        if (!table) e.CacheProbe(1);
-        CellWays(e, cell, hit, generic);
     } else {
         e.CacheProbe(1);
         e.CellProbe(cell, generic);
@@ -1084,7 +1105,7 @@ uint32_t EmitBctr(BlockEmitter& e, uint32_t index) {
         e.CallHelper(&JitThinTail, kFrame, rdx);
         EmitTailResult(e);
     }
-    e.Cold([&generic, &cell, index, site](BlockEmitter& c) {
+    e.Cold([&generic, &cell, index, site, hot](BlockEmitter& c) {
         CodeGenerator& g = c.a;
         Xbyak::Label pending, returned, plain;
         g.L(generic);
@@ -1110,7 +1131,8 @@ uint32_t EmitBctr(BlockEmitter& e, uint32_t index) {
         g.L(pending);
         c.ExitPending();
         g.L(plain);
-        c.ExitDynamicMiss(1);  // eax: the target
+        if (hot != ~0u) c.ExitHotWaysMiss(hot);  // eax: the target; the dispatcher links cache 1 and a hot way
+        else c.ExitDynamicMiss(1);  // eax: the target
     });
     return 1;
 }
