@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -74,6 +75,11 @@ static absl::flat_hash_map<PipelineRef, CachedPipeline> g_pipelines;
 static std::deque<PendingPipeline> g_priorityPipelines;
 static std::deque<PendingPipeline> g_backgroundPipelines;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
+// The cache records of pipelines still queued (g_pipelineMutex): one goes to the cache file once its pipeline is
+// built (compile_pending_pipeline). Kept from the moment it was queued, a configuration whose build ended the program
+// (a fatal shader generation error, a driver crash) was built again by every later boot's prewarm, which ended it too:
+// the game never started again until the cache was deleted (Brawl Online bug report #392).
+static absl::flat_hash_map<PipelineRef, PipelineCacheWrite> g_unbuiltPipelineCacheWrites;
 
 static std::FILE* g_pipelineCacheFile = nullptr;
 static bool g_pipelineCacheBroken = false;
@@ -130,6 +136,15 @@ static void enqueue_pipeline_cache_write(PipelineCacheWrite write) {
     g_pipelineCacheWriteQueue.emplace_back(std::move(write));
   }
   g_pipelineCacheWriterCv.notify_one();
+}
+
+// Called with g_pipelineMutex held: keeps a queued pipeline's record (its earliest use) until it is built.
+static void defer_pipeline_cache_write(PipelineCacheWrite write) {
+  const uint32_t firstFrameUsed = write.firstFrameUsed;
+  const auto [it, inserted] = g_unbuiltPipelineCacheWrites.try_emplace(write.hash, std::move(write));
+  if (!inserted && firstFrameUsed < it->second.firstFrameUsed) {
+    it->second.firstFrameUsed = firstFrameUsed;
+  }
 }
 
 template <typename Queue>
@@ -219,7 +234,7 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
       if (pending != nullptr && firstFrameUsed < pending->firstFrameUsed) {
         pending->firstFrameUsed = firstFrameUsed;
         if (persist) {
-          cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
+          defer_pipeline_cache_write(make_pipeline_cache_write(type, hash, config, firstFrameUsed));
         }
       }
       if (g_pipelineFrameActive && !deferGxPipeline) {
@@ -232,6 +247,7 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
         if (!cachePreload && deferGxPipeline && g_pendingPipelines.size() >= MaxQueuedPipelineBuilds &&
             !g_backgroundPipelines.empty()) {
           g_pendingPipelines.erase(g_backgroundPipelines.back().hash);
+          g_unbuiltPipelineCacheWrites.erase(g_backgroundPipelines.back().hash);
           g_backgroundPipelines.pop_back();
           --queuedPipelines;
         }
@@ -250,7 +266,7 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
           g_pendingPipelines.insert(hash);
           ++queuedPipelines;
           if (persist) {
-            cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
+            defer_pipeline_cache_write(make_pipeline_cache_write(type, hash, config, firstFrameUsed));
           }
           notifyWorker = true;
         }
@@ -279,6 +295,14 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
       }
       if (persist) {
         cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
+        if (const auto deferred = g_unbuiltPipelineCacheWrites.find(hash); deferred != g_unbuiltPipelineCacheWrites.end()) {
+          cacheWrite->firstFrameUsed = std::min(cacheWrite->firstFrameUsed, deferred->second.firstFrameUsed);
+          g_unbuiltPipelineCacheWrites.erase(deferred);
+        }
+      } else if (const auto deferred = g_unbuiltPipelineCacheWrites.find(hash);
+                 deferred != g_unbuiltPipelineCacheWrites.end()) {
+        cacheWrite = std::move(deferred->second);
+        g_unbuiltPipelineCacheWrites.erase(deferred);
       }
       notifyWaiters = true;
     }
@@ -514,6 +538,7 @@ static void compile_pending_pipeline(PendingPipeline pending) {
   const auto buildStart = std::chrono::steady_clock::now();
   auto result = pending.create();
   note_pipeline_build(std::chrono::steady_clock::now() - buildStart);
+  std::optional<PipelineCacheWrite> cacheWrite;
   {
     std::lock_guard lock{g_pipelineMutex};
     const auto [_, inserted] = g_pipelines.try_emplace(pending.hash, CachedPipeline{
@@ -524,6 +549,15 @@ static void compile_pending_pipeline(PendingPipeline pending) {
     if (inserted) {
       ++createdPipelines;
     }
+    // Built: its record can go to the cache file now (g_unbuiltPipelineCacheWrites).
+    if (const auto deferred = g_unbuiltPipelineCacheWrites.find(pending.hash);
+        deferred != g_unbuiltPipelineCacheWrites.end()) {
+      cacheWrite = std::move(deferred->second);
+      g_unbuiltPipelineCacheWrites.erase(deferred);
+    }
+  }
+  if (cacheWrite) {
+    enqueue_pipeline_cache_write(std::move(*cacheWrite));
   }
   g_pipelineCv.notify_all();
   --queuedPipelines;
@@ -742,6 +776,7 @@ void shutdown_pipeline_cache() {
   g_priorityPipelines.clear();
   g_backgroundPipelines.clear();
   g_pendingPipelines.clear();
+  g_unbuiltPipelineCacheWrites.clear();
 
   queuedPipelines = 0;
   createdPipelines = 0;

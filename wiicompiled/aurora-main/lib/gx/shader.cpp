@@ -583,6 +583,12 @@ static inline std::string vtx_attr(const ShaderConfig& config, GXAttr attr) {
     if (attr >= GX_VA_TEX0 && attr <= GX_VA_TEX7) {
       return "vec2(0.0, 0.0)"s;
     }
+    if (attr == GX_VA_POS) {
+      // A vertex descriptor without a position: every vertex at the origin, so the draw covers nothing. Dolphin goes
+      // on too (its vertex loader reads the position from whatever bytes come next). This was a fatal error, and the
+      // pipeline cache had already kept the configuration, so every later boot's prewarm built it again and quit.
+      return "vec3(0.0)"s;
+    }
     UNLIKELY FATAL("unmapped vtx attr {}", underlying(attr));
   }
   if (attr == GX_VA_POS) {
