@@ -1,9 +1,10 @@
 #pragma once
 
 // Memory the host runs as code, for the run-time compiler of guest code (src/jit). On Linux x86-64 it is mapped within a
-// rel32 displacement of the executable's text while a 256 MiB reservation there lasts, so that emitted code calls translated
-// functions and runtime helpers with `call rel32`; elsewhere it is mapped anywhere, and emitted code, which checks the
-// distance of every such call, goes through an absolute address in a register (BRAWL_JIT_FAR_MEMORY=1 forces that).
+// rel32 displacement of the executable's text, on Windows of the module this code is linked into (the engine's DLL), while
+// a 256 MiB reservation there lasts, so that emitted code calls translated functions and runtime helpers with `call rel32`;
+// past it, where no such reservation could be made, and on other hosts it is mapped anywhere, and emitted code, which checks
+// the distance of every such call, goes through an absolute address in a register (BRAWL_JIT_FAR_MEMORY=1 forces that).
 
 #include <cstddef>
 #include <vector>
@@ -26,6 +27,9 @@ Region Allocate(size_t bytes);
 
 // Unmaps a region from Allocate. An empty region is ignored. Callable from any thread.
 void Free(Region region);
+
+// Whether p lies in the reservation near the executable's (Windows: the module's) code (false where there is none).
+bool InNearSpace(const void* p);
 
 // Hands out code space from chunks, one after another. Nothing is returned piecemeal: Reset and the destructor free
 // every chunk. Used by one thread.

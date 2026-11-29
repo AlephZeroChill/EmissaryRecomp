@@ -81,6 +81,11 @@ public:
         return nullptr;
     }
 
+    bool Contains(const void* p) const {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        return base_ != 0 && at >= base_ && at < base_ + kSlots * kSlot;
+    }
+
     // Takes back a region Map made (false: not near memory, the caller unmaps it).
     bool Unmap(void* p, size_t size) {
         const uintptr_t at = reinterpret_cast<uintptr_t>(p);
@@ -123,6 +128,92 @@ private:
     uintptr_t base_ = 0;
     bool used_[kSlots] = {};
 };
+#elif defined(_WIN32)
+// Windows: the same, near the module this code is linked into (the engine's DLL, or a test's executable), which holds the
+// translated functions and the runtime helpers the emitted code calls: one PAGE_NOACCESS reservation in the window every
+// address of which reaches the whole image with a rel32 displacement, probed from the top down (VirtualAlloc at a fixed
+// address fails where anything is mapped), carved into 1 MiB slots (the code cache's chunk) committed when handed out and
+// decommitted when freed. No reservation (every region mapped anywhere, as before) when no free range is in reach, or with
+// BRAWL_JIT_FAR_MEMORY=1.
+class NearSpace {
+public:
+    static constexpr size_t kSlot = size_t{1} << 20;
+    static constexpr size_t kSlots = 256;  // 256 MiB of address space; past it allocations are mapped anywhere
+
+    static NearSpace& Get() {
+        static NearSpace space;
+        return space;
+    }
+
+    void* Map(size_t size) {
+        if (base_ == 0 || size == 0 || size > kSlots * kSlot) return nullptr;
+        const size_t n = (size + kSlot - 1) / kSlot;
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t first = 0; first + n <= kSlots; ++first) {
+            size_t k = 0;
+            while (k < n && !used_[first + k]) ++k;
+            if (k != n) {
+                first += k;
+                continue;
+            }
+            void* const at = reinterpret_cast<void*>(base_ + first * kSlot);
+            if (VirtualAlloc(at, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != at) return nullptr;
+            for (size_t i = 0; i < n; ++i) used_[first + i] = true;
+            return at;
+        }
+        return nullptr;
+    }
+
+    bool Unmap(void* p, size_t size) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        if (base_ == 0 || at < base_ || at >= base_ + kSlots * kSlot) return false;
+        const size_t first = (at - base_) / kSlot, n = (size + kSlot - 1) / kSlot;
+        std::lock_guard<std::mutex> lock(mutex_);
+        VirtualFree(p, n * kSlot, MEM_DECOMMIT);  // the next owner gets zeroed pages, as from a fresh allocation
+        for (size_t i = 0; i < n && first + i < kSlots; ++i) used_[first + i] = false;
+        return true;
+    }
+
+    bool Contains(const void* p) const {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        return base_ != 0 && at >= base_ && at < base_ + kSlots * kSlot;
+    }
+
+private:
+    NearSpace() {
+        if (const char* v = std::getenv("BRAWL_JIT_FAR_MEMORY"); v != nullptr && *v != '\0' && *v != '0') return;
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&NearSpace::Get), &module) ||
+            module == nullptr)
+            return;
+        const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+        const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(module) + dos->e_lfanew);
+        const uintptr_t imageLo = reinterpret_cast<uintptr_t>(module);
+        const uintptr_t imageHi = imageLo + nt->OptionalHeader.SizeOfImage;
+        constexpr uintptr_t kReach = (uintptr_t{1} << 31) - (uintptr_t{1} << 20);  // a margin under 2 GiB
+        constexpr size_t kBytes = kSlots * kSlot;
+        if (imageHi <= imageLo || imageLo > UINTPTR_MAX - kReach) return;
+        // Every address of [at, at + kBytes) reaches [imageLo, imageHi) and back. From the top of that window down in 64 MiB
+        // steps (64 KiB aligned, the allocation granularity), the first range nothing holds.
+        const uintptr_t top = (imageLo + kReach - kBytes) & ~((uintptr_t{64} << 20) - 1);
+        const uintptr_t bottom = imageHi > kReach ? imageHi - kReach : 0;
+        for (uintptr_t at = top; at >= bottom && at >= (uintptr_t{1} << 30) && at <= top; at -= uintptr_t{64} << 20) {
+            void* const p = VirtualAlloc(reinterpret_cast<void*>(at), kBytes, MEM_RESERVE, PAGE_NOACCESS);
+            if (p == nullptr) continue;
+            if (reinterpret_cast<uintptr_t>(p) != at) {
+                VirtualFree(p, 0, MEM_RELEASE);
+                continue;
+            }
+            base_ = at;
+            return;
+        }
+    }
+
+    std::mutex mutex_;
+    uintptr_t base_ = 0;
+    bool used_[kSlots] = {};
+};
 #endif
 
 Region MapRegion(size_t bytes) {
@@ -143,6 +234,11 @@ Region MapRegion(size_t bytes) {
     }
 #endif
 #if defined(_WIN32)
+    if (void* const nearBase = NearSpace::Get().Map(size)) {
+        region.base = nearBase;
+        region.size = size;
+        return region;
+    }
     void* base = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!base) {
         return region;
@@ -210,6 +306,7 @@ Region MapRegionHuge(size_t bytes) {
 
 void UnmapRegion(Region region) {
 #if defined(_WIN32)
+    if (NearSpace::Get().Unmap(region.base, region.size)) return;
     VirtualFree(region.base, 0, MEM_RELEASE);
 #else
 #if defined(__x86_64__)
@@ -258,6 +355,15 @@ Region Allocate(size_t bytes) {
 #else
     (void)bytes;
     return Region{};
+#endif
+}
+
+bool InNearSpace(const void* p) {
+#if MKW_JIT_MEMORY_HOST && ((defined(__linux__) && defined(__x86_64__)) || defined(_WIN32))
+    return NearSpace::Get().Contains(p);
+#else
+    (void)p;
+    return false;
 #endif
 }
 
