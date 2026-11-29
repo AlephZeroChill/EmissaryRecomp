@@ -81,6 +81,29 @@ int main() {
         Check(other[0xFFFF] == 0x7E && other[0x40000 + 0xFFFF] == 0x7E, "a store through the partial view reaches the others");
     }
 
+    // The aliased view's layout (memory.cpp, LeanAliasViews): one reservation of 64 KiB, the window and its four aliases, the
+    // tail and 64 KiB after; an object at the window's start shown at +0 ... +4 GiB, its first 64 KiB again at +5 GiB.
+    {
+        const uint64_t below = LeanWindow::kAliasTail, views = LeanWindow::kAliasViews * kWindow + LeanWindow::kAliasTail;
+        uint8_t* const reserved = LeanWindow::Reserve(below + views + kGuard);
+        Check(reserved != nullptr, "reserve the aliased view");
+        if (reserved != nullptr) {
+            uint8_t* const base = reserved + below;
+            LeanWindow::View v[LeanWindow::kAliasViews + 1];
+            for (uint64_t k = 0; k < LeanWindow::kAliasViews; ++k) v[k] = LeanWindow::View{base + k * kWindow, 0, 0x20000};
+            v[LeanWindow::kAliasViews] = LeanWindow::View{base + LeanWindow::kAliasViews * kWindow, 0, LeanWindow::kAliasTail};
+            Check(LeanWindow::MapSharedViews(0x20000, v, static_cast<int>(LeanWindow::kAliasViews + 1), &error), error.c_str());
+            base[0x1FFF8] = 0x31;
+            base[0x10] = 0x32;
+            bool same = true;
+            for (uint64_t k = 1; k < LeanWindow::kAliasViews; ++k) same = same && base[k * kWindow + 0x1FFF8] == 0x31;
+            Check(same, "every alias shows the window's bytes");
+            Check(base[LeanWindow::kAliasViews * kWindow + 0x10] == 0x32, "the tail shows the window's first 64 KiB");
+            base[3 * kWindow + 0x20] = 0x33;
+            Check(base[0x20] == 0x33 && base[LeanWindow::kAliasViews * kWindow + 0x20] == 0x33, "a store through an alias reaches the others");
+        }
+    }
+
     if (g_failures == 0) std::puts("lean window tests passed");
     return g_failures == 0 ? 0 : 1;
 }

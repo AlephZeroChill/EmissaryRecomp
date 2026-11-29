@@ -880,6 +880,16 @@ if(UNIX)
     endforeach()
     target_compile_definitions(mkw_lean_window_file_tests PRIVATE MKW_LEAN_WINDOW_NO_MEMFD=1)
 
+endif()
+if(WIN32)
+    # The same on Windows (placeholders and section views, the aliased view's layout included).
+    add_executable(mkw_lean_window_tests "${CMAKE_CURRENT_LIST_DIR}/tests/lean_window_tests.cpp")
+    target_include_directories(mkw_lean_window_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
+    target_compile_features(mkw_lean_window_tests PRIVATE cxx_std_20)
+    add_test(NAME mkw_lean_window_tests COMMAND mkw_lean_window_tests)
+    set_tests_properties(mkw_lean_window_tests PROPERTIES TIMEOUT 30)
+endif()
+if(UNIX)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MKW_PLATFORM_ANDROID)
         # The executable's text on 2 MiB pages (src/platform/huge_text.cpp); the test carries a text filler to remap.
         add_executable(mkw_huge_text_tests "${CMAKE_CURRENT_LIST_DIR}/tests/huge_text_tests.cpp")

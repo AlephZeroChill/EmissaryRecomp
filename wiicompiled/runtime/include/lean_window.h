@@ -31,7 +31,7 @@ struct View {
 };
 bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error);
 
-// The aliased view (Linux; Memory::Init sets g_aliased when it made it): everything the window backs is backed again at
+// The aliased view (Linux and Windows; Memory::Init sets g_aliased when it made it): everything the window backs is backed again at
 // +1, +2, +3 and +4 GiB, the window's first 64 KiB at +5 GiB (the tail), and the 64 KiB below the window and after the
 // tail are reserved and never backed. Then `base + ea` reaches the byte at `base + (ea & kLeanMask)` for every 32-bit ea,
 // and `base + ea + d` for a displacement |d| < 32 KiB reaches the byte at ((ea + d) mod 2^32) & kLeanMask or faults where
