@@ -343,6 +343,7 @@ extern "C" void GX__Flush_HLE() {
     GXFlush();
     if (!IsDisplayListActive() && !g_hleGxState.inBegin) {
         aurora_gx_flush_point();
+        GX_HLE_FrameEndFlush();  // the frame end's flush presents the frame's picture (early present, gx_copy.cpp)
     }
 }
 PPC_NATIVE_OVERRIDE_VOID(801f0530, GX__Flush_HLE, (), ());

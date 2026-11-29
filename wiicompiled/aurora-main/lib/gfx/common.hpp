@@ -368,6 +368,11 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
                   float copyFilterRowStride = 1.0f, bool clampTop = false, bool clampBottom = false,
                   bool persistentCopy = false);
 
+// A copy's clear without its copy: `rect` of the EFB (render-space pixels) cleared in the current render pass, as
+// resolve_pass clears it after the copy, with no new pass, source snapshot or resolve.
+void clear_rect(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth, Vec4<float> clearColorValue,
+                float clearDepthValue);
+
 void begin_offscreen(uint32_t width, uint32_t height);
 void end_offscreen();
 bool is_offscreen() noexcept;

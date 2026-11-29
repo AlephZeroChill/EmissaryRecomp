@@ -481,14 +481,77 @@ void GXCopyDisp(void* dest, GXBool clear) {
   aurora::gx::worker::run_ordered([clear, keep] { copy_disp_decoded(clear, keep); });
 }
 
+// A display copy's own settings (the copy registers as the game set them for it). GX thread.
+struct DisplayCopySettings {
+  bool valid = false;
+  aurora::gfx::ClipRect src;
+  u16 dstWidth = 0;
+  u16 dstHeight = 0;
+  std::array<u8, 7> vfilter{};
+  GXFBClamp clamp = GX_CLAMP_NONE;
+
+  static DisplayCopySettings current() {
+    return {
+        .valid = true,
+        .src = g_gxState.dispCopySrc,
+        .dstWidth = g_gxState.dispCopyDstWidth,
+        .dstHeight = g_gxState.dispCopyDstHeight,
+        .vfilter = g_gxState.copyFilterVFilter,
+        .clamp = g_gxState.copyClamp,
+    };
+  }
+};
+// The last GXCopyDisp's settings, for aurora_gx_early_display_copy: by the time a frame ends, the game has set the copy
+// filter (and may have set the other copy registers) for other copies.
+static DisplayCopySettings s_lastDisplayCopy;
+
+static void resolve_display_copy(const DisplayCopySettings& settings, GXBool clear, bool keep);
+
 static void copy_disp_decoded(GXBool clear, bool keep) {
+  s_lastDisplayCopy = DisplayCopySettings::current();
+  resolve_display_copy(s_lastDisplayCopy, clear, keep);
+}
+
+// The early present (a host presenting a frame's picture at the frame's end, before the game's own display copy of it a
+// frame later): aurora_gx_early_display_copy copies the EFB as it is to the display copy with the last GXCopyDisp's
+// settings and no clear, so the frame being built presents it; the game's own copy is then
+// aurora_gx_copy_disp_clear_only, which does only what that copy does to the EFB. Both ordered like GXCopyDisp.
+extern "C" void aurora_gx_early_display_copy() {
+  if (aurora::gx::fifo::get_buffer_size() != 0) {
+    aurora::gx::fifo::drain();
+  }
+  aurora::gx::worker::run_ordered([] {
+    if (s_lastDisplayCopy.valid) {
+      resolve_display_copy(s_lastDisplayCopy, GX_FALSE, false);
+    }
+  });
+}
+
+extern "C" void aurora_gx_copy_disp_clear_only(GXBool clear) {
+  g_spmBBoxArmed = 0;  // as GXCopyDisp
+  if (aurora::gx::fifo::get_buffer_size() != 0) {
+    aurora::gx::fifo::drain();
+  }
+  aurora::gx::worker::run_ordered([clear] {
+    s_lastDisplayCopy = DisplayCopySettings::current();
+    if (!clear) {
+      return;
+    }
+    const auto rect = map_texture_copy_source(s_lastDisplayCopy.src, false).clearRect;
+    const auto clearState = get_copy_clear_state(clear);
+    aurora::gfx::clear_rect(rect, clearState.clearColor, clearState.clearAlpha, clearState.clearDepth,
+                            clearState.clearColorValue, aurora::gx::clear_depth_value());
+  });
+}
+
+static void resolve_display_copy(const DisplayCopySettings& settings, GXBool clear, bool keep) {
   // Round the edges to the nearest render row, as texture copies do. Rounding outward like a scissor
   // pulls the row below the picture into its last line at fractional render scales.
-  const auto rect = map_texture_copy_source(g_gxState.dispCopySrc, false).clearRect;
+  const auto rect = map_texture_copy_source(settings.src, false).clearRect;
   const auto logicalDstWidth =
-      std::max<u32>(g_gxState.dispCopyDstWidth != 0 ? g_gxState.dispCopyDstWidth : static_cast<u32>(g_gxState.dispCopySrc.width), 1);
+      std::max<u32>(settings.dstWidth != 0 ? settings.dstWidth : static_cast<u32>(settings.src.width), 1);
   const auto logicalDstHeight =
-      std::max<u32>(g_gxState.dispCopyDstHeight != 0 ? g_gxState.dispCopyDstHeight : static_cast<u32>(g_gxState.dispCopySrc.height), 1);
+      std::max<u32>(settings.dstHeight != 0 ? settings.dstHeight : static_cast<u32>(settings.src.height), 1);
   const auto [dstWidth, dstHeight] = scale_copy_dst(logicalDstWidth, logicalDstHeight);
 
   if (!g_gxState.displayCopyTexture || g_gxState.displayCopyWidth != dstWidth ||
@@ -509,16 +572,16 @@ static void copy_disp_decoded(GXBool clear, bool keep) {
   }
 
   const auto clearState = get_copy_clear_state(clear);
-  auto copyFilter = combined_copy_filter_coefficients(g_gxState.copyFilterVFilter);
+  auto copyFilter = combined_copy_filter_coefficients(settings.vfilter);
   if (aurora::g_config.disableCopyFilter) {
     copyFilter = {0, copyFilter[0] + copyFilter[1] + copyFilter[2], 0};
   }
   aurora::gfx::resolve_pass(*target, rect, clearState.clearColor, clearState.clearAlpha,
                             clearState.clearDepth, clearState.clearColorValue, aurora::gx::clear_depth_value(),
                             GX_TF_RGBA8, nullptr, false, &copyFilter, false,
-                            static_cast<float>(rect.height) / std::max<float>(g_gxState.dispCopySrc.height, 1.0f),
-                            (g_gxState.copyClamp & GX_CLAMP_TOP) != 0,
-                            (g_gxState.copyClamp & GX_CLAMP_BOTTOM) != 0);
+                            static_cast<float>(rect.height) / std::max<float>(settings.src.height, 1.0f),
+                            (settings.clamp & GX_CLAMP_TOP) != 0,
+                            (settings.clamp & GX_CLAMP_BOTTOM) != 0);
   aurora::gx::set_display_copy_present_source();
 }
 

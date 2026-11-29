@@ -3,6 +3,7 @@
 #include "runtime_log.h"
 
 #include "settings_overlay.h"
+#include "det_clock.h"
 
 #include <aurora/aurora.h>
 #include <dolphin/gx/GXAurora.h>
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <map>
 #include <mutex>
@@ -22,6 +24,10 @@
 extern "C" void aurora_gx_order_point();  // aurora.cpp: drain GX work in order without waiting for the GX thread
 // GXFrameBuffer.cpp: the next GXCopyDisp clears the EFB but keeps the image already in the display copy.
 extern "C" void aurora_gx_keep_display_copy_once();
+// GXFrameBuffer.cpp, the early present: the EFB as it is now to the display copy with the last GXCopyDisp's settings,
+// and a GXCopyDisp that only does the copy's clear (its picture was presented early).
+extern "C" void aurora_gx_early_display_copy();
+extern "C" void aurora_gx_copy_disp_clear_only(GXBool clear);
 
 namespace {
 // Copy destinations stay GPU-only until an explicit/lazy readback. Track the
@@ -212,27 +218,99 @@ PPC_NATIVE_OVERRIDE_VOID(801f1d10, GX__SetDispCopyGamma_HLE, (uint32_t g), (g));
 // Copy Execution
 // ============================================================================
 
+// ============================================================================
+// Early present
+// ============================================================================
+//
+// Brawl draws a frame's picture after the frame's game logic but copies it to its XFB only at the start of the next
+// frame's drawing (GXCopyDisp in gfDisplay, 0x80023ECC), after the next frame's logic and its wait for a free XFB
+// (0x80023AE4, VIWaitForRetrace): presenting at that copy showed every picture a frame late. The picture is done at the
+// frame's end, where gfApplication's loop ends the frame with GXSetDrawSync(0xFFE0) and GXFlush (0x80023C70, called at
+// 0x800174F0, just before Brawl Online's FRAME_END hook). The early present shows it there (FrameEndFlush): the EFB as
+// it is goes to the display copy with the last GXCopyDisp's settings and the frame ends, presented, or in a rollback's
+// re-run not (VI_HLE_PresentSuppressed, which still describes the pass that drew the picture: the next pass sets it at
+// its loop top). The game's own copy of that picture a frame later then only clears the EFB and consumes its XFB,
+// keeping its frame-boundary work where it was (VI_HLE_DisplayCopyNotPresented). Presentation only: guest memory, the VI
+// state the game reads and every guest-visible order are unchanged.
+//
+// A display copy with no frame end since the one before (a loop that does not end its frames with the token) is
+// presented at the copy, as before; a frame end with no display copy since the last one (gfDisplay's no-copy path)
+// presents nothing, as before.
+//
+// Deterministic timing (Brawl Online) only: without it the copy also paces the game to the retrace, which stays there.
+// BRAWL_EARLY_PRESENT=0: present at the copy, as before.
+namespace {
+bool EarlyPresentOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("BRAWL_EARLY_PRESENT");
+        const bool enabled = DetClock::Enabled() && !(v != nullptr && v[0] == '0');
+        RT_LOGF(RT_TAG_GX, "early present %s (BRAWL_EARLY_PRESENT)\n", enabled ? "on" : "off");
+        return enabled;
+    }();
+    return on;
+}
+
+constexpr uint8_t kBpPeTokenInt = 0x48;         // GXSetDrawSync's first write (then PE_TOKEN, 0x47)
+constexpr uint32_t kFrameEndToken = 0xFFE0;     // gfApplication's frame end (0x80023C70)
+// Game thread only (the g3d native draw worker replays GX calls too, and never these).
+bool s_copyAwaitsFrameEnd = false;  // the last display copy was not presented: the next frame end presents
+bool s_frameEndTokenSeen = false;   // the frame end's token went down the FIFO; its GXFlush follows
+
+// Ends the Aurora frame with its overlay and presents it (or not, in a rollback's re-run). Join the frame worker at its
+// DONE phase first (not the cheaper SEALED phase GXDrawDone waits for): ImGui's draw lists, owned by Aurora's render
+// worker, replay during encode; aurora_end_frame would join there anyway.
+void PresentFrame(bool atDisplayCopy) {
+    aurora_wait_for_frame_worker();
+    settings_overlay::Draw();
+    // At the copy: seal, pace to the VI retrace boundary (not under deterministic timing, where a match's frame is held
+    // to its due time by Aurora instead) and pre-warm the next frame.
+    VI_HLE_PresentFrame(/*presentedXfb=*/true, /*paceToRetrace=*/atDisplayCopy, atDisplayCopy);
+}
+}  // namespace
+
+void GX_HLE_NoteDrawSyncToken(uint32_t bpWord) {
+    if ((bpWord >> 24) == kBpPeTokenInt && (bpWord & 0xFFFFu) == kFrameEndToken && !t_gxDrawWorker &&
+        EarlyPresentOn()) {
+        s_frameEndTokenSeen = true;
+    }
+}
+
+void GX_HLE_FrameEndFlush() {
+    if (t_gxDrawWorker || !s_frameEndTokenSeen) return;
+    s_frameEndTokenSeen = false;
+    if (!s_copyAwaitsFrameEnd) return;
+    s_copyAwaitsFrameEnd = false;
+    HZ_PHASE(kHzCopyDispTicks);
+    EnsureAuroraFrameActive();
+    aurora_gx_order_point();  // the copy sees every draw before it (see GX__CopyDisp_HLE)
+    if (!VI_HLE_PresentSuppressed()) aurora_gx_early_display_copy();  // a re-run's frame is not shown: no copy
+    PresentFrame(/*atDisplayCopy=*/false);
+}
+
 extern "C" void GX__CopyDisp_HLE(uint32_t da, uint32_t c) {
     HZ_PHASE(kHzCopyDispTicks);
     EnsureAuroraFrameActive();
+    // Its picture was presented at the frame end before it (early present): only the copy's clear.
+    const bool presentedEarly = EarlyPresentOn() && !s_copyAwaitsFrameEnd;
     // GX copies are FIFO-ordered on hardware. Drain submitted draws before
     // resolving the EFB so high-level copies see the same contents. An ordering point, not GXDrawDone: with Aurora's
     // GX thread on the copy is queued behind those draws, so waiting for them here would only stall this thread.
     aurora_gx_order_point();
-    if (VI_HLE_KeepDisplayCopy()) aurora_gx_keep_display_copy_once();  // rollback: show the previous image again
-    GXCopyDisp(GuestToHostPtr(da), (GXBool)c);
-    // No second GXDrawDone here: the frame-worker wait below is for the DONE
-    // phase, which strictly subsumes the drain this call would perform.
+    if (presentedEarly) {
+        aurora_gx_copy_disp_clear_only((GXBool)c);
+    } else {
+        if (VI_HLE_KeepDisplayCopy()) aurora_gx_keep_display_copy_once();  // rollback: show the previous image again
+        GXCopyDisp(GuestToHostPtr(da), (GXBool)c);
+    }
     ++g_gxFrameCount;
     VI_HLE_SetXfbReady(da);
-    // Present immediately so post-copy draws don't leak into this frame. Join at the DONE phase
-    // (not the cheaper SEALED phase GXDrawDone waits for) because ImGui's draw lists, owned by
-    // Aurora's render worker, replay during encode; aurora_end_frame would join here anyway.
-    aurora_wait_for_frame_worker();
-    settings_overlay::Draw();
-    // Seal, pace to the VI retrace boundary (Aurora renders the sealed frame
-    // during the wait), and pre-warm the next frame.
-    VI_HLE_PresentFrame(/*presentedXfb=*/true, /*paceToRetrace=*/true);
+    if (presentedEarly) {
+        VI_HLE_DisplayCopyNotPresented();
+        s_copyAwaitsFrameEnd = true;
+        return;
+    }
+    // Present now so post-copy draws don't leak into this frame.
+    PresentFrame(/*atDisplayCopy=*/true);
 }
 
 PPC_NATIVE_OVERRIDE_VOID(801f1d24, GX__CopyDisp_HLE, (uint32_t da, uint32_t c), (da, c));

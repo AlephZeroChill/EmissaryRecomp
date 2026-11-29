@@ -514,6 +514,10 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size);
 bool EfbCopyPagesTouched(uint32_t addr, uint32_t size);
 // Before a data-cache op on a copy destination: downloads still-pending GPU copies there into RAM.
 void DownloadEfbCopiesForRange(uint32_t addr, uint32_t size);
+// The early present (gx_copy.cpp): a BP write parsed from the FIFO (the frame end's draw sync token), and the guest's
+// GXFlush after it, where the frame's picture is presented.
+void GX_HLE_NoteDrawSyncToken(uint32_t bpWord);
+void GX_HLE_FrameEndFlush();
 GXTlutObj* CreateHostTlutObj(uint32_t addr);
 void MarkHostTlutObjConstructed(uint32_t addr);
 GXTlutObj* GetHostTlutObj(uint32_t addr);

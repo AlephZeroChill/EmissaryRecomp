@@ -476,6 +476,23 @@ void Shutdown() {
     if (Enabled()) B::CoreShutdown();
 }
 
+namespace {
+// BRAWL_LATENCY_TRACE=<file> (measurement): a line per loop top that reads the controllers in a match ("R <ns>", after
+// its pacing wait) and per presented frame ("P <ns> <1: the pass's own picture, 0: the one before>"), steady clock. A
+// picture of the frame whose controllers were read at an R line is shown at the next P line with 1, or at the P line
+// after the next R line with 0.
+FILE* LatencyTrace() {
+    static FILE* file = [] {
+        const char* path = std::getenv("BRAWL_LATENCY_TRACE");
+        return path != nullptr && *path != '\0' ? std::fopen(path, "w") : nullptr;
+    }();
+    return file;
+}
+long long SteadyNanos(std::chrono::steady_clock::time_point t) {
+    return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+}
+}  // namespace
+
 void RunLoop(CpuContext* ctx, Pass pass) {
     CtxScope scope(ctx);
     // The controllers again for the frame that starts here: the retrace latched them about 3 ms ago (the game's other
@@ -489,7 +506,16 @@ void RunLoop(CpuContext* ctx, Pass pass) {
         const char* env = std::getenv("BRAWL_LOOPTOP_READ");
         return env == nullptr || env[0] != '0';
     }();
-    if (loopTopRead && DetClock::LiveFrame()) FrameInput::Relatch();
+    if (DetClock::MatchPacing()) {
+        // The frame's pacing wait, here before the controllers are read rather than at the frame's retrace between its
+        // game logic and its drawing (DetClock::PaceLoopTop; with the early present at the frame end, gx_copy.cpp, a
+        // frame is read, run, drawn and shown in one go). Not in a rollback's re-run (MatchPacing).
+        DetClock::PaceLoopTop();
+        if (loopTopRead) FrameInput::Relatch();
+        if (FILE* trace = LatencyTrace()) std::fprintf(trace, "R %lld\n", SteadyNanos(std::chrono::steady_clock::now()));
+    } else if (loopTopRead && DetClock::LiveFrame()) {
+        FrameInput::Relatch();  // offline: no pacing wait here, the read alone
+    }
     for (;;) {
         uint32_t call = 0;
         switch (B::CoreLoopTop(&call)) {
@@ -615,12 +641,14 @@ void HostPadsRead(void* frame) {
         f[size_t(i)].pad = {p[i].connected, p[i].button, p[i].stickX, p[i].stickY, p[i].substickX, p[i].substickY,
                             p[i].triggerL, p[i].triggerR};
 }
-void TracePresent(std::chrono::steady_clock::time_point copy, std::chrono::steady_clock::time_point done) {
+void TracePresent(std::chrono::steady_clock::time_point copy, std::chrono::steady_clock::time_point done,
+                  bool ownPicture) {
     if (!Enabled()) return;
+    if (FILE* trace = LatencyTrace()) std::fprintf(trace, "P %lld %d\n", SteadyNanos(done), ownPicture ? 1 : 0);
     const auto ns = [](std::chrono::steady_clock::time_point t) {
         return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
     };
-    B::CoreTracePresent(ns(copy), ns(done));
+    B::CoreTracePresent(ns(copy), ns(done), ownPicture);
 }
 bool SampleForSuggestions() {
     if (!Enabled()) return false;

@@ -982,9 +982,24 @@ static void FinishEndedFrame(bool presentedXfb) {
 
 static void TickPacingWindow();
 
-void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
+// A display copy's frame-boundary work, at the copy whenever its picture is presented (an early present comes before
+// it): the watched words, and code patches made outside the code handler (mod plugins), which the game's thread notices
+// here.
+static void DisplayCopyBoundary() {
     LogWatchedWords();
-    GuestCodePatch::SyncFrame();  // code patches made outside the code handler (mod plugins)
+    GuestCodePatch::SyncFrame();
+}
+
+void VI_HLE_DisplayCopyNotPresented() {
+    DisplayCopyBoundary();
+    // The copy's XFB is consumed now (its picture was presented): the retrace must not present it again.
+    std::lock_guard<GuestThreadGuard> lock(g_viGuard);
+    g_vi.hasValidXfb = false;
+    g_vi.readyXfb = 0;
+}
+
+void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace, bool atDisplayCopy) {
+    if (atDisplayCopy) DisplayCopyBoundary();
     if (s_presentSequenceActive.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
@@ -1124,7 +1139,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     const uint64_t endFrameStartCycles = LogFpsEnabled() && presentedXfb ? GameThreadCycles() : 0;
     aurora_end_frame();
     // The input trace's P line: the picture the core tagged for this pass (PPR_GPRB_INPUT_TRACE).
-    if (DetClock::Enabled() && presentedXfb) BrawlOnlineCore::TracePresent(presentStart, Clock::now());
+    if (DetClock::Enabled() && presentedXfb) BrawlOnlineCore::TracePresent(presentStart, Clock::now(), !atDisplayCopy);
     if (presentedXfb) {  // Aurora's draw commands this frame (unmerged) and the primitives merged into them
         if (const AuroraStats* stats = aurora_get_stats()) {
             s_frameUnmergedDraws += stats->drawCallCount;
