@@ -770,6 +770,16 @@ target_include_directories(mkw_input_expr_tests PRIVATE "${CMAKE_CURRENT_LIST_DI
 target_compile_features(mkw_input_expr_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_input_expr_tests COMMAND mkw_input_expr_tests)
 
+# The B0XX keyboard layout's evaluator (aurora's pad/b0xx.cpp) is plain C++ without SDL: compiled here alone against
+# HayBox's Project M values.
+add_executable(mkw_b0xx_keyboard_tests
+    "${CMAKE_CURRENT_LIST_DIR}/tests/b0xx_keyboard_tests.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../aurora-main/lib/dolphin/pad/b0xx.cpp")
+target_include_directories(mkw_b0xx_keyboard_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../aurora-main/include")
+target_compile_definitions(mkw_b0xx_keyboard_tests PRIVATE TARGET_PC)
+target_compile_features(mkw_b0xx_keyboard_tests PRIVATE cxx_std_17)
+add_test(NAME mkw_b0xx_keyboard_tests COMMAND mkw_b0xx_keyboard_tests)
+
 # Test the same context backend linked into the runtime on each target.
 add_executable(mkw_host_context_tests
     "${CMAKE_CURRENT_LIST_DIR}/tests/host_context_tests.cpp"

@@ -29,6 +29,7 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "display_settings.h"
 #include "display_refresh.h"
 #include <dolphin/gx/GXAurora.h>
+#include <dolphin/pad_b0xx.h>
 #include "runtime_log.h"
 #include "memory.h"
 #include "generated/RuntimeConfig.h"
@@ -558,7 +559,26 @@ const char* KeyBindingName(int scancode) {
     }
 }
 
-enum class RebindKind { KeyboardButton, KeyboardAxis, Controller, MuteHotkey };
+// A key as Config.toml's [gc_keyboard] / [gc_keyboard_b0xx] name it (runtime pad.cpp's KeyFromName reads it back):
+// an SDL scancode name, "Mouse Left" / "Mouse Middle" / "Mouse Right", or "" for unbound.
+std::string KeyConfigName(int scancode) {
+    switch (scancode) {
+    case PAD_KEY_MOUSE_LEFT: return "Mouse Left";
+    case PAD_KEY_MOUSE_MIDDLE: return "Mouse Middle";
+    case PAD_KEY_MOUSE_RIGHT: return "Mouse Right";
+    default:
+        return scancode > 0 && scancode < SDL_SCANCODE_COUNT
+            ? SDL_GetScancodeName(static_cast<SDL_Scancode>(scancode)) : "";
+    }
+}
+
+void WriteB0xxKey(PADB0xxInput input, int scancode) {
+    RuntimeConfigFile::WriteSetting("gc_keyboard_b0xx", PADB0xxInputConfigKey(input),
+                                    RuntimeConfigFile::FormatString(KeyConfigName(scancode)));
+}
+
+// KeyboardB0xx: one of the B0XX layout's keys (target = its PADB0xxInput).
+enum class RebindKind { KeyboardButton, KeyboardAxis, Controller, MuteHotkey, KeyboardB0xx };
 struct RebindState {
     bool active = false;
     bool openPopup = false;
@@ -629,6 +649,12 @@ void CompleteRebind(uint32_t value) {
         RuntimeConfigFile::SetMuteHotkey(g_muteHotkey);
         g_rebind.active = false;
         return;
+    } else if (capture.kind == RebindKind::KeyboardB0xx) {
+        const auto input = static_cast<PADB0xxInput>(capture.target);
+        PADSetB0xxKeyBinding(input, static_cast<int32_t>(value));
+        WriteB0xxKey(input, static_cast<int32_t>(value));
+        g_rebind.active = false;
+        return;
     } else if (capture.kind == RebindKind::KeyboardButton) {
         PADSetKeyButtonBinding(capture.port, {static_cast<int32_t>(value), capture.target});
     } else {
@@ -653,7 +679,9 @@ void PollRebind(bool overControl, bool clear = false) {
             g_rebind.keys[i] = keys[i];
         }
         const uint32_t mouse = SDL_GetMouseState(nullptr, nullptr);
-        for (int i = 1; i <= 5 && g_rebind.active; ++i)
+        // Config.toml names only the left, middle and right buttons for the B0XX keys.
+        const int mouseButtons = g_rebind.kind == RebindKind::KeyboardB0xx ? 3 : 5;
+        for (int i = 1; i <= mouseButtons && g_rebind.active; ++i)
             if (!overControl && g_rebind.kind != RebindKind::MuteHotkey &&
                 (mouse & ~g_rebind.mouse & (1u << (i - 1))) != 0) CompleteRebind(static_cast<uint32_t>(-i - 1));
         g_rebind.mouse = mouse;

@@ -37,7 +37,8 @@ Rendered at 4K (shown here at 1080p).
 - Save states (F5 / F7, three slots), fast-forward (F8, 2x to 4x) and fast menus
 - Cheats: Gecko codes in Dolphin's format, switched on and off while you play; nine tested codes come with it
 - Every gamepad is a GameCube controller, with its buttons remappable in the game (Nintendo or by-position
-  layouts); keyboard and mouse for any player; real Wii Remotes over Bluetooth
+  layouts); keyboard and mouse for any player, with a B0XX layout option (Mod X / Mod Y angles as in HayBox's
+  Project M mode); real Wii Remotes over Bluetooth
 - Installs from your own disc image (.iso, .ciso, .wbfs) or an already extracted game folder, and updates itself
 - Saves in `UserData\NAND`, compatible in layout with a Wii's
 - A virtual SD card (`UserData\SD`), so the game's own SD features and SD-based mods work

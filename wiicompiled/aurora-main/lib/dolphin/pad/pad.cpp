@@ -2,7 +2,9 @@
 #include "../../input.hpp"
 #include "../../internal.hpp"
 #include <dolphin/pad.h>
+#include <dolphin/pad_b0xx.h>
 #include <dolphin/si.h>
+#include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_joystick.h>
 #include <SDL3/SDL_timer.h>
@@ -342,6 +344,52 @@ bool is_mouse_button_pressed(const s32 scancode) {
   float x, y;
   const auto buttons = SDL_GetMouseState(&x, &y);
   return (buttons & 1u << (buttonNum - 1)) != 0u;
+}
+
+// The keyboard pad's layout (pad_b0xx.h): stock bindings or the B0XX layout, for every port whose keyboard is
+// active. The B0XX bindings and layout are not saved here; the runtime applies them from Config.toml.
+std::atomic<int> g_keyboardLayout{PAD_KEYBOARD_LAYOUT_STOCK};
+std::array<s32, PAD_B0XX_INPUT_COUNT> g_b0xxBindings{};
+bool g_b0xxBindingsSet = false;
+// The SOCD state of each port's B0XX keys: advanced by PADRead only (PADPeek evaluates on a copy).
+std::array<PADB0xxSocdState, PAD_CHANMAX> g_b0xxSocd{};
+
+s32 b0xx_default_scancode(const int input) {
+  const char* name = PADB0xxInputDefaultKeyName(static_cast<PADB0xxInput>(input));
+  const SDL_Scancode code = name != nullptr ? SDL_GetScancodeFromName(name) : SDL_SCANCODE_UNKNOWN;
+  return code == SDL_SCANCODE_UNKNOWN ? PAD_KEY_INVALID : static_cast<s32>(code);
+}
+
+void ensure_b0xx_bindings() {
+  if (g_b0xxBindingsSet) {
+    return;
+  }
+  g_b0xxBindingsSet = true;
+  for (int input = 0; input < PAD_B0XX_INPUT_COUNT; ++input) {
+    g_b0xxBindings[input] = b0xx_default_scancode(input);
+  }
+}
+
+bool is_key_binding_pressed(const s32 scancode, const bool* kbState, const int numKeys) {
+  if (scancode > PAD_KEY_INVALID) {
+    return scancode < numKeys && kbState[scancode];
+  }
+  return is_mouse_scancode(scancode) && is_mouse_button_pressed(scancode);
+}
+
+// The B0XX layout's status for `port` from the keys held now.
+void read_b0xx_keys(const u32 port, const bool* kbState, const int numKeys, const bool peek, PADStatus& status) {
+  ensure_b0xx_bindings();
+  bool held[PAD_B0XX_INPUT_COUNT];
+  for (int input = 0; input < PAD_B0XX_INPUT_COUNT; ++input) {
+    held[input] = is_key_binding_pressed(g_b0xxBindings[input], kbState, numKeys);
+  }
+  if (peek) {
+    PADB0xxSocdState socd = g_b0xxSocd[port];
+    PADB0xxEvaluate(held, &socd, &status);
+  } else {
+    PADB0xxEvaluate(held, &g_b0xxSocd[port], &status);
+  }
 }
 } // namespace
 
@@ -840,8 +888,16 @@ static u32 read_pads(PADStatus* status, const bool peek) {
     }
 
     status[i].err = PAD_ERR_NONE;
-    if (g_keyboardBindings[i].m_mappingsSet && SDL_GetKeyboardFocus() != nullptr &&
-        !g_blockKeyboard.load(std::memory_order_acquire)) {
+    const bool keyboardRead = g_keyboardBindings[i].m_mappingsSet && SDL_GetKeyboardFocus() != nullptr &&
+                              !g_blockKeyboard.load(std::memory_order_acquire);
+    const bool b0xxLayout = g_keyboardLayout.load(std::memory_order_relaxed) == PAD_KEYBOARD_LAYOUT_B0XX;
+    if (keyboardRead && b0xxLayout) {
+      read_b0xx_keys(i, kbState, numKeys, peek, status[i]);
+    } else if (!peek) {
+      // Keys not read count as released (HayBox's SOCD state clears when both of a pair are up).
+      g_b0xxSocd[i] = {};
+    }
+    if (keyboardRead && !b0xxLayout) {
       std::for_each(g_keyboardBindings[i].m_buttonMapping.begin(), g_keyboardBindings[i].m_buttonMapping.end(),
                     [&kbState, &numKeys, &i, &status](const PADKeyButtonBinding& mapping) {
             if (mapping.scancode > PAD_KEY_INVALID && mapping.scancode < numKeys && kbState[mapping.scancode]) {
@@ -1464,6 +1520,38 @@ void PADSetKeyboardActive(const u32 port, const BOOL active) {
     return;
   }
   g_keyboardBindings[port].m_mappingsSet = active != FALSE;
+}
+
+void PADSetKeyboardLayout(const PADKeyboardLayout layout) {
+  g_keyboardLayout.store(layout == PAD_KEYBOARD_LAYOUT_B0XX ? PAD_KEYBOARD_LAYOUT_B0XX : PAD_KEYBOARD_LAYOUT_STOCK,
+                         std::memory_order_relaxed);
+}
+
+PADKeyboardLayout PADGetKeyboardLayout() {
+  return static_cast<PADKeyboardLayout>(g_keyboardLayout.load(std::memory_order_relaxed));
+}
+
+void PADSetB0xxKeyBinding(const PADB0xxInput input, const s32 scancode) {
+  if (input < 0 || input >= PAD_B0XX_INPUT_COUNT) {
+    return;
+  }
+  ensure_b0xx_bindings();
+  g_b0xxBindings[input] = scancode;
+}
+
+const s32* PADGetB0xxKeyBindings(u32* count) {
+  ensure_b0xx_bindings();
+  if (count != nullptr) {
+    *count = PAD_B0XX_INPUT_COUNT;
+  }
+  return g_b0xxBindings.data();
+}
+
+void PADResetB0xxKeyBindings() {
+  for (int input = 0; input < PAD_B0XX_INPUT_COUNT; ++input) {
+    g_b0xxBindings[input] = b0xx_default_scancode(input);
+  }
+  g_b0xxBindingsSet = true;
 }
 
 void PADClearKeyBindings(const u32 port) {
