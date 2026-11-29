@@ -267,7 +267,7 @@ bool is_alt_enter_event(const SDL_Event& event) noexcept {
   }
 
   const SDL_Keymod altMask = static_cast<SDL_Keymod>(SDL_KMOD_LALT | SDL_KMOD_RALT | SDL_KMOD_ALT);
-  return event.key.key == SDLK_RETURN && (event.key.mod & altMask) != 0;
+  return (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) && (event.key.mod & altMask) != 0;
 }
 
 void process_event(SDL_Event& event) {
@@ -278,6 +278,7 @@ void process_event(SDL_Event& event) {
   switch (event.type) {
   case SDL_EVENT_KEY_DOWN:
     if (is_alt_enter_event(event)) {
+      Log.info("Alt+Enter: {}", get_fullscreen() ? "to a window" : "to fullscreen");
       set_display_mode(get_fullscreen() ? AURORA_DISPLAY_MODE_WINDOWED : AURORA_DISPLAY_MODE_BORDERLESS);
       g_nativeResizePending.store(true, std::memory_order_release);
     }
@@ -700,6 +701,18 @@ void set_fullscreen(bool fullscreen) {
 
 bool get_fullscreen() { return (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0u; }
 
+namespace {
+// The screen holding most of the window as it is placed now (SDL_GetDisplayForWindow answers a
+// fullscreen window's requested screen, not where it was moved since).
+SDL_DisplayID display_for_window_rect() {
+  SDL_Rect rect{};
+  if (!SDL_GetWindowPosition(g_window, &rect.x, &rect.y) || !SDL_GetWindowSize(g_window, &rect.w, &rect.h)) {
+    return 0;
+  }
+  return SDL_GetDisplayForRect(&rect);
+}
+} // namespace
+
 void set_display_mode(AuroraDisplayMode mode) {
   if (g_window == nullptr) {
     return;
@@ -717,9 +730,23 @@ void set_display_mode(AuroraDisplayMode mode) {
 
   bool success = true;
   if (mode == AURORA_DISPLAY_MODE_WINDOWED) {
+    // The screen the fullscreen window covers now. Win+Shift+Arrow moves a fullscreen window to
+    // another screen, but SDL gives the window back its place from before it went fullscreen, on
+    // the old screen: the game left the TV it had been moved to, and the next toggle filled the old
+    // screen again. The window stays on the screen it was on instead.
+    const SDL_DisplayID fullscreenDisplay = get_fullscreen() ? display_for_window_rect() : 0;
     success = SDL_SetWindowFullscreen(g_window, false);
     if (success) {
       success = SDL_SetWindowFullscreenMode(g_window, nullptr);
+    }
+    if (success && fullscreenDisplay != 0) {
+      SDL_SyncWindow(g_window);
+      if (display_for_window_rect() != fullscreenDisplay) {
+        Log.info("Back to a window on the screen it was fullscreen on");
+        TRY_WARN(SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(fullscreenDisplay),
+                                       SDL_WINDOWPOS_CENTERED_DISPLAY(fullscreenDisplay)),
+                 "Failed to move the window: {}", SDL_GetError());
+      }
     }
   } else if (mode == AURORA_DISPLAY_MODE_BORDERLESS) {
     if (SDL_GetWindowFullscreenMode(g_window) != nullptr) {
@@ -766,6 +793,9 @@ void set_display_mode(AuroraDisplayMode mode) {
     return;
   }
   g_displayMode.store(mode, std::memory_order_release);
+  if (mode != AURORA_DISPLAY_MODE_EXCLUSIVE) {
+    Log.info("Display mode: {}", mode == AURORA_DISPLAY_MODE_WINDOWED ? "window" : "borderless fullscreen");
+  }
   g_nativeResizePending.store(true, std::memory_order_release);
   TRY_WARN(push_custom_event(CustomEvent::FutureResize), "Failed to queue fullscreen resize event: {}",
            SDL_GetError());
