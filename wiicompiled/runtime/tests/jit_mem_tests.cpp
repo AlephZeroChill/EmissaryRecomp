@@ -9,8 +9,9 @@
 // address and length). A float load is followed by a store of the register as a scalar and as a pair, which shows the
 // register's form.
 //
-// The memory is the Wii map (MEM1, MEM2, the locked cache, MEM1's mirrors); one 64 KiB chunk of MEM1 is registered as
-// executable code, so the lean store policy sends its stores to the checked path.
+// The memory is the Wii map (MEM1, MEM2, the locked cache, MEM1's mirrors); one 4 KiB page of MEM1 is registered as
+// executable code, so the lean store policy sends the stores to it, and those starting in the page before it, to the
+// checked path.
 #include "abi_bridge.h"
 #include "brawl_dirty_memory.h"
 #include "jit_test_cr.h"
@@ -70,7 +71,7 @@ constexpr uint32_t kCodeBase = 0x80100000u;
 constexpr uint32_t kCodeLimit = 0x80200000u;
 constexpr uint32_t kScratch = 0x80340000u;  // where the observers of a float load store
 constexpr uint32_t kReturn = 0x80020000u;
-constexpr uint32_t kFlaggedChunk = 0x80500000u;  // registered as code: the policy flags this 64 KiB chunk
+constexpr uint32_t kFlaggedChunk = 0x80500000u;  // a page registered as code: the policy flags it and the page before
 constexpr int kDisp = 8;
 
 int g_failures = 0;
@@ -293,14 +294,17 @@ struct Place {
 const Place kPlaces[] = {
     {"mem1", 0x80300000u, false},
     {"mem1-chunk-edge", 0x80310000u, false},          // a store crossing it moves from one unflagged chunk to the next
+    {"mem1-page-edge", 0x80311000u, false},           // and from one unflagged page to the next
+    {"locked-cache-end", 0xE003F800u, false},  // the next page is unmapped: the range policy is set, the store policy not
     {"mem2", 0x90100000u, false},
     {"mem1-uncached", 0xC0320000u, false},
     {"mem1-physical", 0x00330000u, false},
     {"mem1-mirror", 0x86300000u, false},
     {"locked-cache", 0xE0001000u, false},
-    {"code-chunk", kFlaggedChunk + 0x1000u, true},    // inside the registered code chunk, its pages without code
-    {"code-chunk-start", kFlaggedChunk, true},
-    {"code-chunk-end", kFlaggedChunk + 0x10000u, true},  // below it: unflagged, above: flagged
+    {"code-page-before", kFlaggedChunk - 0x800u, true},  // the page before the code: flagged, holds no code
+    {"code-page-start", kFlaggedChunk, true},            // below it: the flagged page before, above: code
+    {"code-page-end", kFlaggedChunk + 0x1000u, true},    // below it: code, above: unflagged
+    {"code-before-start", kFlaggedChunk - 0x1000u, true},  // below it: unflagged, above: the flagged page before
 };
 // Offsets from a place's base: a block's start, middle and end, the straddles, and a chunk's edge for every width.
 const int kDeltas[] = {-132, -129, -64, -9, -8, -4, -3, -2, -1, 0, 1, 2, 3, 4, 7, 8, 28, 29, 31, 32, 33, 56, 57, 58, 59, 60,
@@ -812,7 +816,7 @@ void SetGuardPage(uint32_t page, bool on) {
 
 void SetCodeChunk(bool on) {
     RecompMod::g_executableWriteGuardEnabled.store(on);
-    SetGuardPage(kFlaggedChunk + 0x800u, on);  // a 4 KiB guard page inside the chunk, at its start
+    SetGuardPage(kFlaggedChunk + 0x800u, on);  // the 4 KiB guard page at kFlaggedChunk
 }
 
 // --- stores that fault (the store view, lean_window.h; jit_x64_mem.cpp) ----------------------------------------------------
@@ -847,7 +851,8 @@ void FaultingStores() {
         {"stfsu", D(53, 5, 3, 4), 4}, {"stfdu", D(55, 5, 3, 8), 8}, {"psq_stu w0", Psq(61, 5, 3, 0, 0, 8), 8},
     };
     for (const LoopStore& s : stores) {
-        for (const uint32_t start : {kFlaggedChunk - 3 * s.step, kFlaggedChunk + 0x10000u - 3 * s.step, kFlaggedChunk + 0x400u}) {
+        for (const uint32_t start : {kFlaggedChunk - 3 * s.step, kFlaggedChunk + 0x1000u - 3 * s.step, kFlaggedChunk + 0x400u,
+                                     kFlaggedChunk - 0x1000u - 3 * s.step}) {
             for (const uint32_t n : {2u, 6u}) {
                 Case c;
                 c.name = std::string("loop ") + s.name + " from " + std::to_string(start) + " x" + std::to_string(n);
@@ -892,7 +897,7 @@ void FaultingStores() {
             for (size_t i = 0; i < words.size(); ++i) Memory::Write32(entry + 4u * static_cast<uint32_t>(i), words[i]);
             uint64_t compiled = 0, faults = 0;
             for (int phase = 0; phase < 4; ++phase) {
-                SetGuardPage(kToggleChunk + 0x8000u, (phase & 1) != 0);
+                SetGuardPage(ea & ~0xFFFu, (phase & 1) != 0);  // the store's own page
                 if (phase == 1) {  // the block of phase 0 runs on, and its site faults now (with the store view)
                     compiled = PpcInterpreter::detail::JitX64GetStats().compiled;
                     faults = PpcInterpreter::detail::JitX64GetFaultStats().faults;
@@ -909,14 +914,16 @@ void FaultingStores() {
                 c.prepare = Fill(ea, 90 + phase, 0x0, 0x0);
                 RunAt(c, entry);
             }
+            SetGuardPage(ea & ~0xFFFu, false);
             const bool recompiled = PpcInterpreter::detail::JitX64GetStats().compiled != compiled;
             const bool faulted = PpcInterpreter::detail::JitX64GetFaultStats().faults > faults;
-            if (std::getenv("BRAWL_JIT_FALLBACK") == nullptr && (recompiled || faulted != LeanWindow::g_storeView) &&
+            // (a group whose range holds guarded code leaves the block after its leader's store: the dispatcher compiles the
+            // rest, so the group recompiles)
+            if (std::getenv("BRAWL_JIT_FALLBACK") == nullptr && (recompiled != group || faulted != LeanWindow::g_storeView) &&
                 ++g_failures <= 12)
                 std::printf("FAIL policy change %s %d: recompiled %d, faulted %d\n", k.name, delta, recompiled, faulted);
         }
     }
-    SetGuardPage(kToggleChunk + 0x8000u, false);
 }
 
 // Two threads (each its own code cache) run compiled loops of stores into the flagged chunk at the same time: each block's site
@@ -1062,8 +1069,10 @@ int main() {
         return 0;
     }
     SetCodeChunk(true);
-    if (!MemoryInline::LeanStoreNeedsPolicy(kFlaggedChunk + 0x1000u) || MemoryInline::LeanStoreNeedsPolicy(0x80300000u)) {
-        std::printf("jit mem tests: the code chunk is not flagged as expected\n");
+    if (!MemoryInline::LeanStoreNeedsPolicy(kFlaggedChunk) || !MemoryInline::LeanStoreNeedsPolicy(kFlaggedChunk - 1u) ||
+        MemoryInline::LeanStoreNeedsPolicy(kFlaggedChunk + 0x1000u) ||
+        MemoryInline::LeanStoreNeedsPolicy(kFlaggedChunk - 0x1001u) || MemoryInline::LeanStoreNeedsPolicy(0x80300000u)) {
+        std::printf("jit mem tests: the code page is not flagged as expected\n");
         return 2;
     }
     const auto stage = [](const char* name, void (*fn)()) {
@@ -1101,10 +1110,13 @@ int main() {
                 static_cast<unsigned long long>(groups.leaders), static_cast<unsigned long long>(groups.members),
                 static_cast<unsigned long long>(groups.rangeBack), static_cast<unsigned long long>(groups.slowGoOn),
                 static_cast<unsigned long long>(groups.slowLeave), static_cast<unsigned long long>(g_groupedMarks));
-    // With the store view a leader tests no range (its members fault for themselves): no range test comes back.
+    // With the store view a leader tests no range (its members fault for themselves): no range test comes back. Nor does a
+    // slow path go on: the view is read-only only in pages that need the checked path themselves (code, MMIO, outside the
+    // regions), so a leader that faults wrote a byte of such a page and its range is never plain RAM.
     const bool storeView = LeanWindow::g_storeView;
     if (std::getenv("BRAWL_JIT_FALLBACK") == nullptr &&
-        (groups.leaders == 0 || groups.members == 0 || (groups.rangeBack == 0) != storeView || groups.slowGoOn == 0 ||
+        (groups.leaders == 0 || groups.members == 0 || (groups.rangeBack == 0) != storeView ||
+         (groups.slowGoOn == 0) != storeView ||
          groups.slowLeave == 0 || g_groupedMarks == 0)) {
         std::printf("jit mem tests: a store group path was never reached\n");
         ++g_failures;

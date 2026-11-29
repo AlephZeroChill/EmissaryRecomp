@@ -1857,14 +1857,14 @@ struct BlockCache {
     // A block just compiled as guarded: its marks go into the guard tables (never taken out: a mark there with no guarded
     // block under it only costs the hook a lookup).
     static void NoteGuardedBlock(const Block& b) {
-        static uint8_t chunks[1u << 14];
+        static uint8_t chunks[1u << (30 - BrawlDirtyMemory::kGuardPageShift)];  // a byte per 4 KiB page
         static uint64_t lines[BrawlDirtyMemory::kLeanDirtyBlocks / 64];
         std::lock_guard<std::mutex> lock(CachesMutex());
         for (uint32_t s = 0; s < b.segments; ++s)
             for (uint32_t m = b.segment[s].firstMark; m <= b.segment[s].lastMark; ++m) {
                 if (!JitGuardedLine(b.segment[s].start, m)) continue;  // its mark is tested
                 lines[m >> 6] |= uint64_t{1} << (m & 63u);
-                chunks[m >> 10] = 1;
+                chunks[m >> (BrawlDirtyMemory::kGuardPageShift - 6)] = 1;
             }
         BrawlDirtyMemory::guardLines = lines;
         BrawlDirtyMemory::guardChunks = chunks;

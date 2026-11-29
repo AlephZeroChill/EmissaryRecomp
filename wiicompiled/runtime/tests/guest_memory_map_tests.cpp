@@ -240,7 +240,7 @@ void TestTail() {
 }
 
 #if MKW_LEAN_MEMORY
-// A store to code through a MEM1 mirror takes the checked path (the mirror's chunks carry MEM1's store policy) and is
+// A store to code through a MEM1 mirror takes the checked path (the mirror's pages carry MEM1's store policy) and is
 // reported at the code's own address.
 void TestCodeWriteThroughMirror() {
     constexpr uint32_t kCode = 0x80004000u;
@@ -258,6 +258,18 @@ void TestCodeWriteThroughMirror() {
     MemoryInline::FlatWrite32(0x86004000u, 0x60000000u);
     Check(RecompMod::g_testLastExecutableWrite.load() == kCode, "a code store through a mirror reaches the code check");
     Check(MemoryInline::FlatRead32(kCode) == 0x60000000u, "and lands in MEM1");
+    // The policy is per 4 KiB page: the code page and the page before it (a store starting there may end in the code)
+    // are flagged, their other neighbours are not; a store from the page before that ends in the code reaches the code
+    // check, one that stays below it does not.
+    Check(MemoryInline::LeanStoreNeedsPolicy(kCode - 1u) && !MemoryInline::LeanStoreNeedsPolicy(kCode - 0x1001u) &&
+              !MemoryInline::LeanStoreNeedsPolicy(kCode + 0x1000u) && !MemoryInline::LeanStoreNeedsPolicy(0x86000000u + 0x5000u),
+          "only the code page and the page before it are flagged");
+    RecompMod::g_testLastExecutableWrite.store(0);
+    MemoryInline::FlatWrite32(kCode - 8u, 0x11223344u);
+    Check(RecompMod::g_testLastExecutableWrite.load() == 0, "a store below the code page is not a code store");
+    MemoryInline::FlatWrite32(kCode - 2u, 0x55667788u);
+    Check(RecompMod::g_testLastExecutableWrite.load() == kCode - 2u, "a store ending in the code page reaches the code check");
+    Check(MemoryInline::FlatRead32(kCode - 2u) == 0x55667788u, "and lands in MEM1");
     RecompMod::g_executableWriteGuardPages[kCode >> RecompMod::kExecutableWriteGuardPageShift].store(0);
     RecompMod::g_executableWriteGuardMidPages[kCode >> RecompMod::kExecutableWriteGuardMidPageShift].store(0);
     RecompMod::g_executableWriteGuardCoarsePages[kCode >> RecompMod::kExecutableWriteGuardCoarsePageShift].store(0);
