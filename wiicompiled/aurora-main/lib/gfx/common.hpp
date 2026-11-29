@@ -305,6 +305,9 @@ void initialize();
 void shutdown();
 
 bool begin_frame();
+// The next begin_frame keeps the EFB as the frame before left it (no clear on load). For a host that ends a frame
+// before the game's own display copy (the early present): the game still copies from that EFB, and clears it itself.
+void keep_efb_at_next_frame() noexcept;
 bool resume_frame();
 void abort_frame() noexcept;
 void end_frame(gpu::Encoder& cmd);

@@ -27,6 +27,7 @@ extern "C" void aurora_gx_keep_display_copy_once();
 // GXFrameBuffer.cpp, the early present: the EFB as it is now to the display copy with the last GXCopyDisp's settings,
 // and a GXCopyDisp that only does the copy's clear (its picture was presented early).
 extern "C" void aurora_gx_early_display_copy();
+extern "C" void aurora_gx_keep_efb_once();
 extern "C" void aurora_gx_copy_disp_clear_only(GXBool clear);
 
 namespace {
@@ -286,6 +287,7 @@ void GX_HLE_FrameEndFlush() {
     EnsureAuroraFrameActive();
     aurora_gx_order_point();  // the copy sees every draw before it (see GX__CopyDisp_HLE)
     if (!VI_HLE_PresentSuppressed()) aurora_gx_early_display_copy();  // a re-run's frame is not shown: no copy
+    aurora_gx_keep_efb_once();  // the game's own copies of this picture come after the frame ends here
     PresentFrame(/*atDisplayCopy=*/false);
 }
 

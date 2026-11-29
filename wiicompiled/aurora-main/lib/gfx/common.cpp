@@ -992,6 +992,9 @@ static void unmap_staging_buffer() {
   }
 }
 
+static std::atomic<bool> g_keepEfbOnce{false};
+void keep_efb_at_next_frame() noexcept { g_keepEfbOnce.store(true, std::memory_order_release); }
+
 static bool begin_frame_impl(bool clearEfb, bool capacityResume = false) {
   ZoneScoped;
   map_staging_buffer();
@@ -1032,8 +1035,10 @@ static bool begin_frame_impl(bool clearEfb, bool capacityResume = false) {
   set_efb_targets(g_renderPasses[0]);
   g_renderPasses[0].clearColorValue = gx::g_gxState.clearColor;
   g_renderPasses[0].clearDepthValue = gx::clear_depth_value();
-  g_renderPasses[0].clearColor = clearEfb;
-  g_renderPasses[0].clearDepth = clearEfb;
+  // A new frame starts on a cleared EFB, unless the frame before asked for its EFB to be kept (keep_efb_at_next_frame).
+  const bool keepEfb = clearEfb && g_keepEfbOnce.exchange(false, std::memory_order_acq_rel);
+  g_renderPasses[0].clearColor = clearEfb && !keepEfb;
+  g_renderPasses[0].clearDepth = clearEfb && !keepEfb;
   g_currentRenderPass = 0;
   // Refresh paired render viewport/scissor from logical state in case the FB size changed.
   const auto mappedRenderState = gx::map_logical_render_state();

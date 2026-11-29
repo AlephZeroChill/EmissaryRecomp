@@ -516,6 +516,12 @@ static void copy_disp_decoded(GXBool clear, bool keep) {
 // frame later): aurora_gx_early_display_copy copies the EFB as it is to the display copy with the last GXCopyDisp's
 // settings and no clear, so the frame being built presents it; the game's own copy is then
 // aurora_gx_copy_disp_clear_only, which does only what that copy does to the EFB. Both ordered like GXCopyDisp.
+// The frame about to end was ended before the game's display copy of its picture: the next frame starts on the EFB as
+// it is. Brawl copies the finished picture to a texture before its display copy (the picture it holds on screen while
+// a scene changes), and its display copy does the clear. Without this the new frame's clear came first: that texture
+// held the clear colour, white in the menus, and a scene change showed it.
+extern "C" void aurora_gx_keep_efb_once() { aurora::gfx::keep_efb_at_next_frame(); }
+
 extern "C" void aurora_gx_early_display_copy() {
   if (aurora::gx::fifo::get_buffer_size() != 0) {
     aurora::gx::fifo::drain();
