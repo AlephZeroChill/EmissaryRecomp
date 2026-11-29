@@ -16,17 +16,23 @@ stays: it is the reference the JIT is tested against, and the engine wherever th
    adds a second invalidation scheme.
 3. **The interpreter is the fallback for everything.** Any op the backend has no native code for is compiled as a call
    to the interpreter's handler for it.
-4. **No C++ exception and no `longjmp` unwinds JIT frames by table.** Every C++ function JIT code calls is a
-   `noexcept` shim that catches, stores the exception in the frame and makes the block exit; the dispatcher rethrows.
+4. **A C++ exception unwinds JIT frames only through the tables the JIT registers for them, which exist only on Linux
+   x86-64.** There (DWARF FDEs per code chunk and for the trampolines, `__register_frame`) what compiled code's direct calls
+   of translated code and `jit_enter_direct`'s continuation throw passes the blocks and the trampoline. Every other C++
+   function JIT code calls is a `noexcept` shim that catches, stores the exception in the frame and makes the block exit;
+   the dispatcher rethrows. Windows has no tables for JIT code, so there no exception may unwind a frame of it: the direct
+   calls are Linux-only (`kDirectCalls`), and `jit_enter_direct`'s slow exit calls `JitDirectContinueCaught`, which stores
+   what `JitDirectContinue` throws in the thread's `DirectEnterState` for the C++ that called the trampoline to rethrow once
+   it has returned (`RethrowDirectPending`).
 5. **Code is never freed while it may be on a stack.** JIT code lives and dies with the `BlockCache` that owns its
    blocks (`BlockCache::Clear`, only with no `Run` active on the thread).
 
 ## Scope
 
 - Host: x86-64 with lean memory (`MKW_LEAN_MEMORY=1`), Linux and Windows. CMake option `MKW_JIT`, on by default on
-  both. Linux is tested natively and on the rollback benchmark. Windows (Win64 calling convention, `VirtualAlloc`) has
-  only run as the test executables cross-built with llvm-mingw under Wine, which all pass; it has not run in the game
-  or on Windows itself. There is no AArch64 backend; Horizon has no executable memory. Those hosts keep the
+  both. Linux is tested natively and on the rollback benchmark. On Windows (Win64 calling convention, `VirtualAlloc`)
+  the test executables cross-built with llvm-mingw pass under Wine at both engine floors (`MKW_HOST_ISA` v3 and v2); the
+  code described here has not run natively or in the game there. There is no AArch64 backend; Horizon has no executable memory. Those hosts keep the
   interpreter.
 - Run time: `BRAWL_JIT=0` turns it off. `BRAWL_INTERP=classic`, `BRAWL_INTERP_VERIFY`, `BRAWL_INTERP_STATS`,
   `BRAWL_TRACE_PC` and the profile build keep the interpreter, as they need every op dispatched.
