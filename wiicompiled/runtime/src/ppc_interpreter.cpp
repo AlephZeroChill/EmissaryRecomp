@@ -3095,6 +3095,7 @@ MKW_PPC_NO_INLINE bool RunCompiledEntrySlow(CpuContext* ctx, uint32_t entry) {
     } depthScope{&cache};
     if (!once.jitStats && backend.enterDirect != nullptr && b->jitChecked != nullptr) {
         backend.enterDirect(ctx, entry, b->jitChecked, &state.directState);
+        RethrowDirectPending(state.directState);
         return true;
     }
     Frame f(ctx, entry);
@@ -3115,6 +3116,17 @@ MKW_PPC_NO_INLINE bool RunCompiledEntrySlow(CpuContext* ctx, uint32_t entry) {
 void detail::JitDirectContinue(DirectEnterState*, Frame*, uint64_t, JitLink*) {}
 #endif
 
+#if defined(_WIN32)
+// Only jit_enter_direct's slow exit calls it, always with its caller's state.
+void detail::JitDirectContinueCaught(DirectEnterState* ds, Frame* f, uint64_t statusAndNext, JitLink* link) noexcept {
+    try {
+        JitDirectContinue(ds, f, statusAndNext, link);
+    } catch (...) {
+        ds->pending = std::current_exception();
+    }
+}
+#endif
+
 // The entry for the common call from translated code (GuestCodePatch::RunPatched's last step): Run(ctx, entry) when `entry` is
 // the start of a block that has compiled code and is current, which is all the general entry does besides tests that cannot
 // apply then. True when it ran (and returned, or threw, as Run does). False when it did nothing, and the caller makes the
@@ -3133,6 +3145,7 @@ bool detail::RunCompiledEntry(CpuContext* ctx, uint32_t entry) {
                 ~DepthScope() { --cache->depth; }
             } depthScope{&state->cache};
             g_enterDirect(ctx, entry, fe.jitChecked, &state->directState);
+            RethrowDirectPending(state->directState);
             return true;
         }
     }

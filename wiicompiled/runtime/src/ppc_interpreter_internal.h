@@ -241,6 +241,11 @@ struct DirectEnterState {
     uint64_t* insnCount;
     void* threadState;
     const FastEntrySlot* fastEntries;
+#if defined(_WIN32)
+    // What jit_enter_direct's continuation threw (JitDirectContinueCaught), for enterDirect's caller to rethrow
+    // (RethrowDirectPending): on Windows no exception unwinds a frame of JIT code.
+    std::exception_ptr pending;
+#endif
 };
 
 // Hooks registered once by GuestCodePatch::Protect (when code variants are off) so JIT-to-patched-JIT calls can
@@ -272,8 +277,28 @@ struct JitBackend {
 };
 
 // Called from jit_enter_direct's slow exit when a compiled block leaves without returning (stale, unlinked, hook, or
-// pending exception). May throw (unwinds through jit_enter_direct's FDE).
+// pending exception). May throw: on Linux x86-64 the exception unwinds through jit_enter_direct's FDE; on Windows the
+// trampoline calls JitDirectContinueCaught instead.
 void JitDirectContinue(DirectEnterState* state, Frame* f, uint64_t statusAndNext, JitLink* link);
+#if defined(_WIN32)
+// What jit_enter_direct's slow exit calls on Windows instead, where JIT code has no unwind tables, so that no exception may
+// unwind a frame of it (docs/jit-design.md, rule 4): JitDirectContinue, with whatever it throws caught into state->pending.
+// The C++ that called enterDirect rethrows it once the trampoline has returned (RethrowDirectPending).
+void JitDirectContinueCaught(DirectEnterState* state, Frame* f, uint64_t statusAndNext, JitLink* link) noexcept;
+#endif
+// After enterDirect has returned: rethrows what JitDirectContinueCaught caught (Windows). Nothing on other hosts, where the
+// exception has already unwound through the trampoline.
+inline void RethrowDirectPending(DirectEnterState& state) {
+#if defined(_WIN32)
+    if (__builtin_expect(state.pending != nullptr, 0)) {
+        std::exception_ptr pending = std::move(state.pending);
+        state.pending = nullptr;
+        std::rethrow_exception(pending);
+    }
+#else
+    (void)state;
+#endif
+}
 // The backend this build has, or null: JitX64Backend() under MKW_JIT (defined in src/jit/jit_x64.cpp; it may itself
 // return null), otherwise none.
 const JitBackend* Backend();

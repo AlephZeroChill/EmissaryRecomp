@@ -520,7 +520,13 @@ bool BuildShared() {
             a.mov(rsi, kFrame);
             a.mov(rdi, a.qword[rsp + kOutLinkSlot]);
         }
+#if defined(_WIN32)
+        // Win64: no exception may unwind this frame (JIT code has no unwind tables there): what the continuation throws is caught
+        // and stored in the state, and the C++ that called the trampoline rethrows it once the trampoline has returned
+        a.mov(rax, reinterpret_cast<uint64_t>(&JitDirectContinueCaught));
+#else
         a.mov(rax, reinterpret_cast<uint64_t>(&JitDirectContinue));
+#endif
         a.call(rax);
         a.jmp(directEpilogue);
 
