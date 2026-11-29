@@ -315,9 +315,13 @@ struct JitBackend {
 
 // Guarded code: whether the dirty mark `mark` (one per 64 guest bytes of the canonical window) of a block's segment starting at
 // segmentStart covers a guarded line: its 4 KiB page is registered as executable (RecompMod's write guard) and the store policy
-// flags its 64 KiB chunk. Every write that marks such a line marks through BrawlDirtyMemory::Mark or LeanMarkRange (guest stores
-// there take the checked path), so a compiled block may leave the line's mark untested once the line is in the guard tables
-// (BlockCache::NoteGuardedBlock), whose hook then drops it. Executable ranges are only ever added, so the answer stays true.
+// flags its 4 KiB page, and for a page's first line the policy flags the page before too (a store starting there may reach the
+// line; before a head-open page it is inline: RefreshLeanStorePolicy). Every write that marks such a line marks through
+// BrawlDirtyMemory::Mark or LeanMarkRange (guest stores there take the checked path), so a compiled block may leave the line's
+// mark untested once the line is in the guard tables (BlockCache::NoteGuardedBlock), whose hook then drops it. Executable
+// ranges are only ever added, and a page is made head-open only before it is first guarded (GuestCodePatch's
+// ProtectVariantRegions, at the first Protect, before any range is registered), so no policy byte read here is ever cleared
+// again and the answer stays true.
 bool JitGuardedLine(uint32_t segmentStart, uint32_t mark) noexcept;
 
 // Whether compiled code may run now: not while XER[SO] is set. The JIT's compares store the field value without the SO copy

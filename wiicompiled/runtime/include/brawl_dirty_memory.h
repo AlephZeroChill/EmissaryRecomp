@@ -91,7 +91,8 @@ inline void LeanMarkBlockPair(uint32_t canonical) {
     std::memcpy(leanBlocks+(canonical>>6),&both,sizeof(both));
 }
 // Guarded code (the JIT's, src/jit/jit_x64.cpp): compiled blocks that lie wholly in 4 KiB pages registered as executable
-// (where every guest store takes the checked path, which marks through Mark below) and that skip the dirty-mark test on
+// (where every guest store takes the checked path, which marks through Mark below; a page's first line only where the page
+// before is flagged as well: PpcInterpreter::detail::JitGuardedLine) and that skip the dirty-mark test on
 // their linked entries. Instead, a mark of one of their blocks drops them at once, before compiled code can follow a link
 // slot to them: guardChunks has a byte per 4 KiB page and guardLines a bit per mark (one per 64 bytes) under guarded
 // code, set by the interpreter's block cache, which installs guardedWritten (it drops the guarded blocks under the

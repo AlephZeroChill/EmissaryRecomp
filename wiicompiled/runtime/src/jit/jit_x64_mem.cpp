@@ -3,7 +3,7 @@
 //
 // Every op does what its handler in ppc_interpreter.cpp (RunOp) does, in the same order of effects: a load reads, then
 // writes its register, then an update form writes rA; a store that leaves the lean window's fast path (the policy byte of
-// its first byte's 4 KiB page is set: MMIO, guarded code in the page or the next, anything outside the guest regions) calls the same routine the
+// its first byte's 4 KiB page is set: MMIO, guarded code in the page or the next (unless head-open), anything outside the guest regions) calls the same routine the
 // interpreter's FlatWriteN ends in for such a chunk, before rA is written, so an access violation it throws leaves rA as
 // it was. A guest access is [r12 + (ea & kLeanMask)] (memory_access.h): loads are and, load, byte swap; stores are the
 // policy test, the swapped bytes, then the dirty marks (LeanTryStore's 16-bit pair).
