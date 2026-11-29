@@ -84,7 +84,7 @@ inline constexpr int kCalledEntryBytes = 9;
 // the entry and stores them back, which is what ThinFprGuard does around JitDirectFprsCall's call. The call's return address is
 // followed by an 8-byte nop (0F 1F 84 00 and a displacement) whose displacement is ThinSaveDescriptor's: when the callee throws,
 // the blocks' personality routine (the code chunks' FDE) finds it there and puts the FPRs back from the unwound registers, as
-// ThinFprGuard's destructor does when an exception passes it. Linux x86-64 (kDirectCalls) only.
+// ThinFprGuard's destructor does when an exception passes it (Windows: their unwind handler). With kDirectCalls only.
 inline constexpr uint32_t kThinSaveMagic = 0x2B2Bu << 17;  // bits 17-31 of the descriptor
 inline constexpr unsigned kThinSaveMax = 3;
 // bits 0-1: the count; bits 2 + 5k .. 6 + 5k: FPR k's number - 14 (k < count), saved in rbp, r14, r12 in that order
@@ -154,11 +154,11 @@ bool ThinSavesOn();
 // BRAWL_JIT_GUARDED_DIRECT=0: a bl to a target with a GPR guard goes through JitThinCallPrepared (a noexcept shim) instead of
 // JitDirectGuardedCall (a direct call the callee's exceptions unwind through).
 bool GuardedDirectOn();
-// The shared routine that moves a call cell's entry to the front (Linux x86-64): called with rcx = the cell, rdx = the entry;
+// The shared routine that moves a call cell's entry to the front (kDirectCalls): called with rcx = the cell, rdx = the entry;
 // answers rdx = the cell's first entry, which is now that one. Clobbers xmm0-xmm3.
 const void* CellPromoteRoutine();
 
-// A bctrl or bctr site's inline ways (Linux x86-64, jit_x64_branch.cpp): two `cmp eax, imm32` (the guest target) and `call rel32`
+// A bctrl or bctr site's inline ways (kDirectCalls, jit_x64_branch.cpp): two `cmp eax, imm32` (the guest target) and `call rel32`
 // (what the site's cell calls for it, JitTargetCell::fast: the entry, or the target's own routine) pairs in the block's code, way 0
 // first, way 1 out of line. Their keys start as JitTargetCell::kNoKey, which no masked ctr equals. The site's slow path writes them:
 // its first target (the miss that fills an empty way 0), and a target hit out of line 32 times (JitTargetCell::wayHits, counted at the
@@ -370,7 +370,7 @@ public:
     // run the callee and link the slot; else the caller's Frame word back from the return slot, the return address and the slot
     // dropped, and a jump to `wrapper` (the site's call of the wrapper). A call link is aimed only by its stub: Resume leaves it
     // suspended (GuestCodePatch suspends every slot when a guard byte drops or the bound moves). The caller has pushed the return
-    // slot and set the callee's Frame word (jit_x64_branch.cpp). Linux x86-64 only.
+    // slot and set the callee's Frame word (jit_x64_branch.cpp; Windows: see WinFrames). With kDirectCalls only.
     void CallLinked(uint32_t targetPc, const uint8_t* guard, Xbyak::Label& wrapper);
 
     // Op `index` as a call to the interpreter's handler and the handling of its answer (go on, or leave the block); the
@@ -486,7 +486,7 @@ public:
     void EmitWayCompare(uint32_t site, uint32_t way);
     void EmitWayCall(uint32_t site, uint32_t way, const Xbyak::Label& initial);
     Xbyak::Label& WaysRecord(uint32_t site);
-    // A bctrl's or bctr's probe-order switch (Linux x86-64): a 5-byte nop where the site starts probing for its target, emitted
+    // A bctrl's or bctr's probe-order switch (kDirectCalls): a 5-byte nop where the site starts probing for its target, emitted
     // after the target is in eax. A site probes its inline ways, the cell and the code cache's table of translated targets before
     // the block's inline cache 1, which holds the targets that are no translated function (code the JIT compiled: a mod's virtual
     // calls). Once cache 1 links a target (x64::FlipProbeOrder, from LinkCached), each switch of the block becomes a `jmp` to

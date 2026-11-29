@@ -304,7 +304,7 @@ uint32_t EmitFusedCompare(BlockEmitter& e, uint32_t index) {
 // The function returned (lr is the address it was entered with, Frame::returnAddress): f1 becomes the scalar the caller takes
 // (inline when it is not in paired form), then the return. Else a jump through lr, through the inline cache.
 //
-// Linux x86-64: (lr & ~3) ^ Frame::returnAddress is 0 for the frame's own function's return, 1 (the tag) for the return of a
+// With kDirectCalls: (lr & ~3) ^ Frame::returnAddress is 0 for the frame's own function's return, 1 (the tag) for the return of a
 // function a block called with a host call (`ret` to the caller's code after the caller's word is back: ExitSharedReturn, which
 // the return stack predicts), anything else a jump.
 void EmitReturnOrJump(BlockEmitter& e) {

@@ -17,21 +17,23 @@ stays: it is the reference the JIT is tested against, and the engine wherever th
    current epoch, so a linked entry tests only the marks (below).
 3. **The interpreter is the fallback for everything.** Any op the backend has no native code for is compiled as a call
    to the interpreter's handler for it.
-4. **A C++ exception unwinds JIT frames only through the tables the JIT registers for them, which exist only on Linux
-   x86-64.** There (`EhFrameRecord`: a DWARF FDE per code chunk and per range of the shared code, `__register_frame`) what a
-   direct call of translated code, a host call between blocks (and its `lift`) or `jit_enter_direct`'s continuation throws
-   passes the blocks and the trampoline ("Calls from compiled code"). Every other C++ function JIT code calls is a
-   `noexcept` shim that catches, stores the exception in the frame and makes the block exit; the dispatcher rethrows.
-   Windows has no tables for JIT code, so there no exception may unwind a frame of it (below, "Windows").
+4. **A C++ exception unwinds JIT frames only through the tables the JIT registers for them.** On Linux x86-64 these are
+   DWARF FDEs (`EhFrameRecord`: one per code chunk and per range of the shared code, `__register_frame`), on Windows x64
+   function tables (`RtlAddFunctionTable`: one per code chunk, per region of routines and for the shared code; below,
+   "Windows"). With them, what a direct call of translated code, a host call between blocks (and its `lift`) or
+   `jit_enter_direct`'s continuation throws passes the blocks and the trampoline ("Calls from compiled code"). Every other
+   C++ function JIT code calls is a `noexcept` shim that catches, stores the exception in the frame and makes the block exit;
+   the dispatcher rethrows. Without tables (other hosts, and Windows with `BRAWL_JIT_DIRECT_CALLS=0`) only the shims are
+   used and no exception unwinds a frame of JIT code.
 5. **Code is never freed while it may be on a stack.** JIT code lives and dies with the `BlockCache` that owns its
    blocks (`BlockCache::Clear`, only with no `Run` active on the thread).
 
 ## Scope
 
 - Host: x86-64 with lean memory (`MKW_LEAN_MEMORY=1`), Linux and Windows. CMake option `MKW_JIT`, on by default on
-  both. Linux is tested natively and on the rollback benchmark. On Windows (Win64 calling convention, `VirtualAlloc`)
-  the test executables cross-built with llvm-mingw pass under Wine at both engine floors (`MKW_HOST_ISA` v3 and v2); the
-  code described here has not run natively or in the game there. There is no AArch64 backend; Horizon has no executable
+  both. Linux is tested natively and on the rollback benchmark. On Windows (Win64 calling convention) the test executables
+  cross-built with llvm-mingw pass under Wine at both engine floors (`MKW_HOST_ISA` v3 and v2), with each of the Windows
+  mechanisms below on and off; the code described here has not run natively or in the game there. There is no AArch64 backend; Horizon has no executable
   memory. Those hosts keep the interpreter.
 - Run time: `BRAWL_JIT=0` turns it off. `BRAWL_INTERP=classic`, `BRAWL_INTERP_VERIFY`, `BRAWL_INTERP_STATS`,
   `BRAWL_TRACE_PC` and the profile build keep the interpreter, as they need every op dispatched.
@@ -69,7 +71,8 @@ function's block with a host `call` (below, "Calls from compiled code"). A block
 `[rsp]` is a return address into whatever entered that level (the trampoline enters the first block with `push; call`, a
 calling block with `push; call`) and `[rsp+8]` the return slot (a calling block's saved Frame word); one DWARF FDE per code
 chunk describes every block (CFA = rsp + 16, return address at CFA - 16), so C++ exceptions unwind through blocks and host
-calls between them. On Windows the trampoline's frame holds the 32-byte shadow space and blocks run at its level. Helper calls
+calls between them. On Windows block level is 48 bytes below it (the 32-byte shadow space of every call a block makes, the
+return slot, the return address; below, "Windows"), or the trampoline's own level without the function tables. Helper calls
 go through one emitter routine that hides the SysV / Win64 argument registers. Guest registers live in memory between
 blocks; within a block the two caches may hold them (stored before anything that calls or leaves the block, `jit_x64.h`).
 
@@ -181,15 +184,19 @@ code; what is left (rare instruction forms, overflow-enable forms) takes this pa
   forms) with no call between them share one store-policy test and one set of dirty marks, made by the first of them for
   the bytes all of them write (at most 129); the others are the bare byte-swapped store. A leader whose range needs the
   checked path stores through it and either goes on (the range is plain RAM) or leaves the block before the others.
-- Loads (and grouped stores) on Linux use the aliased view of the lean window (`lean_window.h`): `[r12 + base +
-  disp]` with no mask, the window being mapped five times plus its first 64 KiB once more past 5 GiB.
-- Stores on Linux go through the store view (`lean_window.h`, `g_storeView`): `[r12 + 1 GiB + base + disp]`, whose copy for
+- Loads (and grouped stores) on Linux and Windows use the aliased view of the lean window (`lean_window.h`): `[r12 + base +
+  disp]` with no mask, the window being mapped five times plus its first 64 KiB once more past 5 GiB (Windows: section views
+  replacing placeholders, all at 64 KiB granularity, as the window's backing and the store policy already are).
+- Stores on Linux and Windows go through the store view (`lean_window.h`, `g_storeView`): `[r12 + 1 GiB + base + disp]`, whose copy for
   the cached view is writable exactly where the store policy is clear (`memory.cpp` keeps the protection in step with the
   policy) and whose other copies are read-only. A store has no policy test: where the policy would send it to the checked
   path it faults, and the fault handler (`jit_x64_mem.cpp`) resumes it at its slow entry in the op's cold code (the policy
   test, then the store through the window or the checked path's routine) and patches the store into a jump there. Loads use
   the same copies. A group's leader tests no range: its members fault for themselves. Marks of a store that went through are
-  made from its unmasked address. `BRAWL_LEAN_STORE_VIEW=0` (and every other host) keeps the policy test in line.
+  made from its unmasked address. On Windows the handler is a vectored exception handler, first in the list: an access
+  violation at a registered site in the store view's span is resumed the same way (`EXCEPTION_CONTINUE_EXECUTION`), anything
+  else goes on to the other handlers (`EXCEPTION_CONTINUE_SEARCH`); the protection is `VirtualProtect`, one view at a time.
+  `BRAWL_LEAN_STORE_VIEW=0` (and every other host) keeps the policy test in line.
 
 ## Calls from compiled code
 
@@ -198,15 +205,15 @@ code; what is left (rare instruction forms, overflow-enable forms) takes this pa
   settled when the block is compiled. A call site that knows its callee tests the callee's float argument registers in line.
   `bctrl` and `bctr` keep their last eight targets in a cell of the block's data (`kCellWays`), each with what the site calls
   for it (`JitFastCallFor`: the entry, or the target's own routine, made once per target with direct branches only: the float
-  arguments, the guards, a patched callee's host call); an entry hit often moves to the front. Before the cell, a site (Linux,
-  not a switch's table) tests two inline ways, `cmp eax, imm32` and `call rel32` that its slow path writes (`x64::JitCallWays`):
+  arguments, the guards, a patched callee's host call); an entry hit often moves to the front. Before the cell, a site (with
+  `kDirectCalls`, not a switch's table) tests two inline ways, `cmp eax, imm32` and `call rel32` that its slow path writes (`x64::JitCallWays`):
   its first target, then any target hit out of line 32 times, so that a site's common targets are direct calls. Untranslated targets of
   either go through the block's inline cache 1. Each site starts with a 5-byte nop (`BlockEmitter::EmitOrderSwitch`); once the
   block's cache 1 links a target (`FlipProbeOrder`, from `LinkCached`) every such nop becomes a `jmp` to the site's own probe of
   cache 1, which goes on after the nop on a miss: a mod's virtual calls (code the JIT compiled) then skip the ways, the cell and the
   table (`BRAWL_JIT_CACHE_FIRST=0` keeps the order). The rollback loop frame always takes the general path (`Call`).
 - A call to a patched function (a translated function whose guard byte is set, which `GuestCodePatch::RunPatched` runs in
-  a `Run` of its own) from a `bl`, while the guard byte stays set and no redirect applies (Linux), is a host `call` of the
+  a `Run` of its own) from a `bl`, while the guard byte stays set and no redirect applies (`kDirectCalls`), is a host `call` of the
   callee's block in the caller's `Frame`. The nested `Run`'s per-call state is only `pairedMask` (0) and `returnAddress`
   (pc + 4), side by side in `Frame`: the caller pushes its pair (the return slot), stores the callee's with bit 0 of
   `returnAddress` set (the tag; every reader masks the field with ~3), and calls through a *call link* (`CallLinked`: a
@@ -236,33 +243,51 @@ code; what is left (rare instruction forms, overflow-enable forms) takes this pa
   hot patched functions whose starts share a slot no longer send each other to the slow entry. `Run` itself tries `RunCompiledEntry` first, so translated code's calls of untranslated code (a mod's module,
   through `RunUntranslatedOrFail`) enter through `jit_enter_direct` too.
 - Linux x86-64: code space is mapped within a rel32 displacement of the executable's text (a reservation at the top of the
-  reachable window), so calls of translated functions and runtime helpers are `call rel32`.
+  reachable window), so calls of translated functions and runtime helpers are `call rel32`. Windows: within a rel32
+  displacement of the module the JIT is linked into (the engine's DLL), a reservation probed from the top of the reachable
+  window down. Every emitter checks the distance of each such call or jump, so where no reservation could be made, once it
+  is full, and with `BRAWL_JIT_FAR_MEMORY=1`, code goes through an absolute address in a register instead.
 
 ### Windows
 
-JIT code has no unwind tables on Windows (nothing registers it with `RtlAddFunctionTable`): the unwinder would take a
-frame of it for a leaf function's, with its return address at `rsp`, which it is not (a throw through `jit_enter_direct`
-crashed the tests that way under Wine). So no C++ function that JIT code calls there may let an exception out:
+Windows x64 has what Linux x86-64 has: code space near the module, the aliased view, the store view with fault-based stores
+(above), and `kDirectCalls` (`jit_x64.h`): direct calls of translated functions (the FPR saves of `kThinSaveMagic` too),
+host calls between blocks (call links, `jit_subcall` and the per-target routines of `JitFastCallFor`, `lift`, the shared
+return) and the inline ways of `bctrl` and `bctr`. What unwinds through those frames is described by function tables
+(`RtlAddFunctionTable`) that the C++ runtime's unwinder consults (llvm-mingw's libunwind raises C++ exceptions as SEH
+exceptions: `RtlDispatchException` and `RtlUnwindEx` find each frame's `RUNTIME_FUNCTION` and unwind it with
+`RtlVirtualUnwind`):
 
-- Everything that unwinds through blocks on Linux is Linux-only (`kDirectCalls`, `jit_x64.h`): direct calls of translated
-  functions (`fastDirect`, the FPR saves of `kThinSaveMagic`, `JitDirectGuardedCall`, `JitDirectFprsCall`), host calls between
-  blocks (call links, `jit_subcall` and the per-target routines of `JitFastCallFor`, `lift`, the shared return) and the inline
-  ways of `bctrl` and `bctr`. Those sites call the `noexcept` shims there (`JitThinCallPrepared`, `JitThinCall`,
-  `JitThinTailPrepared`, `JitThinTail`, `JitCallOp`, ...), blocks run at the trampoline's level (`kBlockLevel` 0), and a patched
-  callee runs in a `Run` of its own through its wrapper.
-- Every helper a block calls is `noexcept` (`CallHelper`; the float helpers do not throw), as are the shared code's calls
-  (`InstallStaleStub`).
-- `jit_enter_direct` (the fast entry from translated code, `RunCompiledEntry` and `RunPatchedJit`) is on both hosts. Its slow
-  exit, which continues the frame in the dispatcher and may rethrow what a block stored, calls `JitDirectContinueCaught` on
-  Windows: `JitDirectContinue` inside a `catch (...)` that stores the exception in the thread's `DirectEnterState`. The
-  trampoline then returns as for any other exit, and the C++ that called it rethrows the exception
-  (`RethrowDirectPending`), still inside the scopes it had around the call, so that what unwinds is what unwinds on Linux.
-  Linux calls `JitDirectContinue` itself and has no such state, so its code is the same as without this.
-- The aliased view and the store view with its fault-based stores (a `SIGSEGV` handler) are Linux's: on Windows loads and
-  grouped stores mask their address and every store tests the store policy in line.
+- Frame shapes (`WinShape`, `jit_x64.cpp`): one `UNWIND_INFO` each (version 1, no prologue, so every unwind code applies at
+  every address of its function), true at every return address of its code. Blocks (`kWinBlock`): block level, 48 bytes under
+  the trampoline's frame: `[rsp, rsp + 32)` the shadow space, `[rsp + 32]` the return slot, `[rsp + 40]` the return address,
+  the caller's `rsp` at `rsp + 48`. The trampolines: their eight pushes (`rbp`, `rbx`, `r12`-`r15`, `rsi`, `rdi`) and 88 bytes, at
+  the address the first block's frame returns to. The routines a block calls (`callArgs`, `callGuarded`, `JitFastCallFor`'s): 40
+  bytes. `jit_subcall` and its per-target copies: 56 bytes. The lift: 48 bytes under the callee's block level.
+- A host call between blocks keeps the caller's Frame word under the return address: the caller loads it into `rax` and calls
+  the callee's *called entry* (`kCalledEntryBytes` before its linked entry: `sub rsp, 40; mov [rsp + 32], rax`; call links are
+  aimed there, and their unlinked stubs begin the same way), so the callee's frame has the blocks' shape and the caller's
+  `rsp` after the return is its block level again. The callee returns with `mov rax, [rsp + 32]; mov word, rax; add rsp, 40;
+  ret`. `jit_subcall` calls a local `sub rsp, 40; mov [rsp + 32], rax; jmp` for the same; the target goes in the slot after
+  the callee's return address (`LiftEntry`).
+- Every call in such code is followed by a nop (the descriptor nop of a call with FPR saves is one already), so that no return
+  address is followed by what the unwinder takes for an epilogue (`ret`, a `jmp` out of the function, `add rsp` and pops).
+- The code chunks' blocks have an unwind handler (`JitBlockUnwindHandler`, reached through a thunk in the chunk): when an
+  exception passes a call with FPR saves it puts the FPRs back from the frame's `rbp`, `r14` and `r12`, as `JitBlockPersonality`
+  does on Linux. The tables live in the code's own memory (a chunk's last `kWinTableBytes`, a routine region's first), within
+  4 GiB above the base they are registered with; a code cache's are unregistered before its chunks are freed.
+- Every call keeps Win64's contract: 16-byte alignment, the 32-byte shadow space, arguments in `rcx`, `rdx`, `r8`, `r9` (the
+  lift's fifth on the stack); JIT code uses no `xmm6`-`xmm15` (its FPR cache is `xmm4`-`xmm5` there), and the trampolines save
+  `rsi` and `rdi`, which blocks use as scratch.
+- `jit_enter_direct`'s slow exit calls `JitDirectContinue`, whose exceptions unwind through the trampoline as on Linux.
 
-The tests that check a Linux-only mechanism check what Windows does instead (`jit_branch_tests`: `SubFramesUsed` counts every
-patched call through its wrapper; `PatchedCallsContract` has no call links to break there).
+`BRAWL_JIT_DIRECT_CALLS=0` (read at start-up) turns `kDirectCalls` off: no tables, blocks at the trampoline's level, every call
+through the shims, and `jit_enter_direct`'s slow exit calls `JitDirectContinueCaught` instead: `JitDirectContinue` inside a
+`catch (...)` that stores the exception in the thread's `DirectEnterState`, which the C++ that called the trampoline rethrows once
+it has returned (`RethrowDirectPending`). `BRAWL_JIT_FAR_MEMORY=1`, `BRAWL_LEAN_ALIAS=0` and `BRAWL_LEAN_STORE_VIEW=0` turn the other
+three off as on Linux. The tests that check these mechanisms check what each configuration does (`jit_branch_tests`:
+`SubFramesUsed`, `PatchedCallsContract`, the inline ways; `jit_core_tests`: `JitX64UnwindTableTest`, a table registered while
+its chunk lives and gone after; `jit_mem_tests`: faults from two threads, faults that are not the JIT's).
 
 ## Switches
 
@@ -287,8 +312,9 @@ Read once, at first use.
 | `BRAWL_JIT_NO_FUSED_FLAGS=1` | fused compare and bc write the field and branch on it (`mkw_jit_quality_bookkeeping_tests`) |
 | `BRAWL_JIT_NO_FUSED_FCMP=1` | an `fcmpu` always writes its field and the `bc` after it reads the field in memory |
 | `BRAWL_JIT_NO_FPR_CACHE=1` | no FPR cache: every float op loads and stores its registers (the pending forms stay) |
-| `BRAWL_LEAN_ALIAS=0` | the lean window without its aliased view (Linux): loads and grouped stores mask their address |
-| `BRAWL_LEAN_STORE_VIEW=0` | no store view (Linux): stores test the store policy in line (`mkw_jit_mem_policy_tests`) |
+| `BRAWL_LEAN_ALIAS=0` | the lean window without its aliased view (Linux, Windows): loads and grouped stores mask their address (`mkw_jit_differential_noalias_tests`) |
+| `BRAWL_LEAN_STORE_VIEW=0` | no store view (Linux, Windows): stores test the store policy in line (`mkw_jit_mem_policy_tests`) |
+| `BRAWL_JIT_DIRECT_CALLS=0` | Windows: no function tables, no direct calls, host calls between blocks or inline ways (`..._nodirect_tests`) |
 | `BRAWL_JIT_CHURN=<file>`, `BRAWL_JIT_PROBE=<pc,...>` | block cache and JIT churn counters (only in a build with `MKW_JIT_CHURN=1`); the registers logged before the op at each pc (`ppc_interpreter_diag.h`) |
 | `BRAWL_JIT_FORMS_FAULT=<1-4>`, `BRAWL_JIT_STALE_FAULT=<n>` | make the form analysis or the stale stub wrong on purpose, to show the tests notice |
 | `BRAWL_JIT_STALE_STUB=<n>` | stale paths of a block before it gets a stub; 0 never (`jit_stale_tests` sets 8) |

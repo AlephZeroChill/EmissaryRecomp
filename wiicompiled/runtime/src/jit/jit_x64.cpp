@@ -322,7 +322,7 @@ void DumpBlockTable(const BlockEmitter& e, const uint8_t* hot, const uint8_t* co
 //   [rsp + 88..135]: the callee-saved registers (r15 ... rbp)
 // 88 == 8 mod 16, so rsp is 16-byte aligned there.
 //
-// Blocks run at "block level", kBlockLevel bytes below it (Linux x86-64, where blocks call each other with host calls,
+// Blocks run at "block level", kBlockLevel bytes below it (with kDirectCalls, where blocks call each other with host calls,
 // jit_x64_branch.cpp): [rsp] holds a return address into the code that entered this level (the trampoline, which enters the
 // first block with `push; call`, or a calling block), [rsp + 8] the return slot (a calling block's saved Frame word, unused under
 // a trampoline). One constant DWARF FDE describes every block: CFA = rsp + 16, the return address at CFA - 16 (EhFrameRecord).
@@ -572,17 +572,17 @@ struct Shared {
     JitExecMemory::Region region;
     EnterFn enter = nullptr;
     EnterDirectFn enterDirect = nullptr;
-    const void* subCall = nullptr;      // Linux x86-64: eax = target, rdx = the cell entry (a bctrl to a patched function)
+    const void* subCall = nullptr;      // kDirectCalls: eax = target, rdx = the cell entry (a bctrl to a patched function)
     const void* subCallRecord = nullptr;  // the same with rdx = the target's JitCallTarget (a target's own routine, MakeThunk)
     const void* subCallReturn = nullptr;  // where the callee of subCall returns (JitLiftContinue finds the callee's entry there)
     const void* exitDynamic = nullptr;  // eax = the next pc
     const void* exitSlot = nullptr;     // eax = the next pc, rdx = the link slot
     const void* exitReturn = nullptr;   // the frame's function returned (the frame's own: Frame::returnAddress untagged)
-    const void* sharedReturn = nullptr; // Linux x86-64: a function a block called with a host call returned (tagged)
-    const void* lift = nullptr;         // Linux x86-64: an exit from such a function (rax = status << 32 | next, rdx = slot)
-    const void* callArgs = nullptr;         // JitTargetCell::fast routines (Linux x86-64): float arguments, then the entry
+    const void* sharedReturn = nullptr; // kDirectCalls: a function a block called with a host call returned (tagged)
+    const void* lift = nullptr;         // kDirectCalls: an exit from such a function (rax = status << 32 | next, rdx = slot)
+    const void* callArgs = nullptr;         // JitTargetCell::fast routines (kDirectCalls): float arguments, then the entry
     const void* callGuarded = nullptr;      //   JitThinCall
-    const void* cellPromote = nullptr;      // a call cell's entry to the front (Linux x86-64)
+    const void* cellPromote = nullptr;      // a call cell's entry to the front (kDirectCalls)
     const void* exitPending = nullptr;
     const void* staleCount = nullptr;   // rcx = a block's StaleCell: counts the failure, at the threshold asks for the block's stub
 #if defined(__linux__) && defined(__x86_64__)
