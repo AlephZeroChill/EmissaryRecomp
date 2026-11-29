@@ -377,6 +377,7 @@ const AuroraEvent* poll_events() {
       Log.warn("SDL_WaitEvent failed: {}", SDL_GetError());
     }
   }
+  imgui::apply_platform_ime();
   while (SDL_PollEvent(&event)) {
     process_event(event);
   }
@@ -654,6 +655,7 @@ bool is_presentable() noexcept {
 void pump_events() noexcept {
   // Window changes arrive through SDL events. SyncWindow waits for window-manager
   // operations to finish and can sleep even when called on an ordinary frame.
+  imgui::apply_platform_ime();
   SDL_PumpEvents();
 }
 

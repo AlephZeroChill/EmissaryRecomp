@@ -4,6 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,47 @@ struct GpuTexture {
 
 static std::vector<SDL_Texture*> g_sdlTextures;
 static std::vector<std::unique_ptr<GpuTexture>> g_gpuTextures;
+
+// ImGui tells the platform where a text box's caret is (Platform_SetImeDataFn) from EndFrame, which runs on the frame
+// worker (seal_frame_locked -> render_frame_data). SDL's Windows side of it (SDL_SetTextInputArea, SDL_StartTextInput)
+// calls the IMM functions, which send messages to the window and wait for the window's thread to take them. That
+// thread, the game's, can be waiting for this very frame (GXDrawDone -> the GX thread -> the frame's seal), and then
+// both waited for good: bug #388, the game froze ("Not responding") when chat was typed quickly on the CSS after a
+// match, every keystroke moving the caret and so calling it again. The worker only notes what ImGui asked for;
+// apply_platform_ime hands it to the backend from the window thread's event pump.
+using SetImeDataFn = void (*)(ImGuiContext*, ImGuiViewport*, ImGuiPlatformImeData*);
+static std::mutex g_imeMutex;
+static SetImeDataFn g_backendSetImeData = nullptr;
+static bool g_imePending = false;
+static ImGuiPlatformImeData g_imeData;
+static void* g_imePlatformHandle = nullptr;
+
+static void queue_platform_ime(ImGuiContext*, ImGuiViewport* viewport, ImGuiPlatformImeData* data) {
+  std::lock_guard lock(g_imeMutex);
+  g_imeData = *data;
+  g_imePlatformHandle = viewport != nullptr ? viewport->PlatformHandle : nullptr;
+  g_imePending = true;
+}
+
+void apply_platform_ime() noexcept {
+  SetImeDataFn backend = nullptr;
+  ImGuiPlatformImeData data;
+  void* platformHandle = nullptr;
+  {
+    std::lock_guard lock(g_imeMutex);
+    if (!g_imePending || g_backendSetImeData == nullptr) {
+      return;
+    }
+    g_imePending = false;
+    backend = g_backendSetImeData;
+    data = g_imeData;
+    platformHandle = g_imePlatformHandle;
+  }
+  // The SDL3 backend reads only the viewport's PlatformHandle (its SDL window id), set once at init.
+  ImGuiViewport viewport;
+  viewport.PlatformHandle = platformHandle;
+  backend(ImGui::GetCurrentContext(), &viewport, &data);
+}
 
 static gpu::Texture make_gpu_texture(const GpuTexture& entry) noexcept {
   auto texture = gpu::create_texture_2d(entry.width, entry.height, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
@@ -135,6 +177,15 @@ void initialize() noexcept {
   ZoneScoped;
   SDL_Renderer* renderer = window::get_sdl_renderer();
   ImGui_ImplSDL3_InitForSDLRenderer(window::get_sdl_window(), renderer);
+  {
+    ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+    std::lock_guard lock(g_imeMutex);
+    if (platformIo.Platform_SetImeDataFn != queue_platform_ime) {
+      g_backendSetImeData = platformIo.Platform_SetImeDataFn;
+      platformIo.Platform_SetImeDataFn = queue_platform_ime;
+    }
+    g_imePending = false;
+  }
   g_useSdlRenderer = renderer != nullptr;
   if (g_useSdlRenderer) {
     ImGui_ImplSDLRenderer3_Init(renderer);
@@ -161,6 +212,12 @@ void shutdown() noexcept {
       }
     }
     if (io.BackendPlatformUserData != nullptr) {
+      {
+        std::lock_guard lock(g_imeMutex);
+        g_backendSetImeData = nullptr;
+        g_imePending = false;
+      }
+      ImGui::GetPlatformIO().Platform_SetImeDataFn = nullptr;
       ImGui_ImplSDL3_Shutdown();
     }
     ImGui::DestroyContext();

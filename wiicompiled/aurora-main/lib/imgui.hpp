@@ -17,6 +17,9 @@ void restore_device_objects() noexcept;
 
 void process_event(const SDL_Event& event) noexcept;
 bool wants_capture_event(const SDL_Event& event) noexcept;
+// Hands the backend the text box's IME place that ImGui last asked for (SDL_StartTextInput, SDL_SetTextInputArea).
+// Call it on the window's thread, from its event pump: ImGui asks from EndFrame, which runs on the frame worker.
+void apply_platform_ime() noexcept;
 void new_frame(const AuroraWindowSize& size) noexcept;
 // Build this frame's ImGui draw data. Idempotent for the rest of the frame: the lists are built
 // once and every presentation slot replays them. Reset by new_frame.
