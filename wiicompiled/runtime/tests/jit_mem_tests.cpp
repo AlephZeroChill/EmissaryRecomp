@@ -685,8 +685,8 @@ const std::vector<GroupProgram>& GroupPrograms() {
 void StoreGroups() {
     for (const GroupProgram& g : GroupPrograms()) {
         for (const Place& p : kPlaces) {
-            const bool far = std::string(g.name) == "far apart";
-            if (far && p.base >> 28 == 0xEu) continue;  // the locked cache is 16 KiB: nothing backs +-32 KiB around it
+            const bool apart = std::string(g.name) == "far apart";
+            if (apart && p.base >> 28 == 0xEu) continue;  // the locked cache is 16 KiB: nothing backs +-32 KiB around it
             for (int delta : kDeltas) {
                 const uint32_t ea = p.base + static_cast<uint32_t>(delta);
                 Case c;
@@ -695,7 +695,7 @@ void StoreGroups() {
                 c.init.gpr[3] = ea;
                 c.words = g.words;
                 c.windows = {ea, ea + 128};
-                if (far) c.windows = {ea - 32768, ea + 32764, ea - 32764};
+                if (apart) c.windows = {ea - 32768, ea + 32764, ea - 32764};
                 c.exactMarks = false;
                 c.prepare = [ea, w = c.windows] {
                     for (uint32_t at : w) Fill(at, 83 + at, 0x5A5A5A5Au)();

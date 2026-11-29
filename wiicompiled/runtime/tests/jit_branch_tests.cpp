@@ -2020,9 +2020,9 @@ void CallTests() {
 #if defined(__linux__) && defined(__x86_64__)
     // the bctrl and bctr sites' inline ways (x64::JitCallWays) were written, so the runs above went through them as well (not with
     // the code space far from the executable: a way's call does not reach the callees then)
-    const char* far = std::getenv("BRAWL_JIT_FAR_MEMORY");
-    const bool near = far == nullptr || *far == '\0' || *far == '0';
-    if (near && JitX64GetStats().wayFills == waysBefore) {
+    const char* farMemory = std::getenv("BRAWL_JIT_FAR_MEMORY");
+    const bool nearArena = farMemory == nullptr || *farMemory == '\0' || *farMemory == '0';
+    if (nearArena && JitX64GetStats().wayFills == waysBefore) {
         ++g_failures;
         std::fprintf(stderr, "FAIL indirect sites: no call site's inline ways were written\n");
     }
@@ -2033,7 +2033,7 @@ void CallTests() {
         std::fprintf(stderr, "FAIL indirect sites: probe-order switches %s\n",
                      JitX64GetStats().orderFlips == flipsBefore ? "never flipped" : "flipped with BRAWL_JIT_CACHE_FIRST=0");
     }
-    if (!IndirectHotWays() && near) {
+    if (!IndirectHotWays() && nearArena) {
         ++g_failures;
         std::fprintf(stderr, "FAIL indirect hot ways: the ways were not written by targets hit out of line\n");
     }

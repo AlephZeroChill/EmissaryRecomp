@@ -136,8 +136,8 @@ Region MapRegion(size_t bytes) {
     }
     const size_t size = (bytes + page - 1) / page * page;
 #if defined(__linux__) && defined(__x86_64__)
-    if (void* const near = NearSpace::Get().Map(size, false)) {
-        region.base = near;
+    if (void* const nearBase = NearSpace::Get().Map(size, false)) {
+        region.base = nearBase;
         region.size = size;
         return region;
     }
@@ -180,8 +180,8 @@ Region MapRegionHuge(size_t bytes) {
     }();
 #if defined(__x86_64__)
     static_assert(NearSpace::kSlot == kHuge, "near slots are huge pages");
-    if (void* const near = NearSpace::Get().Map(size, !noAdvice)) {
-        region.base = near;
+    if (void* const nearBase = NearSpace::Get().Map(size, !noAdvice)) {
+        region.base = nearBase;
         region.size = size;
         return region;
     }

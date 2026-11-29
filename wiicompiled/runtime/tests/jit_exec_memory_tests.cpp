@@ -368,8 +368,8 @@ void TestArenaHugePages() {
 // there calls one that way.
 void TestNearExecutable() {
     using namespace Xbyak::util;
-    const char* far = std::getenv("BRAWL_JIT_FAR_MEMORY");
-    const bool wantNear = far == nullptr || *far == '\0' || *far == '0';
+    const char* farMemory = std::getenv("BRAWL_JIT_FAR_MEMORY");
+    const bool wantNear = farMemory == nullptr || *farMemory == '\0' || *farMemory == '0';
     const auto reaches = [](const void* from, const void* to) {
         const int64_t d = reinterpret_cast<const uint8_t*>(to) - reinterpret_cast<const uint8_t*>(from);
         return d > INT32_MIN + 64 && d < INT32_MAX - 64;

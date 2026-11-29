@@ -1147,10 +1147,10 @@ uint32_t EmitIntStoreDFault(BlockEmitter& e, const Op& o, const Shape& s, uint8_
 #if MKW_LEAN_DIRTY_MARKS
     // as EmitIntStoreD's: the pair from the range's first block and, for a range that may reach two blocks on, its last byte's;
     // from the unmasked address (EmitMarkUnmasked: only a store that went through the store view gets here)
-    const bool far = role == kRoleLeader && p.span[i] > kGroupOnePair;
-    if (far) a.lea(esi, a.ptr[rcx + (p.span[i] - 1)]);
+    const bool wide = role == kRoleLeader && p.span[i] > kGroupOnePair;
+    if (wide) a.lea(esi, a.ptr[rcx + (p.span[i] - 1)]);
     EmitMarkUnmasked(a, ecx);
-    if (far) {
+    if (wide) {
         a.shr(esi, 6);
         a.mov(a.byte[kLean + rsi + kMarkUnmaskedDisp], 1);
     }
@@ -1247,11 +1247,11 @@ uint32_t EmitIntStoreD(BlockEmitter& e, const Op& o, const Shape& s) {
         // the pair from the range's first block (the lowest store's own pair) and, for a range that may reach two blocks on,
         // the block of its last byte (in the highest store's own pair): every block written and none the interpreter does
         // not mark
-        const bool far = role == kRoleLeader && p.span[i] > kGroupOnePair;
-        if (far) a.lea(esi, a.ptr[rcx + (p.span[i] - 1)]);
+        const bool wide = role == kRoleLeader && p.span[i] > kGroupOnePair;
+        if (wide) a.lea(esi, a.ptr[rcx + (p.span[i] - 1)]);
         a.shr(ecx, 6);
         a.mov(a.word[kLean + rcx + kDirtyDisp], 0x0101);
-        if (far) {
+        if (wide) {
             a.shr(esi, 6);
             a.mov(a.byte[kLean + rsi + kDirtyDisp], 1);
         }

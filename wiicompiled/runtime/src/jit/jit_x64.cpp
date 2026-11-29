@@ -278,9 +278,9 @@ void DumpCode(const char* name, const void* at, size_t size, uint32_t pc) {
     if (d.Begin('S', name, at, size, pc)) std::fflush(d.index);
 }
 
-// A block is two records with the same ops: its hot code (at `hot`) and its far code (at `far`), each with the regions that lie in
+// A block is two records with the same ops: its hot code (at `hot`) and its far code (at `cold`), each with the regions that lie in
 // it (offsets from the record's own address).
-void DumpBlockTable(const BlockEmitter& e, const uint8_t* hot, const uint8_t* far) {
+void DumpBlockTable(const BlockEmitter& e, const uint8_t* hot, const uint8_t* cold) {
     if (Opts().dumpDir.empty()) return;
     static const char* const kRegionNames[] = {"stale", "check", "entry", "op", "cold", "end", "fallback_exit", "miss", "stub", "epoch"};
     const Block& b = e.block;
@@ -288,7 +288,7 @@ void DumpBlockTable(const BlockEmitter& e, const uint8_t* hot, const uint8_t* fa
     std::lock_guard<std::mutex> lock(d.mutex);
     const size_t farStart = e.Layout().farStart;
     for (int part = 0; part < 2; ++part) {
-        const uint8_t* const at = part == 0 ? hot : far;
+        const uint8_t* const at = part == 0 ? hot : cold;
         const size_t size = part == 0 ? e.HotBytes() : e.FarBytes();
         if (size == 0 || !d.Begin('B', "jit", at, size, b.start)) continue;
         for (uint32_t i = 0; i < b.count; ++i)
@@ -1981,20 +1981,20 @@ struct JitCodeCache {
     static constexpr size_t kChunk = JitExecMemory::Arena::kDefaultChunkBytes;
     static constexpr size_t kHotEnd = kChunk / 32 * 13, kFarEnd = kChunk / 32 * 23;
     uint8_t* chunk = nullptr;
-    size_t hot = 0, far = 0, data = 0;
+    size_t hot = 0, farTop = 0, data = 0;
     // The call sites' tables of translated targets (BlockEmitter::TargetTable): at the start of the first chunk's data.
     static constexpr size_t kTargetTableBytes = 2 * x64::BlockEmitter::kTargetTableEntries * sizeof(JitTargetCell);
     uint8_t* targetTables = nullptr;
     size_t used = 0;  // bytes of all parts of all blocks and stubs (the code limit's measure)
     // Room for hotBytes, farBytes and dataBytes in the parts of the chunk being filled, or a new chunk; false when no memory.
     bool Room(size_t hotBytes, size_t farBytes, size_t dataBytes) {
-        if (chunk != nullptr && kHotEnd - hot >= hotBytes && kFarEnd - far >= farBytes && kChunk - data >= dataBytes) return true;
+        if (chunk != nullptr && kHotEnd - hot >= hotBytes && kFarEnd - farTop >= farBytes && kChunk - data >= dataBytes) return true;
         if (hotBytes > kHotEnd || farBytes > kFarEnd - kHotEnd || dataBytes > kChunk - kFarEnd) return false;
         void* const fresh = arena.Allocate(kChunk, 4096);
         if (fresh == nullptr) return false;
         chunk = static_cast<uint8_t*>(fresh);
         hot = 0;
-        far = kHotEnd;
+        farTop = kHotEnd;
         data = kFarEnd;
         if (targetTables == nullptr) {
             targetTables = chunk + data;
@@ -2161,7 +2161,7 @@ bool CompileBlock(JitCodeCache& cache, Block& b) {
         if (fresh) cache.chunk = nullptr;  // a new chunk: the parts of the old one were too small for this block
         if (!cache.Room(code, code, data)) break;
         uint8_t* const memory = cache.chunk + cache.hot;
-        const BlockLayout layout{JitCodeCache::kHotEnd - cache.hot, cache.far - cache.hot, JitCodeCache::kFarEnd - cache.hot,
+        const BlockLayout layout{JitCodeCache::kHotEnd - cache.hot, cache.farTop - cache.hot, JitCodeCache::kFarEnd - cache.hot,
                                  cache.data - cache.hot, JitCodeCache::kChunk - cache.hot};
         bool tooBig = false;
         try {
@@ -2178,7 +2178,7 @@ bool CompileBlock(JitCodeCache& cache, Block& b) {
             }
             // The hot code of the next block starts on a 16-byte boundary (the fetch window of a jump to it).
             cache.hot += (e.HotBytes() + 15) & ~size_t{15};
-            cache.far += (e.FarBytes() + 15) & ~size_t{15};
+            cache.farTop += (e.FarBytes() + 15) & ~size_t{15};
             cache.data += (e.DataBytes() + 7) & ~size_t{7};
             const size_t total = e.HotBytes() + e.FarBytes() + e.DataBytes();
             cache.used += total;
@@ -2235,7 +2235,7 @@ const void* MakeStaleStub(JitCodeCache& cache, const StaleCell& cell) {
     for (uint32_t s = 0; s < b.segments; ++s) words += b.segment[s].count;
     const size_t reserve = 256 + 24u * static_cast<size_t>(words);
     if (!cache.Room(0, reserve, 0)) return nullptr;
-    uint8_t* const memory = cache.chunk + cache.far;  // far code: it is entered only after a failed mark test
+    uint8_t* const memory = cache.chunk + cache.farTop;  // far code: it is entered only after a failed mark test
     // BRAWL_JIT_STALE_FAULT=<n> (a test aid: the stub is wrong on purpose so that the tests can show they notice): 1 compares no
     // words, 3 compares the first segment only, 4 skips the first word of each segment, 5 never enters (2 was an epoch test the
     // stub no longer has).
@@ -2266,7 +2266,7 @@ const void* MakeStaleStub(JitCodeCache& cache, const StaleCell& cell) {
         g.ready();
         PerfMapAdd(memory, g.getSize(), "jit_stale", b.start);
         DumpCode("jit_stale", memory, g.getSize(), b.start);
-        cache.far += (g.getSize() + 15) & ~size_t{15};
+        cache.farTop += (g.getSize() + 15) & ~size_t{15};
         cache.used += g.getSize();
         return memory;
     } catch (...) {
