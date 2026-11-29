@@ -18,13 +18,11 @@ stays: it is the reference the JIT is tested against, and the engine wherever th
 3. **The interpreter is the fallback for everything.** Any op the backend has no native code for is compiled as a call
    to the interpreter's handler for it.
 4. **A C++ exception unwinds JIT frames only through the tables the JIT registers for them, which exist only on Linux
-   x86-64.** There (DWARF FDEs per code chunk and for the trampolines, `__register_frame`) what compiled code's direct calls
-   of translated code and `jit_enter_direct`'s continuation throw passes the blocks and the trampoline. Every other C++
-   function JIT code calls is a `noexcept` shim that catches, stores the exception in the frame and makes the block exit;
-   the dispatcher rethrows. Windows has no tables for JIT code, so there no exception may unwind a frame of it: the direct
-   calls are Linux-only (`kDirectCalls`), and `jit_enter_direct`'s slow exit calls `JitDirectContinueCaught`, which stores
-   what `JitDirectContinue` throws in the thread's `DirectEnterState` for the C++ that called the trampoline to rethrow once
-   it has returned (`RethrowDirectPending`).
+   x86-64.** There (`EhFrameRecord`: a DWARF FDE per code chunk and per range of the shared code, `__register_frame`) what a
+   direct call of translated code, a host call between blocks (and its `lift`) or `jit_enter_direct`'s continuation throws
+   passes the blocks and the trampoline ("Calls from compiled code"). Every other C++ function JIT code calls is a
+   `noexcept` shim that catches, stores the exception in the frame and makes the block exit; the dispatcher rethrows.
+   Windows has no tables for JIT code, so there no exception may unwind a frame of it (below, "Windows").
 5. **Code is never freed while it may be on a stack.** JIT code lives and dies with the `BlockCache` that owns its
    blocks (`BlockCache::Clear`, only with no `Run` active on the thread).
 
@@ -33,8 +31,8 @@ stays: it is the reference the JIT is tested against, and the engine wherever th
 - Host: x86-64 with lean memory (`MKW_LEAN_MEMORY=1`), Linux and Windows. CMake option `MKW_JIT`, on by default on
   both. Linux is tested natively and on the rollback benchmark. On Windows (Win64 calling convention, `VirtualAlloc`)
   the test executables cross-built with llvm-mingw pass under Wine at both engine floors (`MKW_HOST_ISA` v3 and v2); the
-  code described here has not run natively or in the game there. There is no AArch64 backend; Horizon has no executable memory. Those hosts keep the
-  interpreter.
+  code described here has not run natively or in the game there. There is no AArch64 backend; Horizon has no executable
+  memory. Those hosts keep the interpreter.
 - Run time: `BRAWL_JIT=0` turns it off. `BRAWL_INTERP=classic`, `BRAWL_INTERP_VERIFY`, `BRAWL_INTERP_STATS`,
   `BRAWL_TRACE_PC` and the profile build keep the interpreter, as they need every op dispatched.
 
@@ -239,6 +237,32 @@ code; what is left (rare instruction forms, overflow-enable forms) takes this pa
   through `RunUntranslatedOrFail`) enter through `jit_enter_direct` too.
 - Linux x86-64: code space is mapped within a rel32 displacement of the executable's text (a reservation at the top of the
   reachable window), so calls of translated functions and runtime helpers are `call rel32`.
+
+### Windows
+
+JIT code has no unwind tables on Windows (nothing registers it with `RtlAddFunctionTable`): the unwinder would take a
+frame of it for a leaf function's, with its return address at `rsp`, which it is not (a throw through `jit_enter_direct`
+crashed the tests that way under Wine). So no C++ function that JIT code calls there may let an exception out:
+
+- Everything that unwinds through blocks on Linux is Linux-only (`kDirectCalls`, `jit_x64.h`): direct calls of translated
+  functions (`fastDirect`, the FPR saves of `kThinSaveMagic`, `JitDirectGuardedCall`, `JitDirectFprsCall`), host calls between
+  blocks (call links, `jit_subcall` and the per-target routines of `JitFastCallFor`, `lift`, the shared return) and the inline
+  ways of `bctrl` and `bctr`. Those sites call the `noexcept` shims there (`JitThinCallPrepared`, `JitThinCall`,
+  `JitThinTailPrepared`, `JitThinTail`, `JitCallOp`, ...), blocks run at the trampoline's level (`kBlockLevel` 0), and a patched
+  callee runs in a `Run` of its own through its wrapper.
+- Every helper a block calls is `noexcept` (`CallHelper`; the float helpers do not throw), as are the shared code's calls
+  (`InstallStaleStub`).
+- `jit_enter_direct` (the fast entry from translated code, `RunCompiledEntry` and `RunPatchedJit`) is on both hosts. Its slow
+  exit, which continues the frame in the dispatcher and may rethrow what a block stored, calls `JitDirectContinueCaught` on
+  Windows: `JitDirectContinue` inside a `catch (...)` that stores the exception in the thread's `DirectEnterState`. The
+  trampoline then returns as for any other exit, and the C++ that called it rethrows the exception
+  (`RethrowDirectPending`), still inside the scopes it had around the call, so that what unwinds is what unwinds on Linux.
+  Linux calls `JitDirectContinue` itself and has no such state, so its code is the same as without this.
+- The aliased view and the store view with its fault-based stores (a `SIGSEGV` handler) are Linux's: on Windows loads and
+  grouped stores mask their address and every store tests the store policy in line.
+
+The tests that check a Linux-only mechanism check what Windows does instead (`jit_branch_tests`: `SubFramesUsed` counts every
+patched call through its wrapper; `PatchedCallsContract` has no call links to break there).
 
 ## Switches
 
