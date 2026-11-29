@@ -1,11 +1,11 @@
 // BRAWL_JIT_CHURN and BRAWL_JIT_PROBE (ppc_interpreter_diag.h): diagnostics only.
 #include "ppc_interpreter_diag.h"
 
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -41,9 +41,8 @@ Tables& T() {
 }
 
 uint64_t MonoNs() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 FILE* Out() {
