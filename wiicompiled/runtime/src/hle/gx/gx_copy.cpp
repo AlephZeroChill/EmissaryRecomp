@@ -268,6 +268,8 @@ void PresentFrame(bool atDisplayCopy) {
 }
 }  // namespace
 
+bool GX_HLE_PresentsAtFrameEnd() { return EarlyPresentOn(); }
+
 void GX_HLE_NoteDrawSyncToken(uint32_t bpWord) {
     if ((bpWord >> 24) == kBpPeTokenInt && (bpWord & 0xFFFFu) == kFrameEndToken && !t_gxDrawWorker &&
         EarlyPresentOn()) {

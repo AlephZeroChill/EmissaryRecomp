@@ -20,6 +20,8 @@
 #include "memory_access.h"
 #include "settings_overlay.h"
 #include "aurora_events.h"
+
+#include <aurora/gfx.h>
 #include "hle_stubs.h"
 
 #include <cstdio>
@@ -33,6 +35,7 @@ extern "C" void objc_msgSend();
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -493,8 +496,83 @@ long long SteadyNanos(std::chrono::steady_clock::time_point t) {
 }
 }  // namespace
 
+// Hidden re-runs. The core already skips the drawing of a rollback's re-runs that only another re-run follows (its
+// ResimHide: gfSceneRoot's layers neither drawn nor copied, no shadows), since their pictures are never shown. With the
+// early present (gx_copy.cpp) no re-run's picture is shown, the last one's included (the presented pass shows its own),
+// so the runtime hides that one too, the same way. Not while frame interpolation is on: it predicts the frame after a
+// rollback from the last re-run's drawing. Not in a replay (the core hides nothing there: its seeks show frames), nor
+// with the core's PPR_GPRB_RESIM_HIDE=0. The bits are put back at the next loop top, before the core saves or loads
+// anything; a pass the core hid already has them clear and records nothing here.
+namespace {
+constexpr uint32_t kSceneRoot = 0x8059FF80u;   // g_gfSceneRoot (.sbss)
+constexpr uint32_t kLayerFlags = 0x399u;        // per layer, kLayerStride apart: kLayerDraw
+constexpr uint32_t kLayerStride = 0x18u;
+constexpr int kLayers = 9;
+constexpr uint8_t kLayerDraw = 0x80u;
+constexpr uint32_t kRootShadow = 0x464u;        // kShadowOn
+constexpr uint8_t kShadowOn = 0x40u;
+constexpr uint32_t kLayerCopy = 0x4F8u;         // per layer {u8 on, s8 gfCopyEFBMgr slot}
+constexpr uint8_t kNoCopy = 0xFFu;
+
+struct HiddenByte {
+    uint32_t addr;
+    uint8_t before, written;
+};
+std::array<HiddenByte, 2 * kLayers + 1> s_hidden;
+int s_hiddenCount = 0;
+
+bool HideRerunsOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("PPR_GPRB_RESIM_HIDE");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+void WriteHidden(uint32_t addr, uint8_t before, uint8_t value) {
+    s_hidden[size_t(s_hiddenCount++)] = {addr, before, value};
+    Memory::Write8(addr, value);
+    BrawlDirtyMemory::Mark(addr, 1);
+}
+
+// After the core's loop top, before the pass runs.
+void HideIfUnseenRerun() {
+    if (!DetClock::RollbackResimulating() || !HideRerunsOn() || !GX_HLE_PresentsAtFrameEnd() ||
+        aurora_get_frame_interpolation_fps() != 0 || B::CorePlayback())
+        return;
+    uint32_t root = 0;
+    if (!Memory::TryRead32(kSceneRoot, root) || !Memory::Contains(root + kLayerFlags, kLayerStride * kLayers) ||
+        !Memory::Contains(root + kRootShadow, 1) || !Memory::Contains(root + kLayerCopy, 2 * kLayers))
+        return;
+    const auto clear = [](uint32_t addr, uint8_t bit) {
+        const uint8_t b = Memory::Read8(addr);
+        if (b & bit) WriteHidden(addr, b, uint8_t(b & ~bit));
+    };
+    for (int k = 0; k < kLayers; ++k) {
+        clear(root + kLayerFlags + kLayerStride * uint32_t(k), kLayerDraw);
+        const uint32_t copy = root + kLayerCopy + 2 * uint32_t(k);
+        const uint8_t slot = Memory::Read8(copy + 1);
+        if (Memory::Read8(copy) != 0 && int8_t(slot) >= 0) WriteHidden(copy + 1, slot, kNoCopy);
+    }
+    clear(root + kRootShadow, kShadowOn);
+}
+
+// At the next loop top: each byte back unless something else wrote it meanwhile.
+void UnhideRerun() {
+    for (int n = 0; n < s_hiddenCount; ++n) {
+        const HiddenByte& h = s_hidden[size_t(n)];
+        if (Memory::Read8(h.addr) == h.written) {
+            Memory::Write8(h.addr, h.before);
+            BrawlDirtyMemory::Mark(h.addr, 1);
+        }
+    }
+    s_hiddenCount = 0;
+}
+}  // namespace
+
 void RunLoop(CpuContext* ctx, Pass pass) {
     CtxScope scope(ctx);
+    UnhideRerun();
     // The controllers again for the frame that starts here: the retrace latched them about 3 ms ago (the game's other
     // threads run between it and the loop top), and Dolphin's loop top takes its newest SI poll, about 1 ms old. Every
     // live frame, offline too: outside a match nothing else refreshes SDL's controllers between the present (where
@@ -521,9 +599,11 @@ void RunLoop(CpuContext* ctx, Pass pass) {
         switch (B::CoreLoopTop(&call)) {
         case B::Action::Normal:
             ctx->gpr[25] = 1;
+            HideIfUnseenRerun();
             pass(ctx);
             return;
         case B::Action::Continue:
+            HideIfUnseenRerun();
             pass(ctx);
             return;
         case B::Action::Skip: {

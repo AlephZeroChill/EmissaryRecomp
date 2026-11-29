@@ -102,6 +102,7 @@ Action CoreLoopTop(uint32_t* call_target);   // 0x800171B4; Call: run call_targe
 bool CoreFrameEnd();                         // 0x80017504; true: done, on at 0x80017508
 void CoreLoopEnd();                          // 0x80017508
 bool CoreDrivesLoop();                       // the pacing pcs 0x800172D0 and 0x8001730C
+bool CorePlayback();                         // a replay or a spectated game is armed or plays
 void CoreStageCreate();                      // __ct__7stMelee 0x809435F0
 void CoreStageFile();                        // the stage file's load (0x80949BC0 / 0x80949C20)
 void CorePadRead();                          // after the pad thread's read of the controllers
