@@ -57,12 +57,26 @@ inline constexpr bool kWin64 = true;
 inline constexpr bool kWin64 = false;
 #endif
 
-// Direct calls from JIT blocks into lean AOT functions (unwound via per-chunk .eh_frame FDEs on Linux x86-64).
+// Direct calls from JIT blocks into lean AOT functions, host calls between blocks and the call sites' inline ways: what lets an
+// exception unwind through blocks. Linux x86-64: unwound via per-chunk .eh_frame FDEs. Windows x64: via function tables
+// (RtlAddFunctionTable, jit_x64.cpp), unless BRAWL_JIT_DIRECT_CALLS=0 (decided once, at start-up): then blocks run at the
+// trampoline's level and every call into C++ or translated code goes through a noexcept shim, as with no tables.
 #if defined(__linux__) && defined(__x86_64__)
 inline constexpr bool kDirectCalls = true;
+#elif defined(_WIN32) && defined(__x86_64__)
+extern const bool kDirectCalls;
 #else
 inline constexpr bool kDirectCalls = false;
 #endif
+// Windows with kDirectCalls: the frame shapes of jit_x64.cpp's function tables. Block level is 48 bytes under the trampoline's
+// frame: [rsp, rsp + 32) the shadow space of every call a block makes, [rsp + 32] the return slot (a calling block's saved Frame
+// word), [rsp + 40] the return address into the code that entered this level; the caller's rsp is rsp + 48. A host call between
+// blocks enters its callee through the callee's called entry, kCalledEntryBytes before its linked entry: `sub rsp, 40; mov
+// [rsp + 32], rax` (rax the caller's Frame word), which completes that frame. Every call in such code is followed by a nop, so that
+// no return address is followed by what the unwinder takes for an epilogue (a ret, a jmp out of the function, add rsp ...).
+inline bool WinFrames() { return kWin64 && kDirectCalls; }
+inline constexpr int kWinSlotOffset = 32, kWinReturnOffset = 40, kWinBlockFrame = 48;
+inline constexpr int kCalledEntryBytes = 9;
 
 // A direct call of a translated function whose record says it may leave one to three non-volatile FPRs written (fprsOnly,
 // JitCallTarget::fprMask; most such calls from compiled code): the caller keeps those FPRs' raw bits in rbp, r14 and r12
@@ -348,6 +362,8 @@ public:
     // the caller has set (xmm0 and xmm1 are the first two on both ABIs; on Win64 float arguments share positions with the
     // integer ones, so a helper that takes (double, uint32_t) has the integer in rdx there and rsi on SysV).
     void CallRaw(const void* fn);
+    // CallRaw without the nop that follows a call on Windows (WinFrames): the caller emits what follows the return address itself.
+    void CallRawBare(const void* fn);
     // A host call of the patched function at targetPc's block through a call link: a `call rel32` patched like ExitLinked's jmp to
     // the target block's linked entry. Its unlinked stub tests what a call of the patched function's wrapper would decide (the
     // guard byte `guard` set, the redirect bound above targetPc): then the shared lift code with the slot, which has the dispatcher
@@ -851,6 +867,11 @@ struct JitX64FaultStats {
     uint64_t sites, faults, repeated, chunks;
 };
 JitX64FaultStats JitX64GetFaultStats();
+#if defined(_WIN32) && defined(__x86_64__)
+// Windows with kDirectCalls: the shared code's function table is found, a code cache's chunk has one while the cache lives and none
+// once it is destroyed (true where there are no tables).
+bool JitX64UnwindTableTest();
+#endif
 
 // What the FPR cache did at compile time (jit_x64_fpr.cpp): operand reads served by a slot, slots filled from memory, slots
 // stored (flushes and evictions), and flushes that wrote pending form bits.

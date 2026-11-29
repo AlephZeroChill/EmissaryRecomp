@@ -517,11 +517,18 @@ void EmitSubFrameBl(BlockEmitter& e, uint32_t index, const JitCallTarget& t) {
     a.test(a.byte[kFrame + static_cast<int>(offsetof(Frame, flags))], kFrameFlagLoopFrame);
     a.jnz(loopFrame, T);
     EmitStaticArgTest(e, t);
-    a.push(e.FrameWord());
-    a.mov(rax, static_cast<uint64_t>((pc + 4) | 1u) << 32);  // pairedMask 0, returnAddress pc + 4 tagged
-    a.mov(e.FrameWord(), rax);
-    e.CallLinked(target, t.patchedByte, wrapper);  // the guard byte and the redirect bound: tested by the link's stub
-    a.lea(rsp, a.ptr[rsp + 8]);  // the return slot: the callee's `ret` leaves it (ExitSharedReturn)
+    if (WinFrames()) {  // Windows: the caller's word in rax for the callee's called entry, which keeps it in its return slot
+        a.mov(rax, e.FrameWord());
+        a.mov(rcx, static_cast<uint64_t>((pc + 4) | 1u) << 32);
+        a.mov(e.FrameWord(), rcx);
+        e.CallLinked(target, t.patchedByte, wrapper);
+    } else {
+        a.push(e.FrameWord());
+        a.mov(rax, static_cast<uint64_t>((pc + 4) | 1u) << 32);  // pairedMask 0, returnAddress pc + 4 tagged
+        a.mov(e.FrameWord(), rax);
+        e.CallLinked(target, t.patchedByte, wrapper);  // the guard byte and the redirect bound: tested by the link's stub
+        a.lea(rsp, a.ptr[rsp + 8]);  // the return slot: the callee's `ret` leaves it (ExitSharedReturn)
+    }
     const PatchedHooks& hooks = GetPatchedHooks();
     a.cmp(AbsMem(a, hooks.pendingFast, rcx, 64), 0);
     a.jne(sync, T);
@@ -569,7 +576,7 @@ void EmitThinSaveCall(BlockEmitter& e, const JitCallTarget& t, const uint8_t* fp
     static const Xbyak::Reg64* const regs[kThinSaveMax] = {&rbp, &kEpochCell, &kLean};
     for (unsigned k = 0; k < n; ++k) a.mov(*regs[k], e.Fpr(fprs[k]));
     a.lea(ArgReg(0), a.ptr[kCtxBase - kCtxBias]);
-    e.CallRaw(reinterpret_cast<const void*>(t.entry));
+    e.CallRawBare(reinterpret_cast<const void*>(t.entry));  // the return address is the descriptor's nop
     const uint32_t d = ThinSaveDescriptor(fprs, n);  // nop dword [rax + rax + d]: what the personality routine reads
     a.db(0x0F), a.db(0x1F), a.db(0x84), a.db(0x00), a.dd(d);
     for (unsigned k = 0; k < n; ++k) a.mov(e.Fpr(fprs[k]), *regs[k]);
@@ -763,6 +770,7 @@ void CellWays(BlockEmitter& e, Xbyak::Label& cell, Xbyak::Label& hit, Xbyak::Lab
         a.mov(r10, reinterpret_cast<uint64_t>(promote));
         a.call(r10);
     }
+    if (WinFrames()) a.nop();
     a.jmp(hit, CodeGenerator::T_NEAR);
 }
 
@@ -875,6 +883,7 @@ uint32_t EmitBctrl(BlockEmitter& e, uint32_t index) {
             CountWayHit(c, site, call);
             g.lea(ArgReg(0), g.ptr[kCtxBase - kCtxBias]);
             g.call(g.qword[rdx + static_cast<int>(offsetof(JitTargetCell, fast))]);
+            if (WinFrames()) g.nop();
             g.jmp(after, CodeGenerator::T_NEAR);
         });
         e.Cold([&ways, &hit, &miss, &resume, &cell, index, site](BlockEmitter& c) {
@@ -1036,8 +1045,12 @@ uint32_t EmitBctr(BlockEmitter& e, uint32_t index) {
             g.mov(ebp, e.Lr());
             g.and_(ebp, ~3u);
             g.lea(ArgReg(0), g.ptr[kCtxBase - kCtxBias]);
-            if (way < 0) g.call(g.qword[rdx + static_cast<int>(offsetof(JitTargetCell, fast))]);
-            else e.EmitWayCall(at, static_cast<uint32_t>(way), *never);
+            if (way < 0) {
+                g.call(g.qword[rdx + static_cast<int>(offsetof(JitTargetCell, fast))]);
+                if (WinFrames()) g.nop();
+            } else {
+                e.EmitWayCall(at, static_cast<uint32_t>(way), *never);
+            }
         };
         if (table) {
             e.CacheProbe(1);

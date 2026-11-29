@@ -2018,31 +2018,30 @@ void CallTests() {
     const uint64_t waysBefore = JitX64GetStats().wayFills, flipsBefore = JitX64GetStats().orderFlips;
     IndirectSites(false);
     IndirectSites(true);
-#if defined(__linux__) && defined(__x86_64__)
-    // the bctrl and bctr sites' inline ways (x64::JitCallWays) were written, so the runs above went through them as well (not with
-    // the code space far from the executable: a way's call does not reach the callees then)
+    // the bctrl and bctr sites' inline ways (x64::JitCallWays, with kDirectCalls: Linux x86-64, and Windows unless
+    // BRAWL_JIT_DIRECT_CALLS=0) were written, so the runs above went through them as well (not with the code space far from the
+    // executable: a way's call does not reach the callees then)
     const char* farMemory = std::getenv("BRAWL_JIT_FAR_MEMORY");
     const bool nearArena = farMemory == nullptr || *farMemory == '\0' || *farMemory == '0';
-    if (nearArena && JitX64GetStats().wayFills == waysBefore) {
-        ++g_failures;
-        std::fprintf(stderr, "FAIL indirect sites: no call site's inline ways were written\n");
+    if (PpcInterpreter::detail::x64::kDirectCalls) {
+        if (nearArena && JitX64GetStats().wayFills == waysBefore) {
+            ++g_failures;
+            std::fprintf(stderr, "FAIL indirect sites: no call site's inline ways were written\n");
+        }
+        // their leaf targets (untranslated) switched blocks to probe inline cache 1 first, so the runs went through that order as well
+        const char* cacheFirst = std::getenv("BRAWL_JIT_CACHE_FIRST");
+        if ((JitX64GetStats().orderFlips == flipsBefore) != (cacheFirst != nullptr && *cacheFirst == '0')) {
+            ++g_failures;
+            std::fprintf(stderr, "FAIL indirect sites: probe-order switches %s\n",
+                         JitX64GetStats().orderFlips == flipsBefore ? "never flipped" : "flipped with BRAWL_JIT_CACHE_FIRST=0");
+        }
+        if (!IndirectHotWays() && nearArena) {
+            ++g_failures;
+            std::fprintf(stderr, "FAIL indirect hot ways: the ways were not written by targets hit out of line\n");
+        }
+    } else {
+        (void)IndirectHotWays();
     }
-    // their leaf targets (untranslated) switched blocks to probe inline cache 1 first, so the runs went through that order as well
-    const char* cacheFirst = std::getenv("BRAWL_JIT_CACHE_FIRST");
-    if ((JitX64GetStats().orderFlips == flipsBefore) != (cacheFirst != nullptr && *cacheFirst == '0')) {
-        ++g_failures;
-        std::fprintf(stderr, "FAIL indirect sites: probe-order switches %s\n",
-                     JitX64GetStats().orderFlips == flipsBefore ? "never flipped" : "flipped with BRAWL_JIT_CACHE_FIRST=0");
-    }
-    if (!IndirectHotWays() && nearArena) {
-        ++g_failures;
-        std::fprintf(stderr, "FAIL indirect hot ways: the ways were not written by targets hit out of line\n");
-    }
-#else
-    (void)waysBefore;
-    (void)flipsBefore;
-    (void)IndirectHotWays();
-#endif
     for (int depth : {1, 2, 3, 7, 8, 9, 12})
         for (int ret = 0; ret < 4; ++ret) PatchedChain(depth, ret, false);
     for (int ret = 0; ret < 4; ++ret) PatchedChain(3, ret, true);

@@ -332,6 +332,9 @@ int main() {
     TestSelfLoop();
     TestInlineCache();
     TestCodeLimit();
+#if defined(_WIN32) && defined(__x86_64__)
+    CHECK(PpcInterpreter::detail::JitX64UnwindTableTest());  // the function tables (Windows with kDirectCalls)
+#endif
     const JitX64Stats s = JitX64GetStats();
     std::printf("jit core: %llu blocks compiled, %llu links, %llu retires, %llu caches made and %llu destroyed, %d failures\n",
                 static_cast<unsigned long long>(s.compiled), static_cast<unsigned long long>(s.links),

@@ -36,6 +36,14 @@ void __deregister_frame(const void* fde);
 
 namespace PpcInterpreter::detail {
 namespace x64 {
+
+#if defined(_WIN32) && defined(__x86_64__)
+extern const bool kDirectCalls = [] {
+    const char* v = std::getenv("BRAWL_JIT_DIRECT_CALLS");
+    return v == nullptr || *v != '0';
+}();
+#endif
+
 namespace {
 
 using namespace Xbyak::util;
@@ -322,8 +330,14 @@ void DumpBlockTable(const BlockEmitter& e, const uint8_t* hot, const uint8_t* co
 constexpr int kTrampolineFrame = 88;
 constexpr int kOutLinkSlot = 32;
 constexpr int kDirectFrameOffset = 40;
+#if defined(_WIN32) && defined(__x86_64__)
+// Windows: block level 48 bytes under it (WinFrames, jit_x64.h: the shadow space, the return slot, the return address)
+const int kBlockLevel = kDirectCalls ? kWinBlockFrame : 0;
+const int kOutAtBlock = kBlockLevel + kOutLinkSlot;
+#else
 constexpr int kBlockLevel = kDirectCalls ? 16 : 0;
 constexpr int kOutAtBlock = kBlockLevel + kOutLinkSlot;  // the out slot seen from block level
+#endif
 static_assert(sizeof(Frame) == 48, "kTrampolineFrame assumes 48-byte Frame");
 static_assert(kDirectFrameOffset + static_cast<int>(sizeof(Frame)) == kTrampolineFrame);
 static_assert(offsetof(Frame, returnAddress) == offsetof(Frame, pairedMask) + 4,
@@ -429,6 +443,125 @@ _Unwind_Reason_Code JitBlockPersonality(int version, _Unwind_Action actions, _Un
 }
 #endif
 
+#if defined(_WIN32) && defined(__x86_64__)
+// Windows x64 function tables for the code the JIT makes (WinFrames). Each frame shape is one UNWIND_INFO (version 1, no prologue:
+// every unwind code applies at every address of its function), written into the code's own memory within 4 GiB above the base
+// address the table is registered with (RtlAddFunctionTable keeps the table's address: it lives as long as the code). A shape is
+// what the frame holds at its calls' return addresses: registers pushed (first pushed first) and the bytes allocated under them.
+struct WinShape {
+    uint32_t alloc;
+    uint8_t pushes[8];
+    unsigned pushCount;
+};
+constexpr uint8_t kRegRbx = 3, kRegRbp = 5, kRegRsi = 6, kRegRdi = 7, kRegR12 = 12, kRegR13 = 13, kRegR14 = 14, kRegR15 = 15;
+// the trampolines: the pushes of jit_enter, then kTrampolineFrame (at the return address the blocks' frame gives: unwindTo)
+constexpr WinShape kWinTrampoline{kTrampolineFrame, {kRegRbp, kRegRbx, kRegR12, kRegR13, kRegR14, kRegR15, kRegRsi, kRegRdi}, 8};
+constexpr WinShape kWinBlock{kWinReturnOffset, {}, 0};          // block level
+constexpr WinShape kWinRoutine{40, {}, 0};                     // a routine called from block level that allocated 40 (a C++ call)
+constexpr WinShape kWinSubRoutine{56, {}, 0};                  // jit_subcall and its per-target copies
+constexpr WinShape kWinLift{kWinReturnOffset + 48, {}, 0};     // the lift's C++ call, at the callee's block level
+
+constexpr uint8_t kUwopPushNonvol = 0, kUwopAllocLarge = 1, kUwopAllocSmall = 2, kUnwFlagUHandler = 2;
+
+// Writes the UNWIND_INFO of `shape` at `at` (4-aligned), with an unwind handler at handlerRva when it is not 0; answers its size.
+size_t WriteWinUnwindInfo(uint8_t* at, const WinShape& shape, uint32_t handlerRva) {
+    uint16_t codes[12];
+    unsigned n = 0;
+    const auto code = [&](uint8_t op, uint8_t info) { codes[n++] = static_cast<uint16_t>((static_cast<unsigned>(op) | (info << 4)) << 8); };
+    if (shape.alloc != 0) {  // the last step of the prologue, so the first code
+        if (shape.alloc <= 128) {
+            code(kUwopAllocSmall, static_cast<uint8_t>(shape.alloc / 8 - 1));
+        } else {
+            code(kUwopAllocLarge, 0);
+            codes[n++] = static_cast<uint16_t>(shape.alloc / 8);
+        }
+    }
+    for (unsigned i = shape.pushCount; i-- > 0;) code(kUwopPushNonvol, shape.pushes[i]);
+    at[0] = static_cast<uint8_t>(1 | (handlerRva != 0 ? kUnwFlagUHandler << 3 : 0));
+    at[1] = 0;  // no prologue
+    at[2] = static_cast<uint8_t>(n);
+    at[3] = 0;  // no frame register
+    std::memcpy(at + 4, codes, 2 * n);
+    size_t size = 4 + 2 * ((n + 1) & ~1u);
+    if (handlerRva != 0) {
+        std::memcpy(at + size, &handlerRva, 4);
+        size += 4;
+    }
+    return size;
+}
+
+// `mov rax, fn; jmp rax`: a handler the table can name by an RVA (within 4 GiB above the base); 12 bytes.
+void WriteWinThunk(uint8_t* at, const void* fn) {
+    at[0] = 0x48;
+    at[1] = 0xB8;
+    const uint64_t to = reinterpret_cast<uintptr_t>(fn);
+    std::memcpy(at + 2, &to, 8);
+    at[10] = 0xFF;
+    at[11] = 0xE0;
+}
+
+// The unwind handler of the code chunks' blocks: what JitBlockPersonality does on Linux. An exception passing a block that made a
+// direct call with FPR saves (kThinSaveMagic: the 8-byte nop at the call's return address) puts the saved FPRs back into the
+// context, which rbx (CpuContext* + kCtxBias) gives, from the registers that held them as this frame's context has them (rbp, r14,
+// r12: nonvolatile, restored by the frames unwound so far). Never handles the exception: unwinding goes on.
+EXCEPTION_DISPOSITION JitBlockUnwindHandler(EXCEPTION_RECORD* record, void*, CONTEXT*, DISPATCHER_CONTEXT* dispatch) {
+    if ((record->ExceptionFlags & EXCEPTION_UNWINDING) == 0) return ExceptionContinueSearch;
+    const uint8_t* const ip = reinterpret_cast<const uint8_t*>(dispatch->ControlPc);
+    if (ip == nullptr || ip[0] != 0x0F || ip[1] != 0x1F || ip[2] != 0x84 || ip[3] != 0x00) return ExceptionContinueSearch;
+    uint32_t d;
+    std::memcpy(&d, ip + 4, 4);
+    if ((d & ~((uint32_t{1} << 17) - 1u)) != kThinSaveMagic) return ExceptionContinueSearch;
+    const CONTEXT* const c = dispatch->ContextRecord;
+    auto* const ctx = reinterpret_cast<CpuContext*>(static_cast<uintptr_t>(c->Rbx) - static_cast<uintptr_t>(kCtxBias));
+    const uint64_t regs[kThinSaveMax] = {c->Rbp, c->R14, c->R12};
+    const unsigned n = d & 3u;
+    for (unsigned k = 0; k < n && k < kThinSaveMax; ++k) ctx->fpr[14u + ((d >> (2 + 5 * k)) & 31u)].raw = regs[k];
+    return ExceptionContinueSearch;
+}
+
+// A region's table in its own first (or last) bytes: up to kWinMaxEntries RUNTIME_FUNCTIONs, then their UNWIND_INFOs.
+constexpr unsigned kWinMaxEntries = 8;
+constexpr size_t kWinTableBytes = 256;
+struct WinTable {
+    uint8_t* base = nullptr;   // what the RVAs are relative to
+    RUNTIME_FUNCTION* entries = nullptr;
+    unsigned count = 0;
+    uint8_t* next = nullptr;   // where the next UNWIND_INFO goes
+    bool registered = false;
+    // `at` (kWinTableBytes, 16-aligned, at or above base and within 4 GiB of it) holds the table
+    void Open(uint8_t* tableBase, uint8_t* at) {
+        base = tableBase;
+        entries = reinterpret_cast<RUNTIME_FUNCTION*>(at);
+        next = at + kWinMaxEntries * sizeof(RUNTIME_FUNCTION);
+        count = 0;
+    }
+    uint32_t Rva(const void* p) const { return static_cast<uint32_t>(static_cast<const uint8_t*>(p) - base); }
+    // [begin, end) of code with `shape` (entries in address order); the handler for kWinBlock in code chunks
+    void Add(const void* begin, const void* end, const WinShape& shape, const void* handler = nullptr) {
+        if (count == kWinMaxEntries || begin == end) return;
+        uint32_t handlerRva = 0;
+        if (handler != nullptr) {
+            WriteWinThunk(next, handler);
+            handlerRva = Rva(next);
+            next += 16;
+        }
+        RUNTIME_FUNCTION& f = entries[count++];
+        f.BeginAddress = Rva(begin);
+        f.EndAddress = Rva(end);
+        f.UnwindData = Rva(next);
+        next += (WriteWinUnwindInfo(next, shape, handlerRva) + 3) & ~size_t{3};
+    }
+    bool Register() {
+        registered = count != 0 && RtlAddFunctionTable(entries, count, reinterpret_cast<DWORD64>(base));
+        return registered;
+    }
+    void Unregister() {
+        if (registered) RtlDeleteFunctionTable(entries);
+        registered = false;
+    }
+};
+#endif
+
 // The trampoline's raw signature, the same on both ABIs: a packed result (status << 32 | next pc), the link slot through
 // an out-parameter.
 using EnterFn = uint64_t (*)(Frame*, const void* entry, JitLink** link);
@@ -454,6 +587,8 @@ struct Shared {
     const void* staleCount = nullptr;   // rcx = a block's StaleCell: counts the failure, at the threshold asks for the block's stub
 #if defined(__linux__) && defined(__x86_64__)
     std::unique_ptr<EhFrameRecord> ehFrame[3];
+#elif defined(_WIN32) && defined(__x86_64__)
+    WinTable winTable;  // in the region, after the code (WinFrames)
 #endif
     bool ok = false;
 };
@@ -465,10 +600,12 @@ void CallFar(Xbyak::CodeGenerator& a, const void* fn) {
     const int64_t distance = reinterpret_cast<const uint8_t*>(fn) - (a.getCurr() + 5);
     if (distance >= INT32_MIN && distance <= INT32_MAX) {
         a.call(fn);
+        if (WinFrames()) a.nop();  // no epilogue after a return address (jit_x64.h)
         return;
     }
     a.mov(rax, reinterpret_cast<uint64_t>(fn));
     a.call(rax);
+    if (WinFrames()) a.nop();
 }
 
 }  // namespace
@@ -504,11 +641,18 @@ void NoteLiftEntry(const void* returnTo, uint32_t entry);
 
 bool BuildShared() {
     Shared& s = g_shared;
-    s.region = JitExecMemory::Allocate(8192);
+    s.region = JitExecMemory::Allocate(kWin64 ? 16384 : 8192);
     if (!s.region) return false;
     try {
         Xbyak::CodeGenerator a(s.region.size, s.region.base);
         Xbyak::Label epilogue, directEpilogue, directContinue, exitReturnSlow, exitSlotSlow, liftAt, sharedReturnAt;
+        // Windows (WinFrames): where the code of each frame shape begins and ends, for the region's function table
+        const uint8_t* winSubAt = nullptr;
+        const uint8_t* winSubEnd = nullptr;
+        const uint8_t* winExitsAt = nullptr;
+        const uint8_t* winExitsEnd = nullptr;
+        const uint8_t* winLiftAt = nullptr;
+        const uint8_t* winLiftEnd = nullptr;
         // the perf map's names of the pieces of this code (BRAWL_JIT_PERF_MAP), each from its mark to the next
         const uint8_t* markAt[20];
         const char* markName[20];
@@ -532,7 +676,15 @@ bool BuildShared() {
         // address in the trampoline (where an unwinder finds the trampoline's frame: EhFrameRecord::kTrampoline), pushed rather than
         // called so that the return stack keeps only the trampoline's own call from C++, which the exits return to.
         const auto enterBlock = [&](const Xbyak::Reg64& entry) {
-            if (kDirectCalls) {
+            if (WinFrames()) {  // Windows: the return address, then the return slot and the shadow space under it (jit_x64.h)
+                Xbyak::Label unwindTo;
+                a.lea(rax, a.ptr[a.rip + unwindTo]);
+                a.push(rax);
+                a.sub(rsp, kWinReturnOffset);
+                a.jmp(entry);
+                a.L(unwindTo);
+                a.ud2();  // never reached: nothing returns to it
+            } else if (kDirectCalls) {
                 Xbyak::Label unwindTo;
                 a.push(rax);
                 a.lea(rax, a.ptr[a.rip + unwindTo]);
@@ -612,7 +764,82 @@ bool BuildShared() {
         Xbyak::Label exitPendingAt;
         const uint8_t* subCallFdeAt = nullptr;
         const uint8_t* subCallFdeEnd = nullptr;
-        if (kDirectCalls) {
+        if (WinFrames()) {
+            // Windows: the same in a frame of 56 bytes (kWinSubRoutine): [rsp, rsp + 32) the shadow space of its C++ calls, [rsp + 32]
+            // and [rsp + 40] the target and the record across JitThreadFastEntries. The callee is called through doCall, which makes
+            // its block level as a called entry does (rax: the caller's Frame word, its return slot); the target goes in the slot
+            // after the callee's return address (where LiftEntry finds it).
+            Xbyak::Label fallbackEntry, fallbackFrame, sync, synced, doCall;
+            mark("jit_subcall");
+            s.subCall = a.getCurr();
+            winSubAt = a.getCurr();
+            a.mov(rdx, a.qword[rdx + static_cast<int>(offsetof(JitTargetCell, record))]);
+            s.subCallRecord = a.getCurr();
+            a.mov(rcx, a.qword[rdx + static_cast<int>(offsetof(JitCallTarget, patchedByte))]);
+            a.test(rcx, rcx);
+            a.jz(fallbackEntry, Xbyak::CodeGenerator::T_NEAR);
+            a.cmp(a.byte[rcx], 0);
+            a.je(fallbackEntry, Xbyak::CodeGenerator::T_NEAR);
+            a.mov(rcx, AbsMem(a, &GetPatchedHooks().lowestRedirect, rcx, 64));
+            a.cmp(eax, a.dword[rcx]);
+            a.jae(fallbackEntry, Xbyak::CodeGenerator::T_NEAR);
+            a.sub(rsp, 56);
+            a.mov(a.qword[rsp + 32], rax);
+            a.mov(a.qword[rsp + 40], rdx);
+            CallFar(a, reinterpret_cast<const void*>(&JitThreadFastEntries));
+            a.mov(rdi, rax);
+            a.mov(rdx, a.qword[rsp + 40]);
+            a.mov(rax, a.qword[rsp + 32]);
+            a.test(rdi, rdi);  // none (a build whose dispatcher keeps no table)
+            a.jz(fallbackFrame, Xbyak::CodeGenerator::T_NEAR);
+            a.mov(ecx, eax);
+            a.shr(ecx, 2);
+            a.imul(ecx, ecx, 0x9E3779B1u);
+            a.shr(ecx, 21);
+            a.shl(rcx, 4);
+            a.cmp(a.dword[rdi + rcx], eax);
+            a.jne(fallbackFrame, Xbyak::CodeGenerator::T_NEAR);
+            a.mov(r8, a.qword[rdi + rcx + 8]);
+            a.test(r8, r8);
+            a.jz(fallbackFrame, Xbyak::CodeGenerator::T_NEAR);
+            a.mov(a.qword[rsp], rax);  // the target, in the slot after the callee's return address
+            a.mov(a.dword[kCtxBase + CtxDisp(offsetof(CpuContext, pc))], eax);
+            a.mov(ecx, a.dword[kCtxBase + CtxDisp(offsetof(CpuContext, lr))]);
+            a.and_(ecx, ~3u);
+            a.or_(ecx, 1u);
+            a.shl(rcx, 32);
+            a.mov(rax, a.qword[kFrame + frameWord]);  // the caller's word: the callee's return slot (doCall)
+            a.mov(a.qword[kFrame + frameWord], rcx);
+            a.call(doCall);
+            s.subCallReturn = a.getCurr();
+            a.nop();
+            {
+                const PatchedHooks& hooks = GetPatchedHooks();
+                a.mov(rcx, AbsMem(a, &hooks.pendingFast, rcx, 64));
+                a.cmp(a.qword[rcx], 0);
+                a.jne(sync, Xbyak::CodeGenerator::T_SHORT);
+                a.mov(rcx, AbsMem(a, &hooks.anyDirty, rcx, 64));
+                a.cmp(a.byte[rcx], 0);
+                a.jne(sync, Xbyak::CodeGenerator::T_SHORT);
+                a.L(synced);
+                a.add(rsp, 56);
+                a.ret();
+                a.L(sync);
+                a.call(AbsMem(a, &hooks.sync, rcx, 64));
+                a.nop();
+                a.jmp(synced, Xbyak::CodeGenerator::T_SHORT);
+            }
+            a.L(doCall);
+            a.sub(rsp, kWinReturnOffset);
+            a.mov(a.qword[rsp + kWinSlotOffset], rax);
+            a.jmp(r8);
+            a.L(fallbackFrame);
+            a.add(rsp, 56);
+            a.L(fallbackEntry);
+            a.lea(ArgReg(0), a.ptr[kCtxBase - kCtxBias]);
+            a.jmp(a.qword[rdx + static_cast<int>(offsetof(JitCallTarget, entry))]);
+            winSubEnd = a.getCurr();
+        } else if (kDirectCalls) {
             Xbyak::Label fallbackEntry, sync, synced;
             mark("jit_subcall");
             s.subCall = a.getCurr();
@@ -679,7 +906,8 @@ bool BuildShared() {
             a.lea(ArgReg(0), a.ptr[kCtxBase - kCtxBias]);
             a.jmp(a.qword[rdx + static_cast<int>(offsetof(JitCallTarget, entry))]);
             subCallFdeEnd = a.getCurr();
-
+        }
+        if (kDirectCalls) {
             // The other routines a call site calls through its cell (JitFastCallFor), from a bctrl or bctr site: rdi = the
             // context, rdx = the cell entry, lr and ctx->pc set, the rollback loop frame ruled out; [rsp] returns to the block.
             const int record = static_cast<int>(offsetof(JitTargetCell, record));
@@ -688,7 +916,24 @@ bool BuildShared() {
             // (The cell entry holds the record's argMask and entry: the record itself, a line of its own, stays out of the way.)
             const int cellEntry = static_cast<int>(offsetof(JitTargetCell, entry));
             s.callArgs = a.getCurr();
-            {
+            winExitsAt = a.getCurr();
+            if (WinFrames()) {  // Windows: the shadow space under the cell entry's slot (kWinRoutine), the arguments in rcx, rdx
+                Xbyak::Label normalize;
+                a.movzx(eax, a.word[rdx + static_cast<int>(offsetof(JitTargetCell, argMask))]);
+                a.test(a.dword[kFrame + static_cast<int>(offsetof(Frame, pairedMask))], eax);
+                a.jnz(normalize, Xbyak::CodeGenerator::T_SHORT);
+                a.jmp(a.qword[rdx + cellEntry]);
+                a.L(normalize);
+                a.sub(rsp, 40);
+                a.mov(a.qword[rsp + 32], rdx);
+                a.mov(rcx, kFrame);
+                a.mov(rdx, a.qword[rdx + record]);
+                CallFar(a, reinterpret_cast<const void*>(&JitNormalizeArgs));
+                a.mov(rdx, a.qword[rsp + 32]);
+                a.add(rsp, 40);
+                a.lea(rcx, a.ptr[kCtxBase - kCtxBias]);
+                a.jmp(a.qword[rdx + cellEntry]);
+            } else {
                 Xbyak::Label normalize;
                 a.movzx(eax, a.word[rdx + static_cast<int>(offsetof(JitTargetCell, argMask))]);
                 a.test(a.dword[kFrame + static_cast<int>(offsetof(Frame, pairedMask))], eax);
@@ -720,7 +965,20 @@ bool BuildShared() {
             // Any other callee: JitThinCall; an exception it stored leaves the block (the return address is dropped: rsp is the
             // block's again).
             s.callGuarded = a.getCurr();
-            {
+            if (WinFrames()) {  // Windows: the shadow space (kWinRoutine), the arguments in rcx, rdx
+                Xbyak::Label pending;
+                a.sub(rsp, 40);
+                a.mov(rcx, kFrame);
+                a.mov(rdx, a.qword[rdx + record]);
+                CallFar(a, reinterpret_cast<const void*>(&JitThinCall));
+                a.add(rsp, 40);
+                a.test(rax, rax);
+                a.jnz(pending, Xbyak::CodeGenerator::T_SHORT);
+                a.ret();
+                a.L(pending);
+                a.add(rsp, 8);
+                a.jmp(exitPendingAt, Xbyak::CodeGenerator::T_NEAR);
+            } else {
                 Xbyak::Label pending;
                 a.sub(rsp, 8);
                 a.mov(rdi, kFrame);
@@ -734,6 +992,7 @@ bool BuildShared() {
                 a.add(rsp, 8);
                 a.jmp(exitPendingAt, Xbyak::CodeGenerator::T_NEAR);
             }
+            winExitsEnd = a.getCurr();
         }
 
         // Everything from here to fdeEnd runs at block level (the blocks' FDE).
@@ -760,9 +1019,16 @@ bool BuildShared() {
             mark("jit_subcall_return");  // the perf map names the profile tools know (cqlib.TRAMPOLINES)
             a.L(sharedReturnAt);
             s.sharedReturn = a.getCurr();
-            a.mov(rax, a.qword[rsp + 8]);
-            a.mov(a.qword[kFrame + frameWord], rax);
-            a.ret();
+            if (WinFrames()) {  // Windows: the return slot under the return address, then the frame's 40 bytes (jit_x64.h)
+                a.mov(rax, a.qword[rsp + kWinSlotOffset]);
+                a.mov(a.qword[kFrame + frameWord], rax);
+                a.add(rsp, kWinReturnOffset);
+                a.ret();
+            } else {
+                a.mov(rax, a.qword[rsp + 8]);
+                a.mov(a.qword[kFrame + frameWord], rax);
+                a.ret();
+            }
         }
 
         mark("jit_exit_return_slow");
@@ -833,9 +1099,11 @@ bool BuildShared() {
             a.mov(rdi, a.qword[rsp + kOutAtBlock]);
         }
 #if defined(_WIN32)
-        // Win64: no exception may unwind this frame (JIT code has no unwind tables there): what the continuation throws is caught
-        // and stored in the state, and the C++ that called the trampoline rethrows it once the trampoline has returned
-        CallFar(a, reinterpret_cast<const void*>(&JitDirectContinueCaught));
+        // Win64 without the function tables (BRAWL_JIT_DIRECT_CALLS=0): no exception may unwind this frame, so what the
+        // continuation throws is caught and stored in the state, and the C++ that called the trampoline rethrows it once the
+        // trampoline has returned. With them (WinFrames) the exception unwinds through it, as on Linux.
+        CallFar(a, WinFrames() ? reinterpret_cast<const void*>(&JitDirectContinue)
+                               : reinterpret_cast<const void*>(&JitDirectContinueCaught));
 #else
         CallFar(a, reinterpret_cast<const void*>(&JitDirectContinue));
 #endif
@@ -847,13 +1115,28 @@ bool BuildShared() {
             mark("jit_direct_continue");  // the lift (named as the continuation it is, for the profile tools)
             a.L(liftAt);
             s.lift = a.getCurr();
-            a.mov(rdi, kFrame);
-            a.mov(rsi, rax);
-            a.mov(rcx, rsp);
-            a.mov(r8, kExecCount);
-            CallFar(a, reinterpret_cast<const void*>(&JitLiftContinue));
-            a.xor_(kExecCount.cvt32(), kExecCount.cvt32());  // JitLiftContinue counted every instruction r15 held
-            a.jmp(sharedReturnAt);
+            if (WinFrames()) {  // Windows: the shadow space and the fifth argument under the callee's block level (kWinLift)
+                winLiftAt = a.getCurr();
+                a.sub(rsp, 48);
+                a.mov(a.qword[rsp + 32], kExecCount);
+                a.mov(r8, rdx);
+                a.mov(rdx, rax);
+                a.mov(rcx, kFrame);
+                a.lea(r9, a.ptr[rsp + 48 + kWinReturnOffset]);  // the callee's return address (LiftEntry reads it and the slot after)
+                CallFar(a, reinterpret_cast<const void*>(&JitLiftContinue));
+                a.add(rsp, 48);
+                a.xor_(kExecCount.cvt32(), kExecCount.cvt32());
+                a.jmp(sharedReturnAt);
+                winLiftEnd = a.getCurr();
+            } else {
+                a.mov(rdi, kFrame);
+                a.mov(rsi, rax);
+                a.mov(rcx, rsp);
+                a.mov(r8, kExecCount);
+                CallFar(a, reinterpret_cast<const void*>(&JitLiftContinue));
+                a.xor_(kExecCount.cvt32(), kExecCount.cvt32());  // JitLiftContinue counted every instruction r15 held
+                a.jmp(sharedReturnAt);
+            }
         }
 
         // The stale paths' counting code (StaleCell): shared, so a block holds only its cell and a jump through it.
@@ -872,6 +1155,7 @@ bool BuildShared() {
             a.mov(ArgReg(0), rcx);
             a.mov(rax, reinterpret_cast<uint64_t>(&InstallStaleStub));
             a.call(rax);  // rsp is as aligned as in a block: this is reached by a jump from one
+            if (WinFrames()) a.nop();
             a.jmp(rax);   // the stub, or the plain exit when none could be made
             a.L(toPlain);
             a.jmp(a.qword[rcx + static_cast<int>(offsetof(StaleCell, plain))]);
@@ -889,6 +1173,25 @@ bool BuildShared() {
         if (subCallFdeAt != nullptr)
             s.ehFrame[1]->Register(subCallFdeAt, static_cast<size_t>(subCallFdeEnd - subCallFdeAt), EhFrameRecord::kRoutine);
         s.ehFrame[2]->Register(fdeStart, static_cast<size_t>(fdeEnd - fdeStart), EhFrameRecord::kBlock);
+#elif defined(_WIN32) && defined(__x86_64__)
+        (void)subCallFdeAt;
+        (void)subCallFdeEnd;
+        if (WinFrames()) {  // the region's function table, after the code
+            uint8_t* const base = static_cast<uint8_t*>(s.region.base);
+            const size_t at = (a.getSize() + 15) & ~size_t{15};
+            if (at + kWinTableBytes > s.region.size) throw EmitError{"the shared code's function table"};
+            s.winTable.Open(base, base + at);
+            s.winTable.Add(enterAt, trampolinesEnd, kWinTrampoline);
+            s.winTable.Add(winSubAt, winSubEnd, kWinSubRoutine);
+            s.winTable.Add(winExitsAt, winExitsEnd, kWinRoutine);
+            s.winTable.Add(fdeStart, winLiftAt, kWinBlock);
+            s.winTable.Add(winLiftAt, winLiftEnd, kWinLift);
+            s.winTable.Add(winLiftEnd, fdeEnd, kWinBlock);
+            if (!s.winTable.Register()) throw EmitError{"RtlAddFunctionTable"};
+        }
+        (void)fdeStart;
+        (void)fdeEnd;
+        (void)trampolinesEnd;
 #else
         (void)fdeStart;
         (void)fdeEnd;
@@ -923,8 +1226,8 @@ void NoteLiftEntry(const void* returnTo, uint32_t entry) {
 }
 
 uint32_t LiftEntry(const void* const* level) {
-    // jit_subcall keeps the target in the slot above the return slot
-    if (level[0] == g_shared.subCallReturn) return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(level[2]));
+    // jit_subcall keeps the target in the slot above the return slot (Windows: after the return address)
+    if (level[0] == g_shared.subCallReturn) return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(level[WinFrames() ? 1 : 2]));
     std::lock_guard<std::mutex> lock(g_liftMutex);
     if (g_liftEntries == nullptr) return 0;
     const auto found = g_liftEntries->find(level[0]);
@@ -1219,6 +1522,7 @@ void BlockEmitter::EmitWayCompare(uint32_t site, uint32_t way) {
 void BlockEmitter::EmitWayCall(uint32_t site, uint32_t way, const Xbyak::Label& initial) {
     waySites_[site].rel[way] = static_cast<uint32_t>(a.getSize()) + 1;
     a.call(initial);  // E8 rel32 (a call to a label is always the rel32 form)
+    if (WinFrames()) a.nop();
 }
 
 Xbyak::Label& BlockEmitter::WaysRecord(uint32_t site) { return waySites_[site].record; }
@@ -1290,6 +1594,13 @@ void BlockEmitter::ExitReturn() {
 }
 void BlockEmitter::ExitFrameReturn() { JmpAbs(g_shared.exitReturn); }
 void BlockEmitter::ExitSharedReturn() {
+    if (WinFrames()) {  // Windows: the return slot under the return address, then the frame's 40 bytes (jit_x64.h)
+        a.mov(rax, a.qword[rsp + kWinSlotOffset]);
+        a.mov(FrameWord(), rax);
+        a.add(rsp, kWinReturnOffset);
+        a.ret();
+        return;
+    }
     a.mov(rax, a.qword[rsp + 8]);  // the caller's pairedMask | returnAddress, from the return slot
     a.mov(FrameWord(), rax);
     // A plain `ret`; the caller drops the slot after its call (`lea rsp, [rsp + 8]`). `ret 8` here cost 4.5% of the blocks' cycles
@@ -1426,6 +1737,11 @@ void BlockEmitter::ExitDynamicAfterCall(uint32_t which) {
 }
 
 void BlockEmitter::CallRaw(const void* fn) {
+    CallRawBare(fn);
+    if (WinFrames()) a.nop();  // no epilogue after a return address (jit_x64.h)
+}
+
+void BlockEmitter::CallRawBare(const void* fn) {
     static const bool alwaysLong = EnvOn("BRAWL_JIT_FAR_JUMPS");
     const int64_t distance = reinterpret_cast<const uint8_t*>(fn) - (a.getCurr() + 5);
     if (!alwaysLong && distance >= INT32_MIN && distance <= INT32_MAX) {
@@ -1448,6 +1764,7 @@ void BlockEmitter::CallLinked(uint32_t targetPc, const uint8_t* guard, Xbyak::La
     exits_[i].patchOffset = static_cast<uint32_t>(a.getSize());
     a.call(exits_[i].stub);
     exits_[i].retOffset = static_cast<uint32_t>(a.getSize());
+    if (WinFrames()) a.nop();
 }
 
 void BlockEmitter::CallHelperImpl(const void* fn, std::initializer_list<CallArg> list) {
@@ -1764,6 +2081,13 @@ void BlockEmitter::EmitPrologue() {
     // The hot code starts with the entry link slots and inline caches aim at (Block::jitLinked): the marks only, as a slot is
     // aimed at a block only while its epoch is the current one. Set marks go to the stale exit (far code, Finish). Guarded code
     // tests nothing: a write under it suspended its slots.
+    // Windows (WinFrames): the called entry first, where call links enter (kCalledEntryBytes before the linked entry)
+    if (WinFrames()) {
+        const size_t before = a.getSize();
+        a.sub(rsp, kWinReturnOffset);
+        a.mov(a.qword[rsp + kWinSlotOffset], rax);
+        if (a.getSize() - before != static_cast<size_t>(kCalledEntryBytes)) throw EmitError{"the called entry"};
+    }
     linkedAt_ = a.getCurr();
     a.L(linked_);
     MarkRegion(Region::Check, 0);
@@ -1835,6 +2159,10 @@ void BlockEmitter::Finish() {
     for (uint32_t i = 0; i < exitCount_; ++i) {  // each slot's unlinked stub (and far fallback if >2 GiB)
         a.L(exits_[i].stub);
         Xbyak::Label wrapper;
+        if (exits_[i].call && WinFrames()) {  // Windows: the callee's frame first, as its called entry makes it
+            a.sub(rsp, kWinReturnOffset);
+            a.mov(a.qword[rsp + kWinSlotOffset], rax);
+        }
         if (exits_[i].call) {  // a call link's (CallLinked): what the wrapper would decide, first
             a.cmp(AbsMem(a, exits_[i].guard, rcx, 8), 0);
             a.je(wrapper, Xbyak::CodeGenerator::T_SHORT);
@@ -1848,9 +2176,15 @@ void BlockEmitter::Finish() {
         JmpAbs(exits_[i].call ? g_shared.lift : g_shared.exitSlot);
         if (exits_[i].call) {  // the wrapper after all: the caller's word back, the call undone (its return stack entry unpaired)
             a.L(wrapper);
-            a.mov(rax, a.qword[rsp + 8]);
-            a.mov(FrameWord(), rax);
-            a.add(rsp, 16);
+            if (WinFrames()) {
+                a.mov(rax, a.qword[rsp + kWinSlotOffset]);
+                a.mov(FrameWord(), rax);
+                a.add(rsp, kWinBlockFrame);
+            } else {
+                a.mov(rax, a.qword[rsp + 8]);
+                a.mov(FrameWord(), rax);
+                a.add(rsp, 16);
+            }
             a.jmp(*exits_[i].wrapper, Xbyak::CodeGenerator::T_NEAR);
         }
         if (exits_[i].patchOffset != Exit::kNoPatch) {
@@ -1980,6 +2314,11 @@ struct JitCodeCache {
     // room left in the old one is not used again.
     static constexpr size_t kChunk = JitExecMemory::Arena::kDefaultChunkBytes;
     static constexpr size_t kHotEnd = kChunk / 32 * 13, kFarEnd = kChunk / 32 * 23;
+#if defined(_WIN32) && defined(__x86_64__)
+    static constexpr size_t kDataEnd = kChunk - x64::kWinTableBytes;  // the chunk's function table in its last bytes (SyncUnwind)
+#else
+    static constexpr size_t kDataEnd = kChunk;
+#endif
     uint8_t* chunk = nullptr;
     size_t hot = 0, farTop = 0, data = 0;
     // The call sites' tables of translated targets (BlockEmitter::TargetTable): at the start of the first chunk's data.
@@ -1988,8 +2327,8 @@ struct JitCodeCache {
     size_t used = 0;  // bytes of all parts of all blocks and stubs (the code limit's measure)
     // Room for hotBytes, farBytes and dataBytes in the parts of the chunk being filled, or a new chunk; false when no memory.
     bool Room(size_t hotBytes, size_t farBytes, size_t dataBytes) {
-        if (chunk != nullptr && kHotEnd - hot >= hotBytes && kFarEnd - farTop >= farBytes && kChunk - data >= dataBytes) return true;
-        if (hotBytes > kHotEnd || farBytes > kFarEnd - kHotEnd || dataBytes > kChunk - kFarEnd) return false;
+        if (chunk != nullptr && kHotEnd - hot >= hotBytes && kFarEnd - farTop >= farBytes && kDataEnd - data >= dataBytes) return true;
+        if (hotBytes > kHotEnd || farBytes > kFarEnd - kHotEnd || dataBytes > kDataEnd - kFarEnd) return false;
         void* const fresh = arena.Allocate(kChunk, 4096);
         if (fresh == nullptr) return false;
         chunk = static_cast<uint8_t*>(fresh);
@@ -2003,7 +2342,14 @@ struct JitCodeCache {
                 cells[i] = JitTargetCell{JitTargetCell::kNoKey, 0, 0, 0, nullptr, nullptr, nullptr};
             data += kTargetTableBytes;
         }
+#if defined(_WIN32) && defined(__x86_64__)
+        if (!SyncUnwind()) {  // no table, no code in the chunk
+            chunk = nullptr;
+            return false;
+        }
+#else
         SyncUnwind();
+#endif
         faultChunk = x64::FaultChunkOpen(chunk, kChunk);  // the fault handler's table of the chunk's stores (FaultStores)
         if (faultChunk != nullptr) faultChunks.push_back(faultChunk);
         return true;
@@ -2029,6 +2375,29 @@ struct JitCodeCache {
     ~JitCodeCache() {  // deregister before arena unmaps chunks
         CloseFaultChunks();
         ehFrames.clear();
+    }
+#elif defined(_WIN32) && defined(__x86_64__)
+    // Each chunk's function table (WinFrames): its blocks' frame, with the unwind handler of the FPR saves, over the code and data
+    // before the table in the chunk's last kWinTableBytes.
+    std::vector<std::unique_ptr<x64::WinTable>> winTables;
+    bool SyncUnwind() {
+        if (!x64::WinFrames()) return true;
+        const auto& chunks = arena.Chunks();
+        while (winTables.size() < chunks.size()) {
+            const JitExecMemory::Region& c = chunks[winTables.size()];
+            uint8_t* const base = static_cast<uint8_t*>(c.base);
+            auto table = std::make_unique<x64::WinTable>();
+            table->Open(base, base + c.size - x64::kWinTableBytes);
+            table->Add(base, base + c.size - x64::kWinTableBytes, x64::kWinBlock, reinterpret_cast<const void*>(&x64::JitBlockUnwindHandler));
+            if (!table->Register()) return false;
+            winTables.push_back(std::move(table));
+        }
+        return true;
+    }
+    ~JitCodeCache() {  // unregister before the arena unmaps the chunks
+        CloseFaultChunks();
+        for (auto& table : winTables) table->Unregister();
+        winTables.clear();
     }
 #else
     void SyncUnwind() {}
@@ -2162,7 +2531,7 @@ bool CompileBlock(JitCodeCache& cache, Block& b) {
         if (!cache.Room(code, code, data)) break;
         uint8_t* const memory = cache.chunk + cache.hot;
         const BlockLayout layout{JitCodeCache::kHotEnd - cache.hot, cache.farTop - cache.hot, JitCodeCache::kFarEnd - cache.hot,
-                                 cache.data - cache.hot, JitCodeCache::kChunk - cache.hot};
+                                 cache.data - cache.hot, JitCodeCache::kDataEnd - cache.hot};
         bool tooBig = false;
         try {
             BlockEmitter e(b, memory, layout.dataLimit, layout);
@@ -2306,8 +2675,12 @@ void PatchDirectJump(JitLink& slot, const void* dest) {
 // block's start: the dispatcher got here with `to` found for exactly that pc.
 void Aim(JitLink& slot, Block& to) {
     Unlink(slot);
-    slot.target = to.jitLinked;
-    PatchDirectJump(slot, to.jitLinked);
+    // Windows (WinFrames): a call link (`call rel32`) enters through the target's called entry, before its linked entry
+    const void* const dest = WinFrames() && slot.patchSite != nullptr && *slot.patchSite == 0xE8u
+                                 ? static_cast<const uint8_t*>(to.jitLinked) - kCalledEntryBytes
+                                 : to.jitLinked;
+    slot.target = dest;
+    PatchDirectJump(slot, dest);
     slot.to = &to;
     slot.key = to.start;
     slot.next = to.jitIncoming;
@@ -2415,6 +2788,27 @@ JitBackend g_backend{CreateCache, DestroyCache, Compile, Enter, Link, Retire, Co
 
 }  // namespace
 
+#if defined(_WIN32) && defined(__x86_64__)
+bool JitX64UnwindTableTest() {
+    if (!x64::WinFrames() || JitX64Backend() == nullptr) return true;
+    DWORD64 base = 0;
+    // the shared code's table: the trampolines are found
+    const bool shared = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(x64::g_shared.enter), &base, nullptr) != nullptr &&
+                        base == reinterpret_cast<DWORD64>(x64::g_shared.region.base);
+    JitCodeCache* const cache = CreateCache();
+    if (cache == nullptr || !cache->Room(16, 16, 16)) {
+        DestroyCache(cache);
+        return false;
+    }
+    const DWORD64 at = reinterpret_cast<DWORD64>(cache->chunk) + 64;
+    const RUNTIME_FUNCTION* const found = RtlLookupFunctionEntry(at, &base, nullptr);
+    const bool registered = found != nullptr && base == reinterpret_cast<DWORD64>(cache->chunk);
+    DestroyCache(cache);  // unregisters the chunk's table, then frees the chunk
+    const bool unregistered = RtlLookupFunctionEntry(at, &base, nullptr) == nullptr;
+    return shared && registered && unregistered;
+}
+#endif
+
 const void* x64::InstallStaleStub(StaleCell* cell) noexcept {
     try {
         if (cell->stubbed == 0) {
@@ -2473,11 +2867,13 @@ void ThunkBranch(Xbyak::CodeGenerator& g, const void* target, const Xbyak::Reg64
     if (!alwaysLong && distance >= INT32_MIN && distance <= INT32_MAX) {
         if (call) g.call(target);
         else g.jmp(target, Xbyak::CodeGenerator::T_NEAR);
+        if (call && x64::WinFrames()) g.nop();  // no epilogue after a return address (jit_x64.h)
         return;
     }
     g.mov(scratch, reinterpret_cast<uint64_t>(target));
     if (call) g.call(scratch);
     else g.jmp(scratch);
+    if (call && x64::WinFrames()) g.nop();
 }
 
 const void* MakeThunk(const JitCallTarget* t, ThunkKind kind) noexcept {
@@ -2494,8 +2890,25 @@ const void* MakeThunk(const JitCallTarget* t, ThunkKind kind) noexcept {
         if (p.left < kMaxThunk) {
             const JitExecMemory::Region region = JitExecMemory::Allocate(64 * 1024);  // near the text, as the code caches
             if (!region) return nullptr;
-            p.at = static_cast<uint8_t*>(region.base);
-            p.left = region.size;
+#if defined(_WIN32) && defined(__x86_64__)
+            if (x64::WinFrames()) {  // the region's function table in its first bytes (never freed, as the routines)
+                uint8_t* const base = static_cast<uint8_t*>(region.base);
+                auto* const table = new x64::WinTable;
+                table->Open(base, base);
+                table->Add(base + x64::kWinTableBytes, base + region.size, x64::kWinRoutine);
+                if (!table->Register()) {
+                    delete table;
+                    JitExecMemory::Free(region);
+                    return nullptr;
+                }
+                p.at = base + x64::kWinTableBytes;
+                p.left = region.size - x64::kWinTableBytes;
+            } else
+#endif
+            {
+                p.at = static_cast<uint8_t*>(region.base);
+                p.left = region.size;
+            }
         }
         Xbyak::CodeGenerator g(kMaxThunk, p.at);
         const void* const entry = reinterpret_cast<const void*>(t->entry);
@@ -2506,22 +2919,22 @@ const void* MakeThunk(const JitCallTarget* t, ThunkKind kind) noexcept {
             g.jnz(normalize, Xbyak::CodeGenerator::T_SHORT);
             ThunkBranch(g, entry, rax, false);
             g.L(normalize);
-            g.sub(rsp, 8);  // the stack aligned for the call (the site's call pushed 8)
+            g.sub(rsp, x64::WinFrames() ? 40 : 8);  // the stack aligned for the call (the site's call pushed 8); Windows: the shadow space
             g.mov(x64::ArgReg(0), x64::kFrame);
             g.mov(x64::ArgReg(1), reinterpret_cast<uint64_t>(t));
             ThunkBranch(g, reinterpret_cast<const void*>(&JitNormalizeArgs), rax, true);
-            g.add(rsp, 8);
+            g.add(rsp, x64::WinFrames() ? 40 : 8);
             g.lea(x64::ArgReg(0), g.ptr[x64::kCtxBase - x64::kCtxBias]);
             ThunkBranch(g, entry, rax, false);
             break;
         }
         case ThunkKind::Guarded: {
             Xbyak::Label pending;
-            g.sub(rsp, 8);
+            g.sub(rsp, x64::WinFrames() ? 40 : 8);
             g.mov(x64::ArgReg(0), x64::kFrame);
             g.mov(x64::ArgReg(1), reinterpret_cast<uint64_t>(t));
             ThunkBranch(g, reinterpret_cast<const void*>(&JitThinCall), rax, true);
-            g.add(rsp, 8);
+            g.add(rsp, x64::WinFrames() ? 40 : 8);
             g.test(rax, rax);
             g.jnz(pending, Xbyak::CodeGenerator::T_SHORT);
             g.ret();
@@ -2642,6 +3055,111 @@ const void* MakeSubThunk(const JitCallTarget* t) noexcept {
         p.at += size;
         p.left -= size;
         x64::PerfMapAdd(at, g.getSize(), "jit_subcall", 0);  // counted with jit_subcall (cqlib.TRAMPOLINES)
+        x64::DumpCode("jit_subcall", at, g.getSize(), target);
+        return at;
+    } catch (...) {
+        return nullptr;
+    }
+}
+#elif defined(_WIN32) && defined(__x86_64__)
+// Windows (WinFrames): jit_subcall's Windows form for t alone, as on Linux; its regions carry their own function table (one frame
+// shape, kWinSubRoutine, in their first bytes).
+struct SubPool {
+    std::mutex mutex;
+    std::unordered_map<const JitCallTarget*, const void*> made;
+    uint8_t* at = nullptr;
+    size_t left = 0;
+};
+
+const void* MakeSubThunk(const JitCallTarget* t) noexcept {
+    using namespace Xbyak::util;
+    using Xbyak::CodeGenerator;
+    if (!x64::WinFrames()) return nullptr;
+    static SubPool* const pool = new SubPool;
+    SubPool& p = *pool;
+    try {
+        std::lock_guard<std::mutex> lock(p.mutex);
+        const auto found = p.made.find(t);
+        if (found != p.made.end()) return found->second;
+        constexpr size_t kMaxThunk = 320;
+        if (p.left < kMaxThunk) {
+            const JitExecMemory::Region region = JitExecMemory::Allocate(64 * 1024);
+            if (!region) return nullptr;
+            uint8_t* const base = static_cast<uint8_t*>(region.base);
+            auto* const table = new x64::WinTable;  // never freed (see ThunkPool)
+            table->Open(base, base);
+            table->Add(base + x64::kWinTableBytes, base + region.size, x64::kWinSubRoutine);
+            if (!table->Register()) {
+                delete table;
+                JitExecMemory::Free(region);
+                return nullptr;
+            }
+            p.at = base + x64::kWinTableBytes;
+            p.left = region.size - x64::kWinTableBytes;
+        }
+        const PatchedHooks& hooks = GetPatchedHooks();
+        const int frameWord = static_cast<int>(offsetof(Frame, pairedMask));
+        const uint32_t target = t->target;
+        const int slot = static_cast<int>(FastEntryIdx(target) * sizeof(FastEntrySlot));
+        CodeGenerator g(kMaxThunk, p.at);
+        Xbyak::Label fallback, fallbackFrame, sync, synced, doCall;
+        g.mov(rcx, reinterpret_cast<uint64_t>(t->patchedByte));
+        g.cmp(g.byte[rcx], 0);
+        g.je(fallback, CodeGenerator::T_NEAR);
+        g.mov(rcx, x64::AbsMem(g, &hooks.lowestRedirect, rcx, 64));
+        g.cmp(g.dword[rcx], target);
+        g.jbe(fallback, CodeGenerator::T_NEAR);  // the redirect bound at or below t
+        g.sub(rsp, 56);  // kWinSubRoutine: the shadow space of its C++ calls, the slot after the callee's return address
+        ThunkBranch(g, reinterpret_cast<const void*>(&JitThreadFastEntries), rax, true);
+        g.test(rax, rax);
+        g.jz(fallbackFrame, CodeGenerator::T_NEAR);
+        g.cmp(g.dword[rax + slot], target);
+        g.jne(fallbackFrame, CodeGenerator::T_NEAR);
+        g.mov(r8, g.qword[rax + slot + static_cast<int>(offsetof(FastEntrySlot, jitChecked))]);
+        g.test(r8, r8);
+        g.jz(fallbackFrame, CodeGenerator::T_NEAR);
+        g.mov(eax, target);
+        g.mov(g.qword[rsp], rax);  // the target, in the slot after the callee's return address
+        g.mov(g.dword[x64::kCtxBase + x64::CtxDisp(offsetof(CpuContext, pc))], target);
+        g.mov(ecx, g.dword[x64::kCtxBase + x64::CtxDisp(offsetof(CpuContext, lr))]);
+        g.and_(ecx, ~3u);
+        g.or_(ecx, 1u);
+        g.shl(rcx, 32);
+        g.mov(rax, g.qword[x64::kFrame + frameWord]);  // the caller's word: the callee's return slot (doCall)
+        g.mov(g.qword[x64::kFrame + frameWord], rcx);
+        g.call(doCall);
+        const size_t returnAt = g.getSize();
+        g.nop();
+        g.mov(rcx, x64::AbsMem(g, &hooks.pendingFast, rcx, 64));
+        g.cmp(g.qword[rcx], 0);
+        g.jne(sync, CodeGenerator::T_NEAR);
+        g.mov(rcx, x64::AbsMem(g, &hooks.anyDirty, rcx, 64));
+        g.cmp(g.byte[rcx], 0);
+        g.jne(sync, CodeGenerator::T_NEAR);
+        g.L(synced);
+        g.add(rsp, 56);
+        g.ret();
+        g.L(sync);
+        g.call(x64::AbsMem(g, &hooks.sync, rcx, 64));
+        g.nop();
+        g.jmp(synced, CodeGenerator::T_NEAR);
+        g.L(doCall);
+        g.sub(rsp, x64::kWinReturnOffset);
+        g.mov(g.qword[rsp + x64::kWinSlotOffset], rax);
+        g.jmp(r8);
+        g.L(fallbackFrame);
+        g.add(rsp, 56);
+        g.L(fallback);  // the target's wrapper
+        g.lea(x64::ArgReg(0), g.ptr[x64::kCtxBase - x64::kCtxBias]);
+        ThunkBranch(g, reinterpret_cast<const void*>(t->entry), rax, false);
+        g.ready();
+        const size_t size = (g.getSize() + 15) & ~size_t{15};
+        const uint8_t* const at = p.at;
+        x64::NoteLiftEntry(at + returnAt, target);
+        p.made.emplace(t, at);
+        p.at += size;
+        p.left -= size;
+        x64::PerfMapAdd(at, g.getSize(), "jit_subcall", 0);
         x64::DumpCode("jit_subcall", at, g.getSize(), target);
         return at;
     } catch (...) {
