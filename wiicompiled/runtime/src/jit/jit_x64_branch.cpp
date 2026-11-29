@@ -214,8 +214,13 @@ const Xbyak::Reg32* EmitRecordResult(BlockEmitter& e, const Op& o, Compare& c, b
         } else {
             const auto rotate = [&](const Xbyak::Reg32& d) {
                 WithGpr(e, o.d, [&](const Xbyak::Operand& op) {
+#if defined(__BMI2__)
                     if (sh != 0) a.rorx(d, op, static_cast<uint8_t>((32u - sh) & 31u));
                     else a.mov(d, op);
+#else
+                    a.mov(d, op);  // d is never op's register (o.a == o.d with r[a] read later is the case above)
+                    if (sh != 0) a.rol(d, static_cast<uint8_t>(sh));
+#endif
                 });
             };
             if (e.GprReadLater(o.a)) {

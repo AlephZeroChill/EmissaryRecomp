@@ -252,8 +252,14 @@ void EmitRlwinm(BlockEmitter& e, const Op& o, bool rc) {
         else if (shr) c.shr(d, static_cast<uint8_t>(32u - sh));
         else c.and_(d, mask);
     } else {
+#if defined(__BMI2__)
         if (sr != nullptr) c.rorx(d, *sr, static_cast<uint8_t>(32u - sh));  // rotl by sh
         else c.rorx(d, m, static_cast<uint8_t>(32u - sh));
+#else
+        if (sr != nullptr) c.mov(d, *sr);
+        else c.mov(d, m);
+        c.rol(d, static_cast<uint8_t>(sh));
+#endif
         if (mask != 0xFFFFFFFFu) c.and_(d, mask);
     }
     if (rc) EmitSetCr0From(e, d, nonNegative);
