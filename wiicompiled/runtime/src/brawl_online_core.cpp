@@ -18,6 +18,7 @@
 #include "hle/storage/sd_card.h"
 #include "memory.h"
 #include "memory_access.h"
+#include "save_states.h"
 #include "settings_overlay.h"
 #include "aurora_events.h"
 #include "hle_stubs.h"
@@ -219,6 +220,7 @@ void SetLoadWait(bool waiting) {
     DetClock::SetLoadWait(waiting);
     Audio_HLE_SetLoadWait(waiting);
 }
+void SetBootFastForward(bool on, uint64_t until_ticks) { DetClock::SetBootFastForward(on, until_ticks); }
 void SetAudioWaits(bool wait) { Audio_HLE_SetRollbackWaits(wait); }
 void AddAudioPause(int64_t ticks) { Audio_HLE_AddRollbackPause(ticks); }
 double SetAudioMuted(bool muted) {
@@ -374,6 +376,12 @@ bool LeaveButtonsHeld() {
 }
 float DrawAspect() { return DisplaySettings::PictureAspect(); }
 
+bool SceneName(char* out, size_t size) {
+    const std::string name = SaveStates::SceneName();
+    if (size == 0 || name.size() >= size) return false;
+    std::memcpy(out, name.c_str(), name.size() + 1);
+    return true;
+}
 bool SdCardImage(char* out, size_t size) {
     const std::string path = SdCard::PlainImagePath();
     if (path.empty() || path.size() >= size) return false;

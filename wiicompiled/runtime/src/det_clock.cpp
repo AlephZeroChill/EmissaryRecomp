@@ -47,6 +47,8 @@ double g_speed = 1.0;
 bool g_burstPending = false;
 Clock::time_point g_burstDue{};
 bool g_loadWait = false;
+std::atomic<bool> g_bootFastForward{false};
+std::atomic<uint64_t> g_bootUntil{0};
 std::atomic<int64_t> g_maxBehindNs{0};
 bool g_presentPacing = false;
 // TakeFrameDue: the last frame boundary's due time, until taken.
@@ -254,7 +256,7 @@ void PaceTo(uint64_t ticks, bool frameBoundary) {
     }();
     if (g_resimulating || unthrottled) return;
     const auto now = Clock::now();
-    if (!g_anchored || ticks < g_anchorTicks || g_loadWait) {
+    if (!g_anchored || ticks < g_anchorTicks || g_loadWait || BootFastForward()) {
         // (While the session waits for loads, the timeline is not paced: it keeps re-anchoring, so the frames after the
         // wait are paced from then and do not race to make up for it.)
         Anchor(now, ticks);
@@ -350,6 +352,17 @@ void SetLoadWait(bool waiting) noexcept {
     if (waiting == g_loadWait) return;
     g_loadWait = waiting;
     if (!waiting && !g_resimulating) Anchor(Clock::now(), Now());
+}
+
+void SetBootFastForward(bool on, uint64_t untilTicks) noexcept {
+    g_bootUntil.store(untilTicks, std::memory_order_relaxed);
+    const bool wasOn = g_bootFastForward.exchange(on, std::memory_order_relaxed);
+    // Paced from the present again, with no catch-up for the time that ran fast.
+    if (wasOn && !on && g_anchored && !g_resimulating && !g_loadWait) Anchor(Clock::now(), Now());
+}
+
+bool BootFastForward() noexcept {
+    return g_bootFastForward.load(std::memory_order_relaxed) && Now() < g_bootUntil.load(std::memory_order_relaxed);
 }
 
 bool ScheduledRealTime(Clock::time_point* out) noexcept {

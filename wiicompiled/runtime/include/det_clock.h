@@ -59,6 +59,10 @@ void AdvanceSchedule(std::chrono::nanoseconds amount) noexcept;
 void BeginRollbackBurst() noexcept;
 // While waiting at the loop top for the game's loads: no pacing; paced from the present again after.
 void SetLoadWait(bool waiting) noexcept;
+// Boot fast-forward (brawl_online_core_side.cpp): unpaced, and the audio output dropped, until turned off or until the
+// timeline reaches `untilTicks`. The game sees no difference: the same frames run, only sooner.
+void SetBootFastForward(bool on, uint64_t untilTicks) noexcept;
+bool BootFastForward() noexcept;  // on and not past its cap
 // The real time the timeline's current instant is due at; false while it is not paced (no anchor yet, a re-run, a
 // load wait).
 bool ScheduledRealTime(std::chrono::steady_clock::time_point* out) noexcept;
