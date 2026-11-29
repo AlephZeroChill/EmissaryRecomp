@@ -70,6 +70,23 @@ bool ThinSavesOn() {
     return on;
 }
 
+static bool SwitchOn(const char* name) {
+    const char* v = std::getenv(name);
+    return v == nullptr || *v != '0';
+}
+bool HotIcWaysOn() {
+    static const bool on = SwitchOn("BRAWL_JIT_HOT_IC_WAYS");
+    return on;
+}
+bool OutlineIndirectOn() {
+    static const bool on = SwitchOn("BRAWL_JIT_OUTLINE_INDIRECT");
+    return on;
+}
+bool InlineEpochOn() {
+    static const bool on = SwitchOn("BRAWL_JIT_INLINE_EPOCH");
+    return on;
+}
+
 namespace {
 
 struct Options {
@@ -1758,6 +1775,12 @@ void BlockEmitter::EmitPrologue() {
     // The hot code starts with the entry link slots and inline caches aim at (Block::jitLinked): the marks only, as a slot is
     // aimed at a block only while its epoch is the current one. Set marks go to the stale exit (far code, Finish). Guarded code
     // tests nothing: a write under it suspended its slots.
+    // InlineEpochOn: the entry from outside compiled code first, falling into the linked entry (Finish otherwise makes it far code).
+    if (InlineEpochOn()) {
+        checkedAt_ = a.getCurr();
+        MarkRegion(Region::Epoch, 0);
+        EmitEpochTest(plainStale_, false);
+    }
     linkedAt_ = a.getCurr();
     a.L(linked_);
     MarkRegion(Region::Check, 0);
@@ -1782,10 +1805,12 @@ void BlockEmitter::Finish() {
     // The entry from outside compiled code (the dispatcher's fast entries, jit_subcall): the epoch, then the linked entry's
     // marks. A stale epoch goes to the dispatcher (its Refresh compares the words and starts the slots' new epoch); set marks go
     // through the stale cell, whose stub, once made, compares the words in place: the epoch is current there.
-    checkedAt_ = a.getCurr();
-    MarkRegion(Region::Epoch, 0);
-    EmitEpochTest(plainStale_, true);
-    a.jmp(linked_, Xbyak::CodeGenerator::T_NEAR);
+    if (!InlineEpochOn()) {
+        checkedAt_ = a.getCurr();
+        MarkRegion(Region::Epoch, 0);
+        EmitEpochTest(plainStale_, true);
+        a.jmp(linked_, Xbyak::CodeGenerator::T_NEAR);
+    }
     MarkRegion(Region::Stale, 0);
     a.L(stale_);
     if (staleStub_) {  // through the block's StaleCell (rcx its address): the shared counting code, later a stub

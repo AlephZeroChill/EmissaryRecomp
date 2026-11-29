@@ -161,6 +161,18 @@ struct JitCallWays {
     uint32_t reserved;
 };
 inline constexpr uint32_t kWayPatches = 64;
+
+// The layout switches of the indirect branches and block entries (read once, at first use; each defaults on):
+//  HotIcWaysOn (BRAWL_JIT_HOT_IC_WAYS=0 off): a bctr or bctrl site (not a switch's table) tests two inline ways of untranslated
+//    targets in its hot code before anything else: `cmp eax, imm32; je rel32`, each je a link slot (JitHotWays) aimed at a target
+//    block's linked entry, so that a site whose targets are code the JIT compiled leaves straight from its hot code.
+//  OutlineIndirectOn (BRAWL_JIT_OUTLINE_INDIRECT=0 off): a bctr's probes after its first inline way of translated targets (the second
+//    way, the cell, the code cache's table, inline cache 1, the cell's other ways) and its tail call's rare returns are far code.
+//  InlineEpochOn (BRAWL_JIT_INLINE_EPOCH=0 off): a block's checked entry (the epoch test of entries from outside compiled code) is
+//    in its hot code, just before the linked entry it falls into, not in its far code.
+bool HotIcWaysOn();
+bool OutlineIndirectOn();
+bool InlineEpochOn();
 // Writes cell entry e into w's way 0 (way 0's old target into way 1), unless e is in a way already, `fill` and way 0 holds a target,
 // w's budget is spent, e's callee reads the cell entry (a shared routine: e's own routine could not be made) or is out of a call's
 // reach. noexcept: a slow path's.
