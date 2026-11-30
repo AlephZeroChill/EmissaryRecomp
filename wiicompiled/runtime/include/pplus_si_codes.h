@@ -8,11 +8,18 @@
 //   held 50 frames (a timer per channel at 0x80584080 + 8 * chan; 0 again when START is up or the game is
 //   paused). Brawl Online's Ranked has no pause because its plugin sets those timers back to 0 every match frame;
 //   without the code a START press paused a recomp at once, in Ranked and in every match whose pause is off.
-// - 0x801E6D1C (P+'s debug mode's controls, 0x80583FFE bit 0): outside the debug mode, a START press sets the
-//   halfword at 0x805A8A0A to 4 when it is not 0.
+// - 0x801E6D1C, "Debug Start Input" (P+'s debug mode, 0x80583FFE bit 0): outside the debug mode, a START press
+//   sets the halfword at 0x805A8A0A to 4 when it is not 0. In it, START never reaches the game (it is the debug
+//   pause's button) and X + D-pad Up is START instead.
+// - 0x801E6CD8, "Debug On the Fly Character Switcher": in the debug mode, B + D-pad Left / Right (by 10 with A
+//   held) steps the character of the match setup's players on that port through the list at 0x80583FB0.
 // They are emulated as written, only while guest memory holds the code (the code handler's branch at the hooked
 // instruction, to a payload identical to P+'s), so another codeset, or the code switched off, changes nothing.
-// Other C2 codes in fn_801E6C38 (P+'s debug mode, 0x801E6CD8) are not run; the first time one is seen it is logged.
+//
+// The SDK also keeps each channel's last response in its input buffer (0x804DE4B0, 8 bytes a channel), and P+'s
+// "Debug Controls" reads the buttons there (L + R + D-pad Down, START's debug pause, Z's frame advance...): with
+// the buffer never written, the debug mode saw no input at all. PADRead writes it as SIGetResponse would, in the
+// format PADRead asks for (analog mode 3) and with the bit Dolphin's controller always sets (0x0080).
 
 #include "brawl_dirty_memory.h"
 #include "memory.h"
@@ -52,6 +59,19 @@ inline constexpr uint32_t kDebugStart[] = {
     0x40820010, 0x540700C7, 0x41A20038, 0x48000024, 0x3CE01000, 0x7CE738F8, 0x7C003839, 0x74070408,
     0x3D000408, 0x7C074000, 0x40A20018, 0x64001000, 0x2C050000, 0x41A2000C, 0x38A00004, 0xB0A60000};
 
+inline constexpr uint32_t kCharacterSwitcher[] = {
+    0x9421FFD8, 0xBF010008, 0x7D44402E, 0x7CC4412E, 0x7D4A50F8, 0x7D4A3039, 0x3FE08058, 0x63FF3FFE,
+    0xA3DF0000, 0x57DE07FF, 0x41A200C4, 0x54DF018D, 0x41A200BC, 0x555F03DF, 0x41A2000C, 0x3B40FFFF,
+    0x48000010, 0x555F039D, 0x41A200A4, 0x3B400001, 0x54DF01CF, 0x41A20008, 0x1F5A000A, 0x3F608058,
+    0x637B3FB0, 0x3F009018, 0x63180F5C, 0x3BE00000, 0x3BFF0001, 0x2C1F0008, 0x41820074, 0x8F98005C,
+    0x2C1C003E, 0x4182FFEC, 0x8BD80007, 0x3BDEFFFF, 0x7C1EE800, 0x4082FFDC, 0x3BC00000, 0x7F3BF0AE,
+    0x7C19E000, 0x40A20038, 0x7FDED214, 0x2C1E002C, 0x41A00008, 0x3BDEFFD4, 0x2C1E0000, 0x40A00008,
+    0x3BDE002C, 0x7F3BF0AE, 0x9B380000, 0x3B200000, 0x9B380005, 0x9B380006, 0x4BFFFF98, 0x3BDE0001,
+    0x2C1E002C, 0x41A2FF8C, 0x4BFFFFB4, 0xBB010008, 0x38210028};
+
+constexpr uint32_t kInputBuffer = 0x804DE4B0u;  // the SDK's SI input buffer: two words per channel
+constexpr uint32_t kCharacterList = 0x80583FB0u;  // 0x2C character ids
+constexpr uint32_t kSetupPlayers = 0x90180FB8u;  // the match setup's players, 0x5C apart: id, ..., port + 1 at +7
 constexpr uint32_t kHoldTimers = 0x80584080u;  // u32 per channel, 8 bytes apart; the word at +4
 constexpr uint32_t kDebugFlags = 0x80583FFEu;
 constexpr uint32_t kStartFlag = 0x805A8A0Au;
@@ -69,23 +89,66 @@ inline void Write32(uint32_t addr, uint32_t v) {
     Memory::Write32(addr, v);
 }
 
+inline void Write8(uint32_t addr, uint8_t v) {
+    if (Memory::Read8(addr) == v) return;
+    BrawlDirtyMemory::Mark(addr, 1);
+    Memory::Write8(addr, v);
+}
+
+inline void SwitchCharacter(uint32_t chan, int step) {
+    for (uint32_t i = 0; i < 7; ++i) {
+        const uint32_t player = kSetupPlayers + 0x5Cu * i;
+        const uint8_t id = Memory::Read8(player);
+        if (id == 0x3E || uint32_t(Memory::Read8(player + 7)) - 1 != chan) continue;
+        for (int at = 0; at < 0x2C; ++at) {
+            if (Memory::Read8(kCharacterList + uint32_t(at)) != id) continue;
+            at += step;
+            if (at >= 0x2C) at -= 0x2C;
+            if (at < 0) at += 0x2C;
+            Write8(player, Memory::Read8(kCharacterList + uint32_t(at)));
+            Write8(player + 5, 0);
+            Write8(player + 6, 0);
+            break;
+        }
+    }
+}
+
 // Every channel's status as the SDK's PADRead would have it after those codes; the order is theirs.
 inline void Apply(PADStatus* statuses) {
-    static bool reported = false;
-    if (!reported && BranchTarget(0x801E6CD8u) != 0) {
-        reported = true;
-        std::fputs("[pad] a Gecko code hooks SI at 0x801E6CD8 (P+'s debug mode): this PADRead does not run it\n", stderr);
-    }
+    const bool switcher = Applied(0x801E6CD8u, kCharacterSwitcher);
     const bool debugStart = Applied(0x801E6D1Cu, kDebugStart);
     const bool hold = Applied(0x801E6D24u, kHoldStartToPause);
+    for (uint32_t chan = 0; chan < PAD_CHANMAX; ++chan) {
+        PADStatus& s = statuses[chan];
+        if (s.err != PAD_ERR_NONE) continue;
+        // The response SIGetResponse would have copied in, and 0x801E6CD8's code on its way.
+        const uint32_t hi = uint32_t(uint16_t(s.button | 0x0080u)) << 16 | uint32_t(uint8_t(s.stickX + 128)) << 8 |
+                            uint32_t(uint8_t(s.stickY + 128));
+        const uint32_t lo = uint32_t(uint8_t(s.substickX + 128)) << 24 | uint32_t(uint8_t(s.substickY + 128)) << 16 |
+                            uint32_t(s.triggerLeft) << 8 | uint32_t(s.triggerRight);
+        const uint32_t buffer = kInputBuffer + 8 * chan;
+        const uint32_t pressed = ~Memory::Read32(buffer) & hi;
+        if (Memory::Read32(buffer) != hi) Write32(buffer, hi);
+        if (Memory::Read32(buffer + 4) != lo) Write32(buffer + 4, lo);
+        if (switcher && (Memory::Read16(kDebugFlags) & 1) != 0 && (hi & 0x02000000u) != 0) {
+            const int step = (pressed & 0x00010000u) != 0 ? -1 : (pressed & 0x00020000u) != 0 ? 1 : 0;
+            if (step != 0) SwitchCharacter(chan, (hi & 0x01000000u) != 0 ? step * 10 : step);
+        }
+    }
     if (!debugStart && !hold) return;
     for (uint32_t chan = 0; chan < PAD_CHANMAX; ++chan) {
         PADStatus& s = statuses[chan];
         const bool connected = s.err == PAD_ERR_NONE;
         bool start = connected && (s.button & PAD_BUTTON_START) != 0;
-        if (debugStart && start && (Memory::Read16(kDebugFlags) & 1) == 0 && Memory::Read16(kStartFlag) != 0) {
-            BrawlDirtyMemory::Mark(kStartFlag, 2);
-            Memory::Write16(kStartFlag, 4);
+        if (debugStart && connected) {
+            if ((Memory::Read16(kDebugFlags) & 1) != 0) {
+                start = (s.button & (PAD_BUTTON_X | PAD_BUTTON_UP)) == (PAD_BUTTON_X | PAD_BUTTON_UP);
+                s.button = uint16_t(start ? s.button | PAD_BUTTON_START : s.button & ~PAD_BUTTON_START);
+            }
+            if (start && Memory::Read16(kStartFlag) != 0) {
+                BrawlDirtyMemory::Mark(kStartFlag, 2);
+                Memory::Write16(kStartFlag, 4);
+            }
         }
         if (!hold || Memory::Read32(kHoldTimers + 4) != 2) continue;
         const uint32_t timer = kHoldTimers + 8 * chan;
