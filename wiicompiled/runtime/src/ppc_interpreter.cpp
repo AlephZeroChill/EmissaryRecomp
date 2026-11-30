@@ -287,6 +287,9 @@ uint32_t ReadSpr(CpuContext* c, uint32_t spr, uint32_t pc, uint32_t w) {
     case 269: return PPC_Mftbu();
     case 912: case 913: case 914: case 915: case 916: case 917: case 918: case 919: return c->gqr[spr - 912];
     case 920: return c->hid2;
+    case 924: return 0x0D96E200u; // ECID_U (matches Dolphin so mods skip Wii-only USB Gecko EXI writes)
+    case 925: return 0x1840C00Du; // ECID_M
+    case 926: return 0x82BB08E8u; // ECID_L
     case 1008: return c->hid0;
     case 1009: return c->hid1;
     default:
