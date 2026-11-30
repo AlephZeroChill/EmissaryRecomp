@@ -748,6 +748,26 @@ static bool read_gamecube_raw(const aurora::input::GameController* controller, c
   if (!origin.taken) {
     origin.taken = true;
     origin.bytes = bytes;
+    // A stick held while the controller connects (a wireless controller that dropped out and came back, a loose
+    // cable) is not where it rests: taken as the origin, it left the stick pushed the other way until the next
+    // replug. No stick rests this far off, so such an axis rests at the centre, as Dolphin's adapter code has it
+    // (GCAdapter.cpp HeldSticksToRest, Brawl Online bug report #292). The triggers keep theirs: players with
+    // springless triggers hold one down while the controller connects on purpose.
+    constexpr int kHeldStickOffCentre = 32;
+    bool held = false;
+    for (const int axis :
+         {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY}) {
+      if (std::abs(origin.bytes[axis] - 128) > kHeldStickOffCentre) {
+        origin.bytes[axis] = 128;
+        held = true;
+      }
+    }
+    if (held) {
+      aurora::input::Log.warn("GameCube adapter: port {} controller connected while held (stick {},{} C-stick {},{}): "
+                              "those sticks rest at the centre",
+                              port + 1, bytes[SDL_GAMEPAD_AXIS_LEFTX], bytes[SDL_GAMEPAD_AXIS_LEFTY],
+                              bytes[SDL_GAMEPAD_AXIS_RIGHTX], bytes[SDL_GAMEPAD_AXIS_RIGHTY]);
+    }
   }
   status.stickX = sdk_clamp_s8(bytes[SDL_GAMEPAD_AXIS_LEFTX] - 128, origin.bytes[SDL_GAMEPAD_AXIS_LEFTX] - 128);
   status.stickY = sdk_clamp_s8(bytes[SDL_GAMEPAD_AXIS_LEFTY] - 128, origin.bytes[SDL_GAMEPAD_AXIS_LEFTY] - 128);

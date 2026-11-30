@@ -50,6 +50,7 @@ extern "C" void objc_msgSend();
 #include <dolphin/pad.h>
 
 void PAD_HLE_SampleLocalPads(FrameInput::GcPad* pads);
+void PAD_HLE_PumpHostEvents();  // hle/input/pad.cpp: SDL's keyboard and controllers as they are now
 extern std::atomic_bool g_auroraFrameActive;
 extern "C" void aurora_gx_present_last_display_copy();
 extern "C" void aurora_gx_sync();  // aurora.cpp: wait for Aurora's GX thread
@@ -327,6 +328,9 @@ void AudioReport(char* out, size_t size) {
 Pad LocalPad(int chan) {
     // A look (the core's read after a rollback): what the game would read now, changing nothing; while a test
     // script drives the pads, the latched read.
+    // SDL's events first, as the loop top's read does (FrameInput::Relatch): the keyboard's keys are as of the last
+    // pump, which here is that loop top's, before the rollback's re-runs: the early read this one replaces.
+    PAD_HLE_PumpHostEvents();
     FrameInput::GcPad pads[4]{};
     if (!FrameInput::PeekLocal(pads)) pads[chan & 3] = FrameInput::Get(uint32_t(chan & 3)).pad;
     const auto& p = pads[chan & 3];
