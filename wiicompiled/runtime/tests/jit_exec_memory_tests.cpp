@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -327,7 +328,8 @@ bool ThpDisabledBySystem() {
     return !read || std::strstr(text, "[never]") != nullptr;
 }
 
-// Linux: the default chunk starts on a 2 MiB boundary, is a whole number of huge pages, and is advised for huge pages.
+// Linux: the default chunk starts on a 2 MiB boundary and is a whole number of huge pages; it is advised for huge pages only with
+// BRAWL_JIT_HUGEPAGES=1 (THPeligible then).
 void TestArenaHugePages() {
     using JitExecMemory::Arena;
     Arena arena;
@@ -336,7 +338,8 @@ void TestArenaHugePages() {
     assert(reinterpret_cast<uintptr_t>(first) % Arena::kHugePageBytes == 0);
     assert(arena.BytesReserved() % Arena::kHugePageBytes == 0);
     first[0] = 1;
-    if (!ThpDisabledBySystem()) {
+    const char* advise = std::getenv("BRAWL_JIT_HUGEPAGES");
+    if (!ThpDisabledBySystem() && advise != nullptr && *advise == '1') {
         const int eligible = ThpEligible(first);
         assert(eligible == 1 || eligible == -1);
         (void)eligible;
@@ -358,6 +361,81 @@ void TestArenaHugePages() {
     huge[Arena::kHugePageBytes + 4095] = 3;
     arena.Reset();
     assert(arena.BytesReserved() == 0);
+}
+
+#endif
+
+#if defined(__x86_64__) && (defined(__linux__) || defined(_WIN32))
+// Linux x86-64 and Windows: code space is within a rel32 call of the executable's (Windows: the module's) functions (unless
+// BRAWL_JIT_FAR_MEMORY=1), and code there calls one that way.
+void TestNearExecutable() {
+    using namespace Xbyak::util;
+    const char* farMemory = std::getenv("BRAWL_JIT_FAR_MEMORY");
+    const bool wantNear = farMemory == nullptr || *farMemory == '\0' || *farMemory == '0';
+    const auto reaches = [](const void* from, const void* to) {
+        const int64_t d = reinterpret_cast<const uint8_t*>(to) - reinterpret_cast<const uint8_t*>(from);
+        return d > INT32_MIN + 64 && d < INT32_MAX - 64;
+    };
+    JitExecMemory::Arena arena;
+    for (int i = 0; i < 3; ++i) {
+        void* mem = arena.Allocate(JitExecMemory::Arena::kDefaultChunkBytes - 64, 16);
+        assert(mem);
+        assert(reaches(mem, reinterpret_cast<const void*>(&CalleeDouble)) == wantNear);
+        assert(JitExecMemory::InNearSpace(mem) == wantNear);
+        if (!wantNear) continue;
+        Xbyak::CodeGenerator code(64, mem);
+        code.push(rbx);
+        code.mov(Arg0().cvt32(), 20 + i);
+        code.call(reinterpret_cast<const void*>(&CalleeDouble));  // rel32
+        code.pop(rbx);
+        code.ret();
+        assert(code.getCode<int (*)()>()() == 41 + 2 * i);
+    }
+    JitExecMemory::Region r = JitExecMemory::Allocate(4096);
+    assert(r && reaches(r.base, reinterpret_cast<const void*>(&CalleeDouble)) == wantNear);
+    JitExecMemory::Free(r);
+    // freed near space is handed out again: many more allocations than the reservation has slots
+    for (int i = 0; i < 300; ++i) {
+        JitExecMemory::Region t = JitExecMemory::Allocate(3u << 20);
+        assert(t);
+        static_cast<uint8_t*>(t.base)[(3u << 20) - 1] = 1;
+        JitExecMemory::Free(t);
+    }
+}
+
+// Past the near reservation regions are mapped anywhere and their code still calls the executable's functions (through a
+// register); freed near space is handed out again afterwards.
+void TestNearFallback() {
+    using namespace Xbyak::util;
+    std::vector<JitExecMemory::Region> held;
+    JitExecMemory::Region farRegion;
+    for (int i = 0; i < 100 && !farRegion; ++i) {  // 400 MiB, more than the 256 MiB reservation
+        JitExecMemory::Region r = JitExecMemory::Allocate(4u << 20);
+        assert(r);
+        if (JitExecMemory::InNearSpace(r.base)) held.push_back(r);
+        else farRegion = r;
+    }
+    assert(farRegion);
+    const char* farMemory = std::getenv("BRAWL_JIT_FAR_MEMORY");
+    const bool wantNear = farMemory == nullptr || *farMemory == '\0' || *farMemory == '0';
+    assert(held.empty() != wantNear);
+    for (JitExecMemory::Region* r : {&farRegion, held.empty() ? &farRegion : &held.back()}) {
+        Xbyak::CodeGenerator code(64, r->base);
+        code.push(rbx);
+        if (kWin64) code.sub(rsp, 32);
+        code.mov(Arg0().cvt32(), 30);
+        code.mov(rax, reinterpret_cast<uint64_t>(&CalleeDouble));
+        code.call(rax);
+        if (kWin64) code.add(rsp, 32);
+        code.pop(rbx);
+        code.ret();
+        assert(code.getCode<int (*)()>()() == 61);
+    }
+    JitExecMemory::Free(farRegion);
+    for (const JitExecMemory::Region& r : held) JitExecMemory::Free(r);
+    JitExecMemory::Region again = JitExecMemory::Allocate(4096);
+    assert(again && JitExecMemory::InNearSpace(again.base) == wantNear);
+    JitExecMemory::Free(again);
 }
 #endif
 
@@ -391,6 +469,10 @@ int main() {
     TestArenaShrink();
 #if defined(__linux__)
     TestArenaHugePages();
+#endif
+#if defined(__x86_64__) && (defined(__linux__) || defined(_WIN32))
+    TestNearExecutable();
+    TestNearFallback();
 #endif
     TestThreads();
     std::puts("jit exec memory tests passed");
