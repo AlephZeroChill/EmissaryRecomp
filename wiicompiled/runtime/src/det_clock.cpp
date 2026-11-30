@@ -53,6 +53,10 @@ bool g_presentPacing = false;
 // TakeFrameDue: the last frame boundary's due time, until taken.
 bool g_frameDueValid = false;
 Clock::time_point g_frameDue{};
+// ScheduledRealTime: how late the frame that runs now started (its boundary's PaceTo returned that long after the
+// boundary was due; negative when a coming rollback's lead ended the wait early), until the next boundary.
+bool g_frameLateValid = false;
+Clock::duration g_frameLate{};
 LeadFn g_lead = nullptr;
 WaitHook g_waitHook = nullptr;
 PacingStats g_stats;
@@ -259,7 +263,11 @@ void PaceTo(uint64_t ticks, bool frameBoundary) {
         // (While the session waits for loads, the timeline is not paced: it keeps re-anchoring, so the frames after the
         // wait are paced from then and do not race to make up for it.)
         Anchor(now, ticks);
-        if (frameBoundary) g_frameDueValid = false;
+        if (frameBoundary) {
+            g_frameDueValid = false;
+            g_frameLate = Clock::duration::zero();  // the schedule starts here
+            g_frameLateValid = true;
+        }
         return;
     }
     const auto target = Due(ticks);
@@ -274,9 +282,14 @@ void PaceTo(uint64_t ticks, bool frameBoundary) {
             while (behind > worst && !g_maxBehindNs.compare_exchange_weak(worst, behind, std::memory_order_relaxed)) {
             }
         }
-        if (now - target > kMaxLag) {
+        const bool reanchor = now - target > kMaxLag;
+        if (reanchor) {
             Anchor(now, ticks);
             ++g_stats.reanchors;
+        }
+        if (frameBoundary) {
+            g_frameLate = reanchor ? Clock::duration::zero() : now - target;
+            g_frameLateValid = true;
         }
         return;
     }
@@ -284,7 +297,12 @@ void PaceTo(uint64_t ticks, bool frameBoundary) {
     // (The lead only at the frame's own pacing point, as Dolphin's paced sleep is the first throttle after a shown frame.)
     if (frameBoundary && g_presentPacing && g_lead != nullptr) PacedSleepUntil(target);
     else HookedSleepUntil(target);
-    g_pacingNanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - sleepStart).count();
+    const auto woke = Clock::now();
+    g_pacingNanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(woke - sleepStart).count();
+    if (frameBoundary) {
+        g_frameLate = woke - target;  // about 0; before it by the lead when a rollback is coming
+        g_frameLateValid = true;
+    }
 }
 
 uint64_t PacingNanoseconds() noexcept { return g_pacingNanoseconds; }
@@ -355,7 +373,17 @@ void SetLoadWait(bool waiting) noexcept {
 
 bool ScheduledRealTime(Clock::time_point* out) noexcept {
     if (!g_anchored || g_resimulating || g_loadWait) return false;
-    *out = Due(Now());
+    // The timeline stands still while guest code runs, so Due(Now()) stays at the frame's boundary for as long as the
+    // frame's own work takes: a read at the game's loop top, ~3 ms of other threads' work after the retrace, was
+    // always "3 ms behind schedule". The schedule a read stands on moves with real time from the boundary instead:
+    // a frame that started on time is on time all along, one that started late (or early, for a rollback) stays
+    // that much behind (ahead of) now, as Dolphin's emulated time goes on while its CPU thread runs the frame.
+    // BRAWL_READ_SCHEDULE=0: Due(Now()), as before (measurement).
+    static const bool moving = [] {
+        const char* env = std::getenv("BRAWL_READ_SCHEDULE");
+        return env == nullptr || env[0] != '0';
+    }();
+    *out = moving && g_frameLateValid ? Clock::now() - g_frameLate : Due(Now());
     return true;
 }
 
@@ -370,6 +398,10 @@ std::chrono::nanoseconds TakeMaxBehind() noexcept {
 }
 
 void SetWaitHook(WaitHook hook) noexcept { g_waitHook = hook; }
+
+void NapUntil(Clock::time_point until) noexcept { Nap(until); }
+
+void SleepUntilPrecise(Clock::time_point until) noexcept { SleepUntil(until); }
 
 void SetPresentPacing(bool on, LeadFn lead) noexcept {
     g_presentPacing = on;

@@ -39,6 +39,7 @@ void AdvancePacing(int64_t ns);
 void BeginBurst();
 void SetLoadWait(bool waiting);
 bool ScheduledHostTime(int64_t* steady_ns);
+void SleepUntilNs(int64_t steady_ns);  // the pacing's precise sleep (DetClock::SleepUntilPrecise)
 int64_t TakeMaxBehindNs();
 // The match's frame pacing on or off; `lead`: a pacing wait may end early by CorePacedSleepLeadNs().
 void SetPresentPacing(bool on, bool lead);
@@ -114,6 +115,14 @@ void CoreHostPadsRead(Pad* pads);
 int CoreSuggestChannel();
 int64_t CoreSuggestPeriodNs();
 void CoreSuggestSample(int chan, const Pad& pad, int64_t start_ns, int64_t end_ns);
+// The input sampler thread's (brawl_online_core.cpp): the port to look at now, or -1 (no match runs with a GameCube
+// port of this player's; needs no other player to take suggestions), and its look. The core keeps these as the
+// controller's past as well: a read of the game's that comes behind schedule takes the state of its due instant
+// from them (Gprb::Suggest::ThreadSample). False from CoreSuggestThread: a core without it (the game thread's looks
+// go on as before).
+bool CoreSuggestThread();
+int CoreSuggestThreadChannel();
+void CoreSuggestThreadSample(int chan, const Pad& pad, int64_t start_ns, int64_t end_ns);
 void CorePadThreadUpdated();                 // the pad thread's loop, after P+'s code (0x8002BA84)
 // A presented frame (its copy from `copy_ns` to `done_ns`, steady clock): the input trace's P line for the picture the
 // core tagged at the pass's loop top (PPR_GPRB_INPUT_TRACE; Dolphin's PresentStats writes it there).

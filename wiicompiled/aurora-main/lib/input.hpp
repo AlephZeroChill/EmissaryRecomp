@@ -49,6 +49,18 @@ struct GameController {
   bool m_hasRgbLed = false;
 };
 
+// The controller list and each controller's mapping, for a second thread that reads the pads (PADLockInput:
+// Brawl Online's input sampler). Recursive. Held by every function here that changes the list (a controller added,
+// removed, moved to another port) and by PADRead / PADPeek.
+void lock_controllers() noexcept;
+void unlock_controllers() noexcept;
+struct ControllersLock {
+  ControllersLock() noexcept { lock_controllers(); }
+  ~ControllersLock() { unlock_controllers(); }
+  ControllersLock(const ControllersLock&) = delete;
+  ControllersLock& operator=(const ControllersLock&) = delete;
+};
+
 GameController* get_controller_for_player(uint32_t player) noexcept;
 Sint32 get_instance_for_player(uint32_t player) noexcept;
 SDL_JoystickID add_controller(SDL_JoystickID which) noexcept;

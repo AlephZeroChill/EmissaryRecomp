@@ -128,6 +128,12 @@ u32 PADRead(PADStatus* status);
 // PADRead's statuses as it would make them now, changing nothing: the held-input suppression, the LEDs and the
 // next read's capture stay as they are (a look between the game's reads, Brawl Online's input suggestions).
 u32 PADPeek(PADStatus* status);
+// A thread other than the game's that reads the pads (Brawl Online's input sampler) holds this around its whole look:
+// PADPeek and whatever it takes from the PADGet... functions after it (they hand out pointers into the controller
+// list). The list's own changes (a controller plugged in or out, moved to another port) and PADRead / PADPeek take it
+// themselves. Recursive.
+void PADLockInput(void);
+void PADUnlockInput(void);
 BOOL PADReset(u32 mask);
 BOOL PADRecalibrate(u32 mask);
 void PADClamp(PADStatus* status);

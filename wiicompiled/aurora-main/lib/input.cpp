@@ -12,6 +12,7 @@
 #include <absl/container/flat_hash_map.h>
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -20,6 +21,9 @@ using namespace std::string_view_literals;
 namespace aurora::input {
 Module Log("aurora::input");
 absl::flat_hash_map<Uint32, GameController> g_GameControllers;
+static std::recursive_mutex g_controllersMutex;
+void lock_controllers() noexcept { g_controllersMutex.lock(); }
+void unlock_controllers() noexcept { g_controllersMutex.unlock(); }
 
 namespace {
 constexpr uint32_t kPortPreferencesMagic = SBIG('CPRT');
@@ -385,6 +389,7 @@ Sint32 get_instance_for_player(uint32_t player) noexcept {
 }
 
 SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
+  const ControllersLock lock;
   if (g_GameControllers.contains(which)) {
     return which;
   }
@@ -444,6 +449,7 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
 }
 
 bool refresh_controller(SDL_JoystickID instance) noexcept {
+  const ControllersLock lock;
   const auto it = g_GameControllers.find(instance);
   if (it == g_GameControllers.end()) {
     return false;
@@ -457,6 +463,7 @@ bool refresh_controller(SDL_JoystickID instance) noexcept {
 }
 
 void remove_controller(Uint32 instance) noexcept {
+  const ControllersLock lock;
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
     SDL_CloseGamepad(it->second.m_controller);
     g_GameControllers.erase(it);
@@ -480,6 +487,7 @@ int32_t player_index(Uint32 instance) noexcept {
 }
 
 void set_player_index(Uint32 instance, Sint32 index) noexcept {
+  const ControllersLock lock;
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
     SDL_SetGamepadPlayerIndex(it->second.m_controller, index);
     it->second.m_playerIndex = index;

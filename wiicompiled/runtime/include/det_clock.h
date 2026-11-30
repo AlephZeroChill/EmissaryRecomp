@@ -59,8 +59,11 @@ void AdvanceSchedule(std::chrono::nanoseconds amount) noexcept;
 void BeginRollbackBurst() noexcept;
 // While waiting at the loop top for the game's loads: no pacing; paced from the present again after.
 void SetLoadWait(bool waiting) noexcept;
-// The real time the timeline's current instant is due at; false while it is not paced (no anchor yet, a re-run, a
-// load wait).
+// The real time the current instant of the frame that runs is due at: now, less how late the frame's boundary came
+// (a frame that started late stays that late while its code runs; one woken early for a rollback is ahead by the
+// lead). What Brawl Online's controller reads stand for (Gprb::ReadHostPad: a read behind schedule takes the
+// controller as it was at its due instant, the read after a rollback waits for it). False while the timeline is not
+// paced (no anchor yet, a re-run, a load wait).
 bool ScheduledRealTime(std::chrono::steady_clock::time_point* out) noexcept;
 // How far behind its schedule the pacing was at worst since the last call.
 std::chrono::nanoseconds TakeMaxBehind() noexcept;
@@ -81,6 +84,14 @@ bool LiveFrame() noexcept;
 // nullptr: none. Guest thread.
 using WaitHook = bool (*)();
 void SetWaitHook(WaitHook hook) noexcept;
+// Sleeps until `until` as the waits' slices do: to about a tenth of a millisecond where the system has
+// high-resolution timers, without a spin. Any thread (Brawl Online's input sampler).
+void NapUntil(std::chrono::steady_clock::time_point until) noexcept;
+// Sleeps until `until` as the pacing's own waits end: to within microseconds on Windows and macOS (a timer, then a
+// short spin). Brawl Online's read of the controller after a rollback waits for its due time with it: with the
+// standard library's sleep (whole milliseconds on Windows) that read came up to a millisecond or two late, at a
+// different point of the field than the frames without a rollback read theirs.
+void SleepUntilPrecise(std::chrono::steady_clock::time_point until) noexcept;
 // Pacing counters since the start, for the session's logs: re-anchors after falling too far behind, schedule advances.
 struct PacingStats {
     uint64_t reanchors = 0;

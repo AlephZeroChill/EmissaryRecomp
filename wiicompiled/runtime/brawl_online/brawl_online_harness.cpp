@@ -87,6 +87,15 @@ struct Port {
     bool script_timed = false;
     std::chrono::steady_clock::time_point script_t0{};
     std::optional<B::Pad> gap;
+    // pad_counter (Dolphin's Harness::PadCounter): the buttons count periods of `rate` Hz of the host clock since t0
+    // (buttons[i] is bit i), worked out at every read and look: a controller with no timing jitter of its own, so the
+    // frames' inputs show when each was sampled. Until pad_set or pad_clear.
+    struct Counter {
+        std::chrono::steady_clock::time_point t0{};
+        double rate = 0;
+        std::vector<uint16_t> buttons;
+    };
+    std::optional<Counter> counter;
 };
 std::array<Port, 4> s_ports;
 
@@ -113,6 +122,15 @@ B::Pad PortPad(int port, uint64_t poll, std::chrono::steady_clock::time_point no
     B::Pad pad{};
     pad.connected = port == 0;
     if (p.set) pad = *p.set;
+    if (p.counter) {
+        const double periods = std::chrono::duration<double>(now - p.counter->t0).count() * p.counter->rate;
+        const uint64_t n = periods > 0 ? uint64_t(periods) : 0;
+        pad = {};
+        pad.connected = true;
+        for (size_t i = 0; i < p.counter->buttons.size(); ++i)
+            if ((n >> i) & 1) pad.button |= p.counter->buttons[i];
+        return pad;
+    }
     if (p.script.empty()) return pad;
     if (p.script_timed) {
         const double pos = std::chrono::duration<double, std::micro>(now - p.script_t0) / kField;
@@ -413,6 +431,21 @@ Object Dispatch(const std::string& cmd, const Object& a) {
     if (cmd == "pad_set") {
         std::lock_guard lock(s_mutex);
         s_ports[PortOf(a)].set = ParsePad(a);
+        s_ports[PortOf(a)].counter.reset();
+        return {};
+    }
+    if (cmd == "pad_counter") {
+        Port::Counter counter;
+        for (const auto& x : a.at("buttons").get<picojson::array>()) counter.buttons.push_back(ButtonMask(x.get<std::string>()));
+        const picojson::value* rate = Find(a, "rate");
+        counter.rate = rate && rate->is<double>() ? rate->get<double>() : 60000.0 / 1001.0;
+        if (counter.buttons.empty() || counter.buttons.size() > 16 || !(counter.rate > 0)) throw Error("pad_counter: 1-16 buttons and a rate");
+        std::lock_guard lock(s_mutex);
+        auto& p = s_ports[PortOf(a)];
+        counter.t0 = std::chrono::steady_clock::now();
+        p.counter = std::move(counter);
+        p.set.reset();
+        p.script.clear();
         return {};
     }
     if (cmd == "pad_clear") {
@@ -420,6 +453,7 @@ Object Dispatch(const std::string& cmd, const Object& a) {
         auto& p = s_ports[PortOf(a)];
         p.set.reset();
         p.script.clear();
+        p.counter.reset();
         return {};
     }
     if (cmd == "pad_script") {

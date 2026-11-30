@@ -832,6 +832,7 @@ static void apply_unblock_suppression(PADStatus& status, const u32 port, const b
 
 // PADRead (peek false) and PADPeek (true: the same statuses, no state changed).
 static u32 read_pads(PADStatus* status, const bool peek) {
+  const aurora::input::ControllersLock lock;
   if (!g_keyboardBindingsLoaded) {
     g_keyboardBindingsLoaded = true;
     load_keyboard_bindings();
@@ -1136,6 +1137,8 @@ static u32 read_pads(PADStatus* status, const bool peek) {
 
 u32 PADRead(PADStatus* status) { return read_pads(status, false); }
 u32 PADPeek(PADStatus* status) { return read_pads(status, true); }
+void PADLockInput() { aurora::input::lock_controllers(); }
+void PADUnlockInput() { aurora::input::unlock_controllers(); }
 
 void PADControlMotor(const u32 chan, const u32 cmd) {
   const auto controller = aurora::input::get_controller_for_player(chan);

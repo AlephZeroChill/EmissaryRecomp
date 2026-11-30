@@ -160,7 +160,9 @@ public:
         if (!B::ScheduledHostTime(&ns)) return std::nullopt;
         return TimePoint(std::chrono::duration_cast<DT>(std::chrono::nanoseconds(ns)));
     }
-    void SleepUntil(TimePoint t) override { std::this_thread::sleep_until(t); }
+    void SleepUntil(TimePoint t) override {
+        B::SleepUntilNs(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+    }
     // The lead (the core's PacedSleepLead), asked by the pacing's waits.
     PacedSleepLead lead = nullptr;
     bool present_pacing = false;
@@ -455,6 +457,18 @@ void CoreSuggestSample(int chan, const Pad& pad, int64_t start_ns, int64_t end_n
     const auto at = [](int64_t ns) { return Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(ns))); };
     Gprb::Suggest::Sample(chan, ToStatus(pad), at(start_ns), at(end_ns));
 }
+#ifdef GPRB_SUGGEST_ENGINE_THREAD  // a core before it has none
+bool CoreSuggestThread() { return true; }
+int CoreSuggestThreadChannel() { return Gprb::Suggest::ThreadSampleChannel(); }
+void CoreSuggestThreadSample(int chan, const Pad& pad, int64_t start_ns, int64_t end_ns) {
+    const auto at = [](int64_t ns) { return Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(ns))); };
+    Gprb::Suggest::ThreadSample(chan, ToStatus(pad), at(start_ns), at(end_ns));
+}
+#else
+bool CoreSuggestThread() { return false; }
+int CoreSuggestThreadChannel() { return -1; }
+void CoreSuggestThreadSample(int, const Pad&, int64_t, int64_t) {}
+#endif
 void CorePadThreadUpdated() { Gprb::PadsOnPadThreadUpdated(Core::System::GetInstance()); }
 void CoreTracePresent(int64_t copy_ns, int64_t done_ns) {
     auto& tag = Rollback::PresentStats::g_displayed_tag;

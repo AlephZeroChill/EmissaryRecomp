@@ -240,6 +240,10 @@ bool ScheduledHostTime(int64_t* steady_ns) {
     *steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(due.time_since_epoch()).count();
     return true;
 }
+void SleepUntilNs(int64_t steady_ns) {
+    DetClock::SleepUntilPrecise(std::chrono::steady_clock::time_point(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(steady_ns))));
+}
 int64_t TakeMaxBehindNs() { return DetClock::TakeMaxBehind().count(); }
 
 namespace {
@@ -452,6 +456,11 @@ bool Enabled() {
     return on;
 }
 
+namespace {
+void StartInputSampler();  // the input sampler thread, below
+void StopInputSampler();
+}  // namespace
+
 void Start() {
     if (!Enabled()) return;
     // An exception nothing catches (the snapshot store's own checks among them) says what it was.
@@ -474,10 +483,13 @@ void Start() {
     GuestCodePatch::InterpretForHooks(0x801BC684u, "Brawl Online's sound hooks: BasicSound::Stop");
     const char* comm = std::getenv("BRAWL_ONLINE_REPLAY_COMM");
     B::CoreStart(std::getenv("BRAWL_ONLINE_CORE"), comm ? comm : "");
+    StartInputSampler();
 }
 
 void Shutdown() {
-    if (Enabled()) B::CoreShutdown();
+    if (!Enabled()) return;
+    StopInputSampler();
+    B::CoreShutdown();
 }
 
 void RunLoop(CpuContext* ctx, Pass pass) {
@@ -626,8 +638,92 @@ void TracePresent(std::chrono::steady_clock::time_point copy, std::chrono::stead
     };
     B::CoreTracePresent(ns(copy), ns(done));
 }
+namespace {
+// The input sampler: a thread that looks at the local controllers about 1,000 times a second while a match runs, as
+// Dolphin's sampler thread does for a controller mapped there. The game's thread looks only while it waits
+// (SampleForSuggestions), so nothing was seen while a frame or a rollback's re-run ran. That is when a read comes
+// behind schedule, and such a read took the controller as it was by then: frames late after a rollback sampled it
+// at uneven instants (a button held a frame more or less), and the frames catching up after a hitch all read the
+// same state, so a press made and released in the hitch never reached the game. With the thread's looks the core
+// has the controller's past (Gprb::Suggest::ThreadSample), and a late read takes the state of its due instant, as
+// Dolphin does from the adapter's or its sampler's history (brawlonline.net GitHub #53, bug reports #70 and #399).
+// A look is the game's own read made as a peek (FrameInput::PeekLocal), under aurora's controller lock.
+// BRAWL_INPUT_THREAD=0: no thread (the game thread's looks, as before); =1: the thread where it is off by default.
+std::thread s_inputSampler;
+std::atomic<bool> s_inputSamplerRun{false};
+std::atomic<bool> s_inputSamplerLooks{false};  // its last look was used: the game thread's are not needed
+
+void InputSamplerLoop() {
+    using Clock = std::chrono::steady_clock;
+    const auto period = std::chrono::nanoseconds(B::CoreSuggestPeriodNs());
+    const auto ns = [](Clock::time_point t) {
+        return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+    };
+    auto next = Clock::now();
+    Clock::time_point earliest{};
+    while (s_inputSamplerRun.load(std::memory_order_relaxed)) {
+        next += period;
+        DetClock::NapUntil(std::max(next, earliest));  // a millisecond's sleep without a spin
+        const auto start = Clock::now();
+        // Times that passed meanwhile (a long look, a suspended process) are skipped, not looked at in a burst.
+        if (start - next >= period) next += period * ((start - next) / period);
+        const int chan = B::CoreSuggestThreadChannel();
+        FrameInput::GcPad pads[4]{};
+        bool looked = false;
+        if (chan >= 0 && chan < 4) {
+            PADLockInput();
+            looked = FrameInput::PeekLocal(pads);
+            PADUnlockInput();
+        }
+        if (!looked) {
+            // No match with a GameCube port of this player's, or a test script drives the pads.
+            s_inputSamplerLooks.store(false, std::memory_order_relaxed);
+            next = start + std::chrono::milliseconds(50);
+            continue;
+        }
+        const auto end = Clock::now();
+        s_inputSamplerLooks.store(true, std::memory_order_relaxed);
+        const FrameInput::GcPad& g = pads[chan];
+        B::CoreSuggestThreadSample(
+            chan, {g.connected, g.button, g.stickX, g.stickY, g.substickX, g.substickY, g.triggerL, g.triggerR},
+            ns(start), ns(end));
+        // The controllers are the game thread's too (aurora's lock, SDL's, Dolphin's devices): at most a quarter of
+        // the time here, as Dolphin's sampler.
+        earliest = end + 3 * (end - start);
+    }
+    s_inputSamplerLooks.store(false, std::memory_order_relaxed);
+}
+
+void StartInputSampler() {
+    // On by default on Windows, where it was tested (SDL's XInput and HIDAPI devices, the adapter through libusb,
+    // Dolphin's own devices). macOS and Linux: BRAWL_INPUT_THREAD=1 (SDL's joystick updates from a second thread
+    // are untried there: macOS's IOKit devices are read on the run loop of the thread that opened them).
+#if defined(_WIN32)
+    constexpr bool kDefault = true;
+#else
+    constexpr bool kDefault = false;
+#endif
+    const char* env = std::getenv("BRAWL_INPUT_THREAD");
+    const bool wanted = env != nullptr && env[0] != '\0' ? env[0] != '0' : kDefault;
+    if (!wanted || !B::CoreSuggestThread()) {
+        std::fprintf(stderr, "[brawl-online] input sampler thread: off\n");
+        return;
+    }
+    s_inputSamplerRun.store(true);
+    s_inputSampler = std::thread(InputSamplerLoop);
+    std::fprintf(stderr, "[brawl-online] input sampler thread: on\n");
+}
+
+void StopInputSampler() {
+    s_inputSamplerRun.store(false);
+    if (s_inputSampler.joinable()) s_inputSampler.join();
+}
+}  // namespace
+
 bool SampleForSuggestions() {
     if (!Enabled()) return false;
+    // The input sampler thread looks all the time: this thread's waits need no slices for it.
+    if (s_inputSamplerLooks.load(std::memory_order_relaxed)) return false;
     const int chan = B::CoreSuggestChannel();
     if (chan < 0 || chan >= 4) return false;
     // About once a period (PPR_GPRB_SUGGEST_SAMPLE_HZ, 1000 by default), however the waits come.
