@@ -143,6 +143,14 @@ enum : uint8_t { kVariantUnchecked = 0, kVariantMatches = 1, kVariantDiffers = 2
 std::unique_ptr<std::atomic<uint8_t>[]> g_variantState;
 std::unique_ptr<std::atomic<uint8_t>[]> g_variantLogged;                  // bit 0: logged matching, bit 1: differing
 std::unordered_map<uint32_t, std::vector<uint32_t>> g_variantsByPage;  // page -> variants with a word there
+// Per page, the byte spans [lo, hi) of each variant's guard words there: a compare of the page dirties only the variants
+// whose words changed (ComparePageLocked, CompareWordPairLocked), so data beside a hook body (a plugin's variables)
+// changing every frame neither re-checks every variant on its page nor empties every thread's variant caches.
+struct VariantSpan {
+    uint16_t lo, hi;
+    uint32_t variant;
+};
+std::unordered_map<uint32_t, std::vector<VariantSpan>> g_variantSpansByPage;
 std::vector<std::pair<uint32_t, uint32_t>> g_variantSlots;              // open-addressed: (address, first variant + 1)
 uint32_t g_variantSlotMask = 0;
 bool g_variantsEnabled = false;
@@ -194,11 +202,14 @@ void InitVariants() {
             for (uint32_t page = start & ~(kPage - 1); page < start + words * 4; page += kPage) {
                 auto& list = g_variantsByPage[page];
                 if (list.empty() || list.back() != v) list.push_back(v);
+                const uint32_t lo = std::max(start, page) - page, hi = std::min(start + words * 4, page + kPage) - page;
+                g_variantSpansByPage[page].push_back({static_cast<uint16_t>(lo), static_cast<uint16_t>(hi), v});
             }
         }
     }
     RT_LOGF(RT_TAG_MOD, "[mods] %u code variant(s): patched functions whose code matches one run it translated\n",
             count);
+    BumpVariantCallEpoch();  // answers cached before (ContinuationAt's, all null) are stale now
 }
 
 // The memory outside translated code that variants were translated from (a code list's hook bodies, a plugin
@@ -247,6 +258,24 @@ void DirtyVariantsOnPageLocked(uint32_t page) {
     BumpVariantCallEpoch();
 }
 
+// The variants on a compared page whose guard words cover the changed word at `offset` set back to unchecked; whether
+// there was one (the caller then bumps the variant call epoch once).
+bool DirtyVariantsAtLocked(const std::vector<VariantSpan>& spans, uint32_t offset) {
+    bool any = false;
+    for (const VariantSpan& span : spans) {
+        if (offset < span.lo || offset >= span.hi) continue;
+        g_variantState[span.variant].store(kVariantUnchecked, std::memory_order_release);
+        any = true;
+    }
+    return any;
+}
+
+const std::vector<VariantSpan>* VariantSpansLocked(uint32_t page) {
+    if (!g_variantsEnabled) return nullptr;
+    const auto found = g_variantSpansByPage.find(page);
+    return found == g_variantSpansByPage.end() ? nullptr : &found->second;
+}
+
 bool VariantMatchesLocked(uint32_t v) {
     const MkwCodeVariant& variant = g_mkwCodeVariants[v];
     for (uint32_t g = variant.firstGuard; g < variant.firstGuard + variant.guardCount; ++g) {
@@ -260,8 +289,33 @@ bool VariantMatchesLocked(uint32_t v) {
     return true;
 }
 
-// The variant to run for a patched call of `address`: one whose words guest memory holds, else null.
-void (*MatchingVariant(uint32_t address))(CpuContext*) {
+// Whether what the last compare saw on the variant's pages (g_seen, else the pristine copy it starts from) is what guest
+// memory holds at every guard word now. Only then may a match be kept: a compare dirties a variant only for a word that
+// differs from what it last saw (DirtyVariantsAtLocked), so a word written but not compared yet when the variant was
+// checked, then written back before the next compare, would otherwise go unnoticed with the variant left matching.
+bool SeenAgreesLocked(uint32_t v) {
+    const MkwCodeVariant& variant = g_mkwCodeVariants[v];
+    for (uint32_t g = variant.firstGuard; g < variant.firstGuard + variant.guardCount; ++g) {
+        const uint32_t start = g_mkwCodeVariantGuards[g * 3], end = start + g_mkwCodeVariantGuards[g * 3 + 1] * 4;
+        for (uint32_t page = start & ~(kPage - 1); page < end; page += kPage) {
+            const uint8_t* seen = nullptr;
+            if (const auto found = g_seen.find(page); found != g_seen.end() && found->second) {
+                seen = found->second->data();
+            } else if (const auto pristine = g_pristine.find(page); pristine != g_pristine.end() && pristine->second) {
+                seen = pristine->second->data();
+            } else {
+                continue;  // never compared: no compare can dirty the variant for this page either way
+            }
+            const uint32_t lo = std::max(start, page) - page, hi = std::min(end, page + kPage) - page;
+            if (std::memcmp(Memory::GetPointer(page + lo, hi - lo), seen + lo, hi - lo) != 0) return false;
+        }
+    }
+    return true;
+}
+
+// The variant to run for a patched call of `address`: one whose words guest memory holds, else null. *cacheable (when
+// given) is cleared when the answer holds for this call only (SeenAgreesLocked), so no cache may keep it.
+void (*MatchingVariant(uint32_t address, bool* cacheable = nullptr))(CpuContext*) {
     if (!g_variantsEnabled) return nullptr;
     uint32_t first = 0;
     for (uint32_t slot = VariantSlot(address) & g_variantSlotMask;; slot = (slot + 1) & g_variantSlotMask) {
@@ -281,6 +335,11 @@ void (*MatchingVariant(uint32_t address))(CpuContext*) {
                 state = VariantMatchesLocked(v) ? kVariantMatches : kVariantDiffers;
                 Bump(g_stats.checks);
                 if (state == kVariantDiffers) Bump(g_stats.checkFailures);
+                if (state == kVariantMatches && !SeenAgreesLocked(v)) {
+                    // runs this once, as memory holds its words now, and stays unchecked until a compare catches up
+                    if (cacheable != nullptr) *cacheable = false;
+                    return g_mkwCodeVariants[v].entry;
+                }
                 g_variantState[v].store(state, std::memory_order_release);
                 const uint8_t bit = state == kVariantMatches ? 1 : 2;
                 if ((g_variantLogged[v].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
@@ -672,10 +731,12 @@ void ComparePageLocked(uint32_t page) {
     const uint8_t* now = Memory::GetPointer(page, kPage);
     if (std::memcmp(now + spanStart, seen + spanStart, spanEnd - spanStart) == 0) return;
     Bump(g_stats.pagesChanged);
-    DirtyVariantsOnPageLocked(page);
+    const std::vector<VariantSpan>* const spans = VariantSpansLocked(page);
+    bool variantsDirtied = false;
     const auto handleWord = [&](uint32_t offset) {
         if (std::memcmp(now + offset, seen + offset, 4) == 0) return;
         std::memcpy(seen + offset, now + offset, 4);
+        if (spans != nullptr && DirtyVariantsAtLocked(*spans, offset)) variantsDirtied = true;
         if (std::memcmp(now + offset, was + offset, 4) == 0) return;
         const uint32_t address = page + offset;
         if (!IsGuardedLocked(address)) return;
@@ -709,6 +770,7 @@ void ComparePageLocked(uint32_t page) {
         handleWord(offset + 4);
     }
     for (; offset < spanEnd; offset += 4) handleWord(offset);
+    if (variantsDirtied) BumpVariantCallEpoch();
 }
 
 // Fast single-span compare for lean-memory NoteWrite: checks only the 8 bytes [wordAddr, wordAddr + 8) instead of
@@ -760,7 +822,17 @@ void CompareWordPairLocked(uint32_t wordAddr) {
     const uint8_t* now = Memory::GetPointer(page, kPage);
     if (std::memcmp(now + off, seen + off, 8) == 0) return;
     Bump(g_stats.pagesChanged);
-    DirtyVariantsOnPageLocked(page);
+    // the variants whose words changed (the epoch bumped before the words' other handling, which may return early)
+    if (const std::vector<VariantSpan>* const spans = VariantSpansLocked(page)) {
+        bool dirtied = false;
+        for (uint32_t delta = 0; delta < 8; delta += 4) {
+            const uint32_t offset = off + delta;
+            if (offset >= spanStart && offset < spanEnd && std::memcmp(now + offset, seen + offset, 4) != 0 &&
+                DirtyVariantsAtLocked(*spans, offset))
+                dirtied = true;
+        }
+        if (dirtied) BumpVariantCallEpoch();
+    }
     static const bool logWords = std::getenv("BRAWL_PATCH_LOG") != nullptr;
     for (uint32_t delta = 0; delta < 8; delta += 4) {
         const uint32_t offset = off + delta;
@@ -1103,7 +1175,29 @@ void ClearRedirect(uint32_t homeStart) {
     NotePatchedCallsChanged();
 }
 
-void (*ContinuationAt(uint32_t address))(CpuContext*) { return MatchingVariant(address); }
+namespace {
+// ContinuationAt's answers per thread, valid while the variant call epoch is the one read before the lookup (every change
+// of a variant's state but its own check bumps it after the change, as for t_variantCallCache). A table of its own: that
+// one's hits skip the redirect test, which ContinuationAt never makes. Null answers are kept too: an indirect jump into a
+// mod's code asks on every execution (RunCodeVariantAt), whether or not a variant matches there.
+struct ContinuationCacheSlot {
+    uint32_t address;
+    uint32_t epoch;  // 0: empty (the epoch is never 0)
+    void (*entry)(CpuContext*);
+};
+constexpr uint32_t kContinuationCacheSlots = 256;
+thread_local ContinuationCacheSlot t_continuationCache[kContinuationCacheSlots];
+}  // namespace
+
+void (*ContinuationAt(uint32_t address))(CpuContext*) {
+    ContinuationCacheSlot& slot = t_continuationCache[(address >> 2) & (kContinuationCacheSlots - 1)];
+    const uint32_t epoch = g_variantCallEpoch.load(std::memory_order_acquire);
+    if (__builtin_expect(slot.address == address && slot.epoch == epoch, 1)) return slot.entry;
+    bool cacheable = true;
+    const auto entry = MatchingVariant(address, &cacheable);
+    if (cacheable) slot = {address, epoch, entry};
+    return entry;
+}
 
 void ModuleLinkedInPlace(uint32_t start, uint32_t end) {
     if (!g_variantsEnabled || end <= start) return;
@@ -1137,9 +1231,10 @@ MKW_PPC_NO_INLINE void RunPatchedWithVariantsSlow(CpuContext* ctx, uint32_t addr
     }
     // A function patched exactly as the build saw the mod patch it runs that translation (code variants).
     if (!redirected) {
-        if (const auto variant = MatchingVariant(address)) {
+        bool cacheable = true;
+        if (const auto variant = MatchingVariant(address, &cacheable)) {
             // Under the epoch read before the lookup: a change racing it leaves the slot stale, never wrong.
-            cached = {address, epoch, variant};
+            if (cacheable) cached = {address, epoch, variant};
             Bump(g_stats.variantCalls);
             variant(ctx);
             if (__builtin_expect(SyncNeeded(), 0)) Sync();
