@@ -782,9 +782,15 @@ namespace {
 // and a minidump beside the user folder's logs, for lldb -c.
 LONG CALLBACK LastChanceHandler(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
-    if (code == 0x406D1388 || code == 0x40010006 || code == 0x4001000A || code == DBG_PRINTEXCEPTION_C ||
-        code == 0xE06D7363 || code == 0x20474343 || (code & 0xF0000000) == 0x40000000)
-        return EXCEPTION_CONTINUE_SEARCH;  // thread names, debug prints, C++ throws (MSVC's, libgcc's "GCC "): not crashes
+    // Only the system's own error codes (0xCxxxxxxx: access violation, illegal instruction, divide by zero, stack
+    // overflow, heap corruption ...) and a breakpoint or misaligned access are crashes. The rest are raised to be
+    // caught: thread names, debug prints (0x4xxxxxxx), C++ throws (MSVC's 0xE06D7363, libgcc's "GCC "), and COM/RPC
+    // errors, which Windows' RPC runtime raises on its own threads and catches itself (0x80010108
+    // RPC_E_DISCONNECTED, 0x800706BA, 0x6BA RPC_S_SERVER_UNAVAILABLE). Brawl Online bug report #401: a COM object
+    // going away logged as a crash four times a run, and each minidump written in-process froze the game for
+    // 120-200 ms.
+    if ((code & 0xF0000000) != 0xC0000000 && code != EXCEPTION_BREAKPOINT && code != EXCEPTION_DATATYPE_MISALIGNMENT)
+        return EXCEPTION_CONTINUE_SEARCH;
     static std::atomic<int> once{0};
     if (once.fetch_add(1) > 3) return EXCEPTION_CONTINUE_SEARCH;
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
