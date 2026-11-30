@@ -618,6 +618,650 @@ static bool D3D12_Submit(
     SDL_LockMutex(renderer->submitLock);
     D3D12_INTERNAL_WiiTestRemoveDevice(renderer);
 ]==])
+
+  # Windows: controller detection on a thread of its own. A device plugged in or out (any device interface: the
+  # HIDAPI discovery window listens to all of them) made SDL_UpdateJoysticks, which the event pump runs, list every
+  # HID and USB device (HIDAPI's hid and libusb backends) and every DirectInput game controller on the pumping thread
+  # with the joysticks locked: 150-400 ms each time, two or three times per plug (DirectInput's EnumDevices most of
+  # it, libusb's USB scan ~40 ms), and much longer while Windows installs a device. In the game that thread is the
+  # game's (EmissaryRecomp froze 22-24 s while a controller was plugged in and out, hang watch stacks in SDL3 ->
+  # SETUPAPI -> cfgmgr32 and DINPUT8 -> hid.dll). Now, after the first (synchronous) detection, the lists are made on
+  # an enumeration thread, and SDL_UpdateJoysticks applies the newest finished pair: HIDAPI's list first, then
+  # DirectInput's, in the same update, as before. XInput's slots are still read in the update. The thread keeps a
+  # DirectInput object of its own. SDL_JOYSTICK_ENUM_THREAD=0 (hint or environment) keeps the old behaviour.
+  set(_jc "${sdl_source_dir}/src/joystick/SDL_joystick_c.h")
+  _aurora_sdl3_replace("${_jc}" "Windows: controller detection thread (declarations)"
+[==[extern void SDL_FreeVIDPIDList(SDL_vidpid_list *list);
+]==]
+[==[extern void SDL_FreeVIDPIDList(SDL_vidpid_list *list);
+
+/* WiiCompiled: Windows controller detection on a thread of its own (SDL_windowsjoystick.c,
+   AuroraSDL3Patches.cmake). */
+#if defined(SDL_PLATFORM_WIN32) && defined(SDL_JOYSTICK_DINPUT) && defined(SDL_JOYSTICK_HIDAPI)
+#define SDL_JOYSTICK_ENUM_THREAD 1
+struct SDL_hid_device_info;
+typedef struct SDL_DINPUT_Found SDL_DINPUT_Found;
+extern bool SDL_JoystickEnumAsync(void);
+extern void SDL_JoystickEnumRequest(void);
+extern void SDL_JoystickEnumBeginUpdate(void);
+extern void SDL_JoystickEnumEndUpdate(void);
+extern bool SDL_JoystickEnumTakeHID(struct SDL_hid_device_info **devs);
+extern bool SDL_JoystickEnumTakeDInput(const SDL_DINPUT_Found **found, int *count, bool *ok);
+extern void SDL_JoystickEnumQuit(void);
+#endif
+]==])
+
+  set(_joy "${sdl_source_dir}/src/joystick/SDL_joystick.c")
+  _aurora_sdl3_replace("${_joy}" "Windows: controller detection thread (update)"
+[==[       dangling hardware data from removed devices can be free'd
+     */
+    for (i = 0; i < SDL_arraysize(SDL_joystick_drivers); ++i) {
+        SDL_joystick_drivers[i]->Detect();
+    }
+]==]
+[==[       dangling hardware data from removed devices can be free'd
+     */
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+    SDL_JoystickEnumBeginUpdate(); /* WiiCompiled: the newest lists from the enumeration thread */
+#endif
+    for (i = 0; i < SDL_arraysize(SDL_joystick_drivers); ++i) {
+        SDL_joystick_drivers[i]->Detect();
+    }
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+    SDL_JoystickEnumEndUpdate();
+#endif
+]==])
+  _aurora_sdl3_replace("${_joy}" "Windows: controller detection thread (quit)"
+[==[    // Quit drivers in reverse order to avoid breaking dependencies between drivers
+]==]
+[==[#ifdef SDL_JOYSTICK_ENUM_THREAD
+    SDL_JoystickEnumQuit(); /* WiiCompiled: before the drivers it enumerates for */
+#endif
+
+    // Quit drivers in reverse order to avoid breaking dependencies between drivers
+]==])
+
+  set(_hj "${sdl_source_dir}/src/joystick/hidapi/SDL_hidapijoystick.c")
+  _aurora_sdl3_replace("${_hj}" "Windows: controller detection thread (HIDAPI list)"
+[==[    // Prepare the existing device list
+    for (device = SDL_HIDAPI_devices; device; device = device->next) {
+        if (device->children) {
+            continue;
+        }
+        device->seen = false;
+    }
+
+    // Enumerate the devices
+    if (SDL_HIDAPI_numdrivers > 0) {
+        devs = SDL_hid_enumerate(0, 0);
+]==]
+[==[#ifdef SDL_JOYSTICK_ENUM_THREAD
+    /* WiiCompiled: once the enumeration thread runs, the list is the one it made (AuroraSDL3Patches.cmake); in an
+       update without a new one the devices stay as they are. */
+    struct SDL_hid_device_info *enum_devs = NULL;
+    const bool enum_async = initialized && SDL_JoystickEnumAsync();
+    if (enum_async && !SDL_JoystickEnumTakeHID(&enum_devs)) {
+        SDL_UnlockJoysticks();
+        return;
+    }
+#endif
+
+    // Prepare the existing device list
+    for (device = SDL_HIDAPI_devices; device; device = device->next) {
+        if (device->children) {
+            continue;
+        }
+        device->seen = false;
+    }
+
+    // Enumerate the devices
+    if (SDL_HIDAPI_numdrivers > 0) {
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+        devs = enum_async ? enum_devs : SDL_hid_enumerate(0, 0);
+        enum_devs = NULL;
+#else
+        devs = SDL_hid_enumerate(0, 0);
+#endif
+]==])
+  _aurora_sdl3_replace("${_hj}" "Windows: controller detection thread (HIDAPI list unused)"
+[==[    // Remove any devices that weren't seen or have been disconnected due to read errors
+check_removed:
+]==]
+[==[#ifdef SDL_JOYSTICK_ENUM_THREAD
+    SDL_hid_free_enumeration(enum_devs); /* WiiCompiled: a list no driver wanted */
+#endif
+
+    // Remove any devices that weren't seen or have been disconnected due to read errors
+check_removed:
+]==])
+  _aurora_sdl3_replace("${_hj}" "Windows: controller detection thread (HIDAPI detect)"
+[==[static void HIDAPI_JoystickDetect(void)
+{
+    if (HIDAPI_StartUpdatingDevices()) {
+        Uint32 count = SDL_hid_device_change_count();
+        if (SDL_HIDAPI_change_count != count) {
+]==]
+[==[#ifdef SDL_JOYSTICK_ENUM_THREAD
+/* WiiCompiled: whether the enumeration thread should list HID devices (AuroraSDL3Patches.cmake). */
+bool HIDAPI_JoystickEnumWantsList(void)
+{
+    return initialized;
+}
+#endif
+
+static void HIDAPI_JoystickDetect(void)
+{
+    if (HIDAPI_StartUpdatingDevices()) {
+        Uint32 count = SDL_hid_device_change_count();
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+        if (initialized && SDL_JoystickEnumAsync()) {
+            /* WiiCompiled: a change asks the enumeration thread for a list; a finished list is applied here. */
+            if (SDL_HIDAPI_change_count != count) {
+                SDL_HIDAPI_change_count = count;
+                SDL_JoystickEnumRequest();
+            }
+            HIDAPI_UpdateDeviceList();
+            HIDAPI_FinishUpdatingDevices();
+            return;
+        }
+#endif
+        if (SDL_HIDAPI_change_count != count) {
+]==])
+
+  set(_dj "${sdl_source_dir}/src/joystick/windows/SDL_dinputjoystick.c")
+  _aurora_sdl3_replace("${_dj}" "Windows: controller detection thread (DirectInput list)"
+[==[void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext)
+{
+    if (!dinput) {
+        return;
+    }
+
+    IDirectInput8_EnumDevices(dinput, DI8DEVCLASS_GAMECTRL, EnumJoystickDetectCallback, pContext, DIEDFL_ATTACHEDONLY);
+}
+]==]
+[==[void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext)
+{
+    if (!dinput) {
+        return;
+    }
+
+    IDirectInput8_EnumDevices(dinput, DI8DEVCLASS_GAMECTRL, EnumJoystickDetectCallback, pContext, DIEDFL_ATTACHEDONLY);
+}
+
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+/* WiiCompiled (AuroraSDL3Patches.cmake): EnumJoystickDetectCallback in two halves. The enumeration thread asks
+   DirectInput for the attached game controllers and their path, VID/PID and name (SDL_DINPUT_JoystickGather, with a
+   DirectInput object of the thread's own); the update makes the joysticks of that list as the callback did
+   (SDL_DINPUT_JoystickDetectFound). */
+struct SDL_DINPUT_Found
+{
+    DIDEVICEINSTANCE instance;
+    char *path;
+    Uint16 vendor;
+    Uint16 product;
+    char *name; /* DIPROP_PRODUCTNAME, NULL if it could not be read */
+};
+
+typedef struct
+{
+    SDL_DINPUT_Found *found;
+    int count;
+    int capacity;
+} SDL_DINPUT_GatherData;
+
+static LPDIRECTINPUT8 gather_dinput = NULL;
+
+static BOOL CALLBACK EnumJoystickGatherCallback(LPCDIDEVICEINSTANCE pDeviceInstance, LPVOID pContext)
+{
+    SDL_DINPUT_GatherData *data = (SDL_DINPUT_GatherData *)pContext;
+    LPDIRECTINPUTDEVICE8 device = NULL;
+    SDL_DINPUT_Found found;
+    DIPROPSTRING dipstr;
+
+    if (!(pDeviceInstance->dwDevType & DIDEVTYPE_HID)) {
+        return DIENUM_CONTINUE;
+    }
+    if (FAILED(IDirectInput8_CreateDevice(gather_dinput, &pDeviceInstance->guidInstance, &device, NULL))) {
+        return DIENUM_CONTINUE;
+    }
+    SDL_zero(found);
+    if (QueryDevicePath(device, &found.path) && QueryDeviceInfo(device, &found.vendor, &found.product)) {
+        dipstr.diph.dwSize = sizeof(dipstr);
+        dipstr.diph.dwHeaderSize = sizeof(dipstr.diph);
+        dipstr.diph.dwObj = 0;
+        dipstr.diph.dwHow = DIPH_DEVICE;
+        if (SUCCEEDED(IDirectInputDevice8_GetProperty(device, DIPROP_PRODUCTNAME, &dipstr.diph))) {
+            found.name = WIN_StringToUTF8W(dipstr.wsz);
+        }
+        if (data->count == data->capacity) {
+            const int capacity = data->capacity ? data->capacity * 2 : 8;
+            SDL_DINPUT_Found *grown = (SDL_DINPUT_Found *)SDL_realloc(data->found, capacity * sizeof(*grown));
+            if (grown) {
+                data->found = grown;
+                data->capacity = capacity;
+            }
+        }
+        if (data->count < data->capacity) {
+            SDL_memcpy(&found.instance, pDeviceInstance, sizeof(DIDEVICEINSTANCE));
+            data->found[data->count++] = found;
+            found.path = NULL;
+            found.name = NULL;
+        }
+    }
+    SDL_free(found.path);
+    SDL_free(found.name);
+    IDirectInputDevice8_Release(device);
+    return DIENUM_CONTINUE;
+}
+
+/* The enumeration thread. False if DirectInput could not list the devices. */
+bool SDL_DINPUT_JoystickGather(SDL_DINPUT_Found **found, int *count)
+{
+    SDL_DINPUT_GatherData data;
+    HRESULT result;
+
+    *found = NULL;
+    *count = 0;
+    if (!dinput) {
+        return true; /* DirectInput is off */
+    }
+    if (!gather_dinput) {
+        result = CoCreateInstance(&CLSID_DirectInput8, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectInput8, (LPVOID *)&gather_dinput);
+        if (FAILED(result)) {
+            gather_dinput = NULL;
+            return false;
+        }
+        result = IDirectInput8_Initialize(gather_dinput, GetModuleHandle(NULL), DIRECTINPUT_VERSION);
+        if (FAILED(result)) {
+            IDirectInput8_Release(gather_dinput);
+            gather_dinput = NULL;
+            return false;
+        }
+    }
+    SDL_zero(data);
+    result = IDirectInput8_EnumDevices(gather_dinput, DI8DEVCLASS_GAMECTRL, EnumJoystickGatherCallback, &data, DIEDFL_ATTACHEDONLY);
+    *found = data.found;
+    *count = data.count;
+    return SUCCEEDED(result);
+}
+
+/* The enumeration thread, as it ends. */
+void SDL_DINPUT_JoystickGatherDone(void)
+{
+    if (gather_dinput) {
+        IDirectInput8_Release(gather_dinput);
+        gather_dinput = NULL;
+    }
+}
+
+void SDL_DINPUT_FreeFound(SDL_DINPUT_Found *found, int count)
+{
+    int i;
+
+    for (i = 0; i < count; ++i) {
+        SDL_free(found[i].path);
+        SDL_free(found[i].name);
+    }
+    SDL_free(found);
+}
+
+static void DetectFoundJoystick(JoyStick_DeviceData **pContext, const SDL_DINPUT_Found *found)
+{
+    JoyStick_DeviceData *pNewJoystick = NULL;
+    JoyStick_DeviceData *pPrevJoystick = NULL;
+    const Uint16 vendor = found->vendor;
+    const Uint16 product = found->product;
+    const Uint16 version = 0;
+    const char *hidPath = found->path;
+    char *manufacturer_string = NULL;
+    char *product_string = NULL;
+
+    /* QueryDeviceName */
+#ifdef SDL_JOYSTICK_HIDAPI
+    manufacturer_string = HIDAPI_GetDeviceManufacturerName(vendor, product);
+    product_string = HIDAPI_GetDeviceProductName(vendor, product);
+#endif
+    if (!product_string) {
+        SDL_free(manufacturer_string);
+        manufacturer_string = NULL;
+        if (!found->name) {
+            goto done;
+        }
+        product_string = SDL_strdup(found->name);
+        if (!product_string) {
+            goto done;
+        }
+    }
+
+    if (SDL_IsXInputDevice(vendor, product, hidPath) ||
+        SDL_ShouldIgnoreJoystick(vendor, product, version, product_string) ||
+        SDL_JoystickHandledByAnotherDriver(&SDL_WINDOWS_JoystickDriver, vendor, product, version, product_string)) {
+        goto done;
+    }
+
+    pNewJoystick = *pContext;
+    while (pNewJoystick) {
+        // update GUIDs of joysticks with matching paths, in case they're not open yet
+        if (SDL_strcmp(pNewJoystick->path, hidPath) == 0) {
+            // if we are replacing the front of the list then update it
+            if (pNewJoystick == *pContext) {
+                *pContext = pNewJoystick->pNext;
+            } else if (pPrevJoystick) {
+                pPrevJoystick->pNext = pNewJoystick->pNext;
+            }
+
+            // Update with new guid/etc, if it has changed
+            SDL_memcpy(&pNewJoystick->dxdevice, &found->instance, sizeof(DIDEVICEINSTANCE));
+
+            pNewJoystick->pNext = SYS_Joystick;
+            SYS_Joystick = pNewJoystick;
+            goto done;
+        }
+
+        pPrevJoystick = pNewJoystick;
+        pNewJoystick = pNewJoystick->pNext;
+    }
+
+    pNewJoystick = (JoyStick_DeviceData *)SDL_calloc(1, sizeof(JoyStick_DeviceData));
+    if (!pNewJoystick) {
+        goto done;
+    }
+
+    pNewJoystick->steam_virtual_gamepad_slot = GetSteamVirtualGamepadSlot(vendor, product, hidPath);
+    SDL_strlcpy(pNewJoystick->path, hidPath, SDL_arraysize(pNewJoystick->path));
+    SDL_memcpy(&pNewJoystick->dxdevice, &found->instance, sizeof(DIDEVICEINSTANCE));
+
+    pNewJoystick->joystickname = SDL_CreateJoystickName(vendor, product, manufacturer_string, product_string);
+    if (!pNewJoystick->joystickname) {
+        SDL_free(pNewJoystick);
+        goto done;
+    }
+
+    if (vendor && product) {
+        pNewJoystick->guid = SDL_CreateJoystickGUID(SDL_HARDWARE_BUS_USB, vendor, product, version, manufacturer_string, product_string, 0, 0);
+    } else {
+        pNewJoystick->guid = SDL_CreateJoystickGUID(SDL_HARDWARE_BUS_BLUETOOTH, vendor, product, version, manufacturer_string, product_string, 0, 0);
+    }
+
+    WINDOWS_AddJoystickDevice(pNewJoystick);
+
+done:
+    SDL_free(manufacturer_string);
+    SDL_free(product_string);
+}
+
+/* The update: SDL_DINPUT_JoystickDetect over the enumeration thread's list. */
+void SDL_DINPUT_JoystickDetectFound(JoyStick_DeviceData **pContext, const SDL_DINPUT_Found *found, int count)
+{
+    int i;
+
+    for (i = 0; i < count; ++i) {
+        DetectFoundJoystick(pContext, &found[i]);
+    }
+}
+#endif // SDL_JOYSTICK_ENUM_THREAD
+]==])
+
+  set(_wj "${sdl_source_dir}/src/joystick/windows/SDL_windowsjoystick.c")
+  _aurora_sdl3_replace("${_wj}" "Windows: controller detection thread (thread)"
+[==[// detect any new joysticks being inserted into the system
+void WINDOWS_JoystickDetect(void)
+{
+    JoyStick_DeviceData *pCurList = NULL;
+
+    // only enum the devices if the joystick thread told us something changed
+    if (!WindowsDeviceChanged()) {
+        return; // thread hasn't signaled, nothing to do right now.
+    }
+]==]
+[==[#ifdef SDL_JOYSTICK_ENUM_THREAD
+/* WiiCompiled (AuroraSDL3Patches.cmake): the enumeration thread. A device change asks it for HIDAPI's list (when
+   HIDAPI is in use) and DirectInput's; SDL_UpdateJoysticks takes the newest finished pair at its detection step,
+   HIDAPI_JoystickDetect applies the first and WINDOWS_JoystickDetect the second, in that order (a pair whose HIDAPI
+   list was not applied waits for the next update). Started at the first update after the drivers' own first
+   detection, which stays synchronous. */
+extern bool SDL_DINPUT_JoystickGather(SDL_DINPUT_Found **found, int *count);
+extern void SDL_DINPUT_JoystickGatherDone(void);
+extern void SDL_DINPUT_FreeFound(SDL_DINPUT_Found *found, int count);
+extern void SDL_DINPUT_JoystickDetectFound(JoyStick_DeviceData **pContext, const SDL_DINPUT_Found *found, int count);
+extern bool HIDAPI_JoystickEnumWantsList(void);
+
+typedef struct SDL_JoystickEnumBatch
+{
+    bool has_hid;
+    struct SDL_hid_device_info *hid;
+    bool dinput_ok;
+    SDL_DINPUT_Found *dinput;
+    int dinput_count;
+} SDL_JoystickEnumBatch;
+
+static SDL_Mutex *s_enum_lock = NULL;
+static SDL_Condition *s_enum_cond = NULL;
+static SDL_Thread *s_enum_thread = NULL;
+static bool s_enum_tried = false;
+static bool s_enum_started = false;
+static bool s_enum_quit = false;
+static bool s_enum_requested = false;
+static bool s_enum_want_hid = false;
+static SDL_JoystickEnumBatch *s_enum_published = NULL; /* finished, not taken yet (s_enum_lock) */
+static SDL_JoystickEnumBatch *s_enum_current = NULL;   /* being applied (joysticks locked) */
+static bool s_enum_hid_taken = false;
+static bool s_enum_dinput_taken = false;
+
+static void SDL_JoystickEnumFreeBatch(SDL_JoystickEnumBatch *batch)
+{
+    if (batch) {
+        SDL_hid_free_enumeration(batch->hid);
+        SDL_DINPUT_FreeFound(batch->dinput, batch->dinput_count);
+        SDL_free(batch);
+    }
+}
+
+static int SDLCALL SDL_JoystickEnumThread(void *unused)
+{
+    const bool coinitialized = SUCCEEDED(WIN_CoInitialize());
+
+    SDL_LockMutex(s_enum_lock);
+    for (;;) {
+        SDL_JoystickEnumBatch *batch;
+        bool want_hid;
+
+        while (!s_enum_requested && !s_enum_quit) {
+            SDL_WaitCondition(s_enum_cond, s_enum_lock);
+        }
+        if (s_enum_quit) {
+            break;
+        }
+        s_enum_requested = false;
+        want_hid = s_enum_want_hid;
+        SDL_UnlockMutex(s_enum_lock);
+
+        batch = (SDL_JoystickEnumBatch *)SDL_calloc(1, sizeof(*batch));
+        if (batch) {
+            if (want_hid) {
+                batch->has_hid = true;
+                batch->hid = SDL_hid_enumerate(0, 0);
+            }
+            batch->dinput_ok = SDL_DINPUT_JoystickGather(&batch->dinput, &batch->dinput_count);
+        }
+
+        SDL_LockMutex(s_enum_lock);
+        if (batch) {
+            SDL_JoystickEnumFreeBatch(s_enum_published);
+            s_enum_published = batch;
+        }
+    }
+    SDL_UnlockMutex(s_enum_lock);
+
+    SDL_DINPUT_JoystickGatherDone();
+    if (coinitialized) {
+        WIN_CoUninitialize();
+    }
+    return 0;
+}
+
+bool SDL_JoystickEnumAsync(void)
+{
+    return s_enum_started;
+}
+
+void SDL_JoystickEnumRequest(void)
+{
+    if (!s_enum_started) {
+        return;
+    }
+    SDL_LockMutex(s_enum_lock);
+    s_enum_requested = true;
+    s_enum_want_hid = HIDAPI_JoystickEnumWantsList();
+    SDL_SignalCondition(s_enum_cond);
+    SDL_UnlockMutex(s_enum_lock);
+}
+
+void SDL_JoystickEnumBeginUpdate(void)
+{
+    if (!s_enum_started) {
+        if (s_enum_tried) {
+            return;
+        }
+        s_enum_tried = true;
+        if (!SDL_GetHintBoolean("SDL_JOYSTICK_ENUM_THREAD", true)) {
+            return;
+        }
+        s_enum_lock = SDL_CreateMutex();
+        s_enum_cond = SDL_CreateCondition();
+        if (s_enum_lock && s_enum_cond) {
+            s_enum_quit = false;
+            s_enum_requested = false;
+            s_enum_thread = SDL_CreateThread(SDL_JoystickEnumThread, "SDL device enum", NULL);
+        }
+        if (!s_enum_thread) {
+            SDL_DestroyCondition(s_enum_cond);
+            SDL_DestroyMutex(s_enum_lock);
+            s_enum_cond = NULL;
+            s_enum_lock = NULL;
+            return;
+        }
+        s_enum_started = true;
+    }
+
+    SDL_LockMutex(s_enum_lock);
+    if (s_enum_published) {
+        SDL_JoystickEnumFreeBatch(s_enum_current); /* one never applied whole, replaced by a newer one */
+        s_enum_current = s_enum_published;
+        s_enum_published = NULL;
+        s_enum_hid_taken = false;
+        s_enum_dinput_taken = false;
+    }
+    SDL_UnlockMutex(s_enum_lock);
+}
+
+void SDL_JoystickEnumEndUpdate(void)
+{
+    if (s_enum_current && (s_enum_hid_taken || !s_enum_current->has_hid) && s_enum_dinput_taken) {
+        SDL_JoystickEnumFreeBatch(s_enum_current);
+        s_enum_current = NULL;
+    }
+}
+
+bool SDL_JoystickEnumTakeHID(struct SDL_hid_device_info **devs)
+{
+    *devs = NULL;
+    if (!s_enum_current || !s_enum_current->has_hid || s_enum_hid_taken) {
+        return false;
+    }
+    *devs = s_enum_current->hid;
+    s_enum_current->hid = NULL;
+    s_enum_hid_taken = true;
+    return true;
+}
+
+bool SDL_JoystickEnumTakeDInput(const SDL_DINPUT_Found **found, int *count, bool *ok)
+{
+    if (!s_enum_current || s_enum_dinput_taken || (s_enum_current->has_hid && !s_enum_hid_taken)) {
+        return false;
+    }
+    *found = s_enum_current->dinput;
+    *count = s_enum_current->dinput_count;
+    *ok = s_enum_current->dinput_ok;
+    s_enum_dinput_taken = true;
+    return true;
+}
+
+void SDL_JoystickEnumQuit(void)
+{
+    if (s_enum_started) {
+        SDL_LockMutex(s_enum_lock);
+        s_enum_quit = true;
+        SDL_SignalCondition(s_enum_cond);
+        SDL_UnlockMutex(s_enum_lock);
+        SDL_WaitThread(s_enum_thread, NULL);
+        s_enum_thread = NULL;
+        SDL_JoystickEnumFreeBatch(s_enum_published);
+        s_enum_published = NULL;
+        SDL_JoystickEnumFreeBatch(s_enum_current);
+        s_enum_current = NULL;
+        SDL_DestroyCondition(s_enum_cond);
+        SDL_DestroyMutex(s_enum_lock);
+        s_enum_cond = NULL;
+        s_enum_lock = NULL;
+        s_enum_started = false;
+    }
+    s_enum_tried = false;
+}
+#endif // SDL_JOYSTICK_ENUM_THREAD
+
+// detect any new joysticks being inserted into the system
+void WINDOWS_JoystickDetect(void)
+{
+    JoyStick_DeviceData *pCurList = NULL;
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+    const SDL_DINPUT_Found *enum_found = NULL;
+    int enum_count = 0;
+    bool enum_ok = false;
+    const bool enum_async = SDL_JoystickEnumAsync();
+
+    if (enum_async) {
+        /* WiiCompiled: a change asks the enumeration thread for the lists; the joysticks are made again once a
+           finished one is there. */
+        if (WindowsDeviceChanged()) {
+            s_lastDeviceChange = WIN_GetLastDeviceNotification();
+            SDL_JoystickEnumRequest();
+        }
+        if (!SDL_JoystickEnumTakeDInput(&enum_found, &enum_count, &enum_ok)) {
+            return;
+        }
+    } else
+#endif
+    // only enum the devices if the joystick thread told us something changed
+    if (!WindowsDeviceChanged()) {
+        return; // thread hasn't signaled, nothing to do right now.
+    }
+]==])
+  _aurora_sdl3_replace("${_wj}" "Windows: controller detection thread (DirectInput list applied)"
+[==[    s_lastDeviceChange = WIN_GetLastDeviceNotification();
+
+    pCurList = SYS_Joystick;
+    SYS_Joystick = NULL;
+
+    // Look for DirectInput joysticks, wheels, head trackers, gamepads, etc..
+    SDL_DINPUT_JoystickDetect(&pCurList);
+]==]
+[==[#ifdef SDL_JOYSTICK_ENUM_THREAD
+    if (!enum_async)
+#endif
+    s_lastDeviceChange = WIN_GetLastDeviceNotification();
+
+    pCurList = SYS_Joystick;
+    SYS_Joystick = NULL;
+
+    // Look for DirectInput joysticks, wheels, head trackers, gamepads, etc..
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+    if (enum_async && enum_ok) {
+        SDL_DINPUT_JoystickDetectFound(&pCurList, enum_found, enum_count);
+    } else
+#endif
+    SDL_DINPUT_JoystickDetect(&pCurList);
+]==])
 endfunction()
 
 # Script mode (FetchContent PATCH_COMMAND).
