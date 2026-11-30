@@ -44,7 +44,10 @@ struct DeferredJob {
   bool done = false;
 };
 namespace {
-enum class Kind : uint8_t { Fifo, DisplayList, RawDraw, Call, Bp, SourceVtxDesc, Job, CompiledList, StateList };
+enum class Kind : uint8_t {
+  Fifo, DisplayList, RawDraw, Call, Bp, SourceVtxDesc, Job, CompiledList, StateList,
+  ListDefine, ListRef, ListClear // submit_display_list_stored, clear_stored_display_lists
+};
 struct Item {
   Kind kind;
   bool bigEndian;
@@ -52,7 +55,8 @@ struct Item {
   uint8_t fmt;  // RawDraw
   uint16_t vtxCount; // RawDraw
   uint32_t offset; // Call: index into Batch::calls; Bp: the register word; SourceVtxDesc: attr << 8 | type;
-                   // Job: index into Batch::jobs; CompiledList: index into Batch::compiled
+                   // Job: index into Batch::jobs; CompiledList: index into Batch::compiled;
+                   // ListRef: the stored list's index in g_storedLists (no bytes in the batch)
   uint32_t size;
 };
 // A CompiledList item's list: its address (the compiled-list cache key), content digest and copied bytes.
@@ -69,7 +73,13 @@ struct Batch {
   std::vector<std::function<void()>> calls;
   std::vector<DeferredJob*> jobs;
   std::vector<CompiledListRef> compiled;
+  // The sizes of the stored lists its ListRef items decode: work the GX thread is handed without the bytes, counted
+  // with bytes.size() wherever the hand-off is sized (work_bytes), so it gets work at the same points as when they
+  // were copied.
+  size_t refBytes = 0;
+  size_t work_bytes() const noexcept { return bytes.size() + refBytes; }
   void clear() noexcept {
+    refBytes = 0;
     bytes.clear();
     items.clear();
     calls.clear();
@@ -144,6 +154,26 @@ std::atomic<uint64_t> g_freeJobsTail{0}; // reused (producer)
 // Large hand-offs keep wake-ups rare; an idle GX thread gets work early so it starts with the frame.
 constexpr size_t kFlushBytes = 32 * 1024;
 constexpr size_t kEarlyFlushBytes = 2 * 1024;
+
+// Stored display lists (submit_display_list_stored): a list the GX thread has already received is sent again as its id
+// alone. The decoding side's store, read and written only by whichever thread runs batches - the GX thread, or the
+// producer in sync_inline while the ring is empty (the ring's acquire/release orders the two) - in stream order, so a
+// ListDefine always runs before the ListRefs naming it. Ids are handed out in order and every definition is appended,
+// so a list's index here is its id minus the producer's g_listIdBase at the time; ListClear empties it.
+struct StoredList {
+  uint32_t offset; // into g_storedListBytes
+  uint32_t size;
+  bool bigEndian;
+};
+std::vector<uint8_t> g_storedListBytes;
+std::vector<StoredList> g_storedLists;
+// The producer's side (the producer thread only, never a draw worker: one id space, defined in its stream's order).
+// Ids are never reused: g_listIdBase moves up to g_nextListId at each ListClear, so an id below it names nothing
+// stored and its holder defines the list again. g_storedListTotal mirrors the store's size for the cap.
+constexpr size_t kStoredListCap = 16u * 1024u * 1024u;
+uint32_t g_nextListId = 1;
+uint32_t g_listIdBase = 1;
+size_t g_storedListTotal = 0;
 
 std::unique_ptr<Batch> new_batch() {
   auto batch = std::make_unique<Batch>();
@@ -336,7 +366,27 @@ void run_items(Batch& batch, std::unique_lock<std::recursive_mutex>& batchLock) 
       batchLock.lock();
     const uint8_t* data = batch.bytes.data() + item.offset;
     try {
-      if (item.kind == Kind::Call) {
+      if (item.kind == Kind::ListRef) {
+        if (item.offset >= g_storedLists.size()) UNLIKELY {
+          std::fprintf(stderr, "[aurora] [gxthread] reference to display list %u of %zu stored\n", item.offset,
+                       g_storedLists.size());
+          std::abort();
+        }
+        const StoredList& list = g_storedLists[item.offset];
+        if (list.size != item.size) UNLIKELY {
+          std::fprintf(stderr, "[aurora] [gxthread] display list %u stored with %u bytes, referenced with %u\n",
+                       item.offset, list.size, item.size);
+          std::abort();
+        }
+        fifo::process_display_list_bytes(g_storedListBytes.data() + list.offset, list.size, list.bigEndian);
+      } else if (item.kind == Kind::ListDefine) {
+        g_storedLists.push_back({static_cast<uint32_t>(g_storedListBytes.size()), item.size, item.bigEndian});
+        g_storedListBytes.insert(g_storedListBytes.end(), data, data + item.size);
+        fifo::process_display_list_bytes(data, item.size, item.bigEndian);
+      } else if (item.kind == Kind::ListClear) {
+        g_storedLists.clear();
+        g_storedListBytes.clear();
+      } else if (item.kind == Kind::Call) {
         // Calls only touch decoded state and the renderer: the FIFO write buffer is the producer's alone.
         batch.calls[item.offset]();
       } else if (item.kind == Kind::Bp) {
@@ -417,8 +467,8 @@ Batch& open_batch() {
 // After an item's bytes went into the open batch: large hand-offs keep wake-ups rare; an idle GX thread gets work
 // early (kFlushBytes, kEarlyFlushBytes). The batch is the GX thread's once this flushes.
 void flush_if_full(const Batch& batch) {
-  if (batch.bytes.size() >= kFlushBytes ||
-      (batch.bytes.size() >= kEarlyFlushBytes && g_park.idle.load(std::memory_order_acquire))) {
+  const size_t work = batch.work_bytes();
+  if (work >= kFlushBytes || (work >= kEarlyFlushBytes && g_park.idle.load(std::memory_order_acquire))) {
     flush();
   }
 }
@@ -439,8 +489,8 @@ void append(Kind kind, const uint8_t* data, uint32_t size, bool bigEndian, uint8
   flush_if_full(batch);
 }
 
-// Per-frame counts for the [gxthread] log line (producer only).
-uint64_t g_syncs = 0, g_flushes = 0, g_bytes = 0, g_frames = 0;
+// Per-frame counts for the [gxthread] log line (producer only). g_bytes: work bytes (copied and by reference).
+uint64_t g_syncs = 0, g_flushes = 0, g_bytes = 0, g_refBytes = 0, g_frames = 0;
 // Syncs by caller (the default argument is the calling function's name, a string literal).
 struct SyncReason {
   const char* why;
@@ -519,6 +569,49 @@ void submit_compiled_display_list(const uint8_t* data, uint32_t size, uint64_t d
   flush_if_full(batch);
 }
 
+void submit_display_list_stored(const uint8_t* data, uint32_t size, bool bigEndian, uint32_t* id) {
+  // A draw worker fills a job (its own stream, run at the Job item): no ids there, the list is copied as before. So
+  // does a full id space (never in practice: ids are never reused).
+  // AURORA_GX_LIST_REF=0: every list copied, as before (A/B runs of one binary).
+  static const bool listRef = [] {
+    const char* v = std::getenv("AURORA_GX_LIST_REF");
+    return v == nullptr || v[0] != '0';
+  }();
+  if (!listRef || t_job != nullptr || g_nextListId == UINT32_MAX) {
+    append(Kind::DisplayList, data, size, bigEndian);
+    return;
+  }
+  if (size == 0)
+    return;
+  Batch& batch = open_batch();
+  if (*id >= g_listIdBase) { // nonzero: the base starts at 1
+    batch.items.push_back({Kind::ListRef, bigEndian, 0, 0, 0, *id - g_listIdBase, size});
+    batch.refBytes += size;
+    flush_if_full(batch);
+    return;
+  }
+  if (g_storedListTotal + size > kStoredListCap) {
+    batch.items.push_back({Kind::ListClear, false, 0, 0, 0, 0, 0});
+    g_listIdBase = g_nextListId;
+    g_storedListTotal = 0;
+  }
+  *id = g_nextListId++;
+  g_storedListTotal += size;
+  const auto offset = static_cast<uint32_t>(batch.bytes.size());
+  batch.bytes.insert(batch.bytes.end(), data, data + size);
+  batch.items.push_back({Kind::ListDefine, bigEndian, 0, 0, 0, offset, size});
+  flush_if_full(batch);
+}
+
+void clear_stored_display_lists() {
+  if (!producer() || t_job != nullptr || g_listIdBase == g_nextListId)
+    return;
+  Batch& batch = open_batch();
+  batch.items.push_back({Kind::ListClear, false, 0, 0, 0, 0, 0});
+  g_listIdBase = g_nextListId;
+  g_storedListTotal = 0;
+}
+
 void submit_state_display_list(const uint8_t* data, uint32_t size) { append(Kind::StateList, data, size, true); }
 
 void submit_raw_draw(uint8_t prim, uint8_t fmt, const uint8_t* vertices, uint16_t vtxCount, uint32_t vertexBytes) {
@@ -557,7 +650,8 @@ void flush() noexcept {
     t_job->cv.notify_all();
     return;
   }
-  g_bytes += g_open->bytes.size();
+  g_bytes += g_open->work_bytes();
+  g_refBytes += g_open->refBytes;
   ++g_flushes;
   const uint64_t head = g_producer.ringHead.load(std::memory_order_relaxed);
   if (head - g_seenTail >= kRingSize) UNLIKELY {
@@ -596,7 +690,7 @@ void flush() noexcept {
 // before its next batch. Not with a deferred job in the batch: the GX thread runs jobs (run_job, the job pools).
 constexpr size_t kInlineSyncBytes = 8 * 1024;
 static bool sync_inline() noexcept {
-  if (g_oldSync || t_job != nullptr || !g_open || g_open->items.empty() || g_open->bytes.size() > kInlineSyncBytes)
+  if (g_oldSync || t_job != nullptr || !g_open || g_open->items.empty() || g_open->work_bytes() > kInlineSyncBytes)
     return false;
   for (const Item& item : g_open->items)
     if (item.kind == Kind::Job)
@@ -692,13 +786,15 @@ void note_frame() noexcept {
     reason.waitNanos = 0;
   }
   std::fprintf(stderr,
-               "[aurora] [gxthread] per frame: %.1f syncs (%.1f decoded in place), %.1f hand-offs, %.1f KB; GX thread "
+               "[aurora] [gxthread] per frame: %.1f syncs (%.1f decoded in place), %.1f hand-offs, %.1f KB (%.1f KB by "
+               "reference); GX thread "
                "busy %.3f ms (of it waiting for draw jobs %.3f ms, longest %.3f ms), waiting for seal %.3f ms; syncs "
                "by caller (wait):%s\n",
                g_syncs / 600.0, g_inlineSyncs / 600.0, g_flushes / 600.0, g_bytes / 600.0 / 1024.0,
+               g_refBytes / 600.0 / 1024.0,
                g_busyNanos.exchange(0) / 600.0 / 1e6, g_jobWaitNanos.exchange(0) / 600.0 / 1e6,
                g_jobWaitMaxNanos.exchange(0) / 1e6, g_sealWaitNanos.exchange(0) / 600.0 / 1e6, reasons.c_str());
-  g_syncs = g_flushes = g_bytes = g_inlineSyncs = 0;
+  g_syncs = g_flushes = g_bytes = g_refBytes = g_inlineSyncs = 0;
 }
 
 } // namespace aurora::gx::worker

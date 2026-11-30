@@ -108,7 +108,7 @@ extern "C" void GX__ClearVtxDesc_HLE() {
         changed |= g_hleGxState.vtxDesc[i] != GX_NONE;
         g_hleGxState.vtxDesc[i]=GX_NONE;
     }
-    if (changed || rewriting) g_hleGxState.InvalidateVtxLayoutHash();
+    if (changed || rewriting) g_hleGxState.InvalidateVtxLayoutParts(HleGxState::kVtxPartDesc);
     // GXClearVtxDesc resets descriptors only; array base/stride state persists.
     GXClearVtxDesc();
     if (rewriting) {
@@ -129,7 +129,9 @@ extern "C" void GX__SetVtxDesc_HLE(uint32_t a, uint32_t t) {
         g_hleGxState.vtxDesc[GX_VA_NBT] = GX_NONE;
     }
     if (rewriting) GxCarryNoteDesc((1u << attr) | (a == GX_VA_NBT ? 1u << GX_VA_NBT : 0u));
-    if (g_hleGxState.vtxDesc[attr] != oldType || rewriting) g_hleGxState.InvalidateVtxLayoutHash();
+    if (g_hleGxState.vtxDesc[attr] != oldType || rewriting) {
+        g_hleGxState.InvalidateVtxLayoutParts(HleGxState::kVtxPartDesc);
+    }
     if(IsMatrixIndexAttr((GXAttr)attr)) return;
     const GXAttrType auroraType = (t==GX_INDEX8||t==GX_INDEX16)?GX_DIRECT:(GXAttrType)t;
     GXSetVtxDesc((GXAttr)a, auroraType);
@@ -198,7 +200,7 @@ extern "C" void GX__SetVtxAttrFmt_HLE(uint32_t vf, uint32_t a, uint32_t c, uint3
         if (rewriting) GxCarryNoteFmt(vf, (1u << attr) | (a == GX_VA_NBT ? 1u << GX_VA_NBT : 0u));
         const auto& newFmt = g_hleGxState.vtxAttrFmt[vf][attr];
         if (oldFmt.cnt != newFmt.cnt || oldFmt.type != newFmt.type || oldFmt.frac != newFmt.frac || rewriting) {
-            g_hleGxState.InvalidateVtxLayoutHash();
+            g_hleGxState.InvalidateVtxLayoutParts(HleGxState::VtxPartFmt(vf));
         }
     }
     if (vf >= GX_MAX_VTXFMT || a < GX_VA_POS || a >= GX_VA_MAX_ATTR) {
@@ -478,7 +480,7 @@ extern "C" void GX__DrawSphere_HLE(uint32_t numMajor, uint32_t numMinor) {
         for (uint32_t i = 0; i < kAttrCount; ++i) {
             g_hleGxState.vtxDesc[i] = GX_NONE;
         }
-        g_hleGxState.InvalidateVtxLayoutHash();
+        g_hleGxState.InvalidateVtxLayoutParts(HleGxState::kVtxPartDesc);
         GXClearVtxDesc();
 
         GX__SetVtxDesc_HLE(GX_VA_POS, GX_DIRECT);
@@ -546,7 +548,7 @@ extern "C" void GX__DrawSphere_HLE(uint32_t numMajor, uint32_t numMinor) {
     for (uint32_t i = 0; i < kAttrCount; ++i) {
         g_hleGxState.vtxDesc[i] = GX_NONE;
     }
-    g_hleGxState.InvalidateVtxLayoutHash();
+    g_hleGxState.InvalidateVtxLayoutParts(HleGxState::kVtxPartDesc);
     GXClearVtxDesc();
     for (uint32_t attr = 0; attr < kAttrCount; ++attr) {
         const GXAttrType type = savedVtxDesc[attr];

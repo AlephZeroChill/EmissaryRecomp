@@ -137,7 +137,8 @@ bool PushAudioBlock(uint32_t startAddr, uint32_t length) {
     }
     {
         std::lock_guard<GuestThreadGuard> lock(g_ai.guard);
-        if (g_ai.outputMuted) {
+        // (Also while the boot runs fast: its sound would only fill the output queue. DetClock::SetBootFastForward.)
+        if (g_ai.outputMuted || DetClock::BootFastForward()) {
             ++g_ai.stats.muted;
             return true;  // dropped (Audio_HLE_SetOutputMuted)
         }

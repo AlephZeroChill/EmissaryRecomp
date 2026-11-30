@@ -3115,9 +3115,16 @@ bool submit_raw_draw_decoded(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vert
 // The draw dump (AURORA_DRAW_DUMP, below): the frame the request was decoded in, UINT32_MAX when none is armed. Every
 // draw asks draw_dump_active(), so its test of this is inline and only an armed dump takes the call.
 static u32 s_drawDumpArmFrame = UINT32_MAX;
+// AURORA_DRAW_HASH=<file> (diagnostic): every draw's dump line (below) of every frame is hashed instead of written, and
+// <file> gets one line per frame: the frame, its draw count, the hash of its lines in order and their sum. Two runs of
+// one replay compare frame by frame what reached the renderer, at a fraction of a full dump's size.
+static FILE* const s_drawHashFile = [] {
+  const char* v = std::getenv("AURORA_DRAW_HASH");
+  return v != nullptr && v[0] != '\0' ? std::fopen(v, "w") : nullptr;
+}();
 static bool draw_dump_active_armed() noexcept;
 static inline bool draw_dump_active() noexcept {
-  return s_drawDumpArmFrame != UINT32_MAX && draw_dump_active_armed();
+  return (s_drawDumpArmFrame != UINT32_MAX && draw_dump_active_armed()) || s_drawHashFile != nullptr;
 }
 static void dump_draw(char kind, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const gfx::Range& vertRange,
                       const CachedPipelineState* pipelineState, const BindGroupRanges* ranges,
@@ -3396,6 +3403,42 @@ static void dump_draw(char kind, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
     }
   }
   append("\n");
+  if (s_drawHashFile != nullptr) {
+    static u32 hashFrame = UINT32_MAX;
+    static u32 hashDraws = 0;
+    static u64 hash = 0;
+    static u64 sum = 0;
+    const u32 frame = gfx::current_frame();
+    if (frame != hashFrame) {
+      if (hashFrame != UINT32_MAX) {
+        std::fprintf(s_drawHashFile, "%u %u %016llx %016llx\n", hashFrame, hashDraws, static_cast<unsigned long long>(hash),
+                     static_cast<unsigned long long>(sum));
+        std::fflush(s_drawHashFile);
+      }
+      hashFrame = frame;
+      hashDraws = 0;
+      hash = 0;
+      sum = 0;
+    }
+    // The line without its leading index (the draw count of the frame so far): hashed in order, and summed (the sum
+    // does not see the order: draws whose order varies from run to run, as some do, still compare).
+    const char* body = std::strchr(line, ' ');
+    const u64 digest = dump_digest(body, std::strlen(body));
+    hash = hash_combine(hash, digest);
+    sum += digest;
+    ++hashDraws;
+    // AURORA_DRAW_HASH_LINES=<first>:<last>: those frames' lines are written too (to find what differs).
+    static const std::pair<u32, u32> lines = [] {
+      const char* v = std::getenv("AURORA_DRAW_HASH_LINES");
+      unsigned a = 1, b = 0;
+      if (v != nullptr) std::sscanf(v, "%u:%u", &a, &b);
+      return std::pair<u32, u32>{a, b};
+    }();
+    if (frame >= lines.first && frame <= lines.second) std::fprintf(s_drawHashFile, "  %u%s", frame, body);
+    if (s_drawDumpArmFrame == UINT32_MAX || s_drawDumpFile == nullptr || !draw_dump_active_armed()) {
+      return;
+    }
+  }
   std::fputs(line, s_drawDumpFile);
   std::fflush(s_drawDumpFile);  // the run may end in _Exit, which drops stdio buffers
 }

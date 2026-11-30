@@ -14,10 +14,12 @@
 #include "display_settings.h"
 #include "frame_input.h"
 #include "guest_code_patch.h"
+#include "gx_guest_write.h"
 #include "hle_stubs.h"
 #include "hle/storage/sd_card.h"
 #include "memory.h"
 #include "memory_access.h"
+#include "save_states.h"
 #include "settings_overlay.h"
 #include "aurora_events.h"
 #include "hle_stubs.h"
@@ -78,7 +80,7 @@ CpuContext& Ctx() {
 
 // The core's snapshots: the region set packed in physical order, its delta store and write tracking.
 struct Snapshots {
-    struct Backing { size_t offset, end; uint8_t* data; };
+    struct Backing { size_t offset, end; uint8_t* data; uint32_t guest; };
     std::vector<Backing> backing;
     size_t total = 0;
     std::unique_ptr<BrawlRollback::SnapshotStore> store;
@@ -95,7 +97,12 @@ struct Snapshots {
             if (at == backing.end() || offset < at->offset) throw std::runtime_error("snapshot outside packed memory");
             const size_t n = std::min(count, at->end - offset);
             uint8_t* guest = at->data + (offset - at->offset);
-            if constexpr (Write) std::memcpy(guest, bytes, n); else std::memcpy(bytes, guest, n);
+            if constexpr (Write) {
+                std::memcpy(guest, bytes, n);
+                GxGuestWrite::NoteRestoredRange(at->guest + uint32_t(offset - at->offset), uint32_t(n));
+            } else {
+                std::memcpy(bytes, guest, n);
+            }
             bytes += n; offset += n; count -= n;
             if (count) ++at;
         }
@@ -130,7 +137,7 @@ void SnapshotRegions(const uint32_t* addrs, const uint32_t* sizes, size_t count)
     BrawlDirtyMemory::hosts.push_back({reinterpret_cast<uintptr_t>(Memory::GetPointer(Memory::kMem2CachedBase, Memory::kMem2Size)), Memory::kMem2Size, Memory::kMem2CachedBase});
     for (size_t i = 0; i < count; ++i) {
         uint8_t* host = Memory::GetPointer(addrs[i], sizes[i]);
-        s_snap.backing.push_back({s_snap.total, s_snap.total + sizes[i], host});
+        s_snap.backing.push_back({s_snap.total, s_snap.total + sizes[i], host, addrs[i]});
         s_snap.watch->Add(host, sizes[i], s_snap.total, addrs[i]);
         s_snap.total += sizes[i];
     }
@@ -172,6 +179,7 @@ void SnapshotRestore(int key) {
     auto read = [cursor = size_t{0}](size_t offset, uint8_t* out, size_t n) mutable { s_snap.Transfer<false>(cursor, offset, out, n); };
     auto write = [cursor = size_t{0}](size_t offset, const uint8_t* in, size_t n) mutable { s_snap.Transfer<true>(cursor, offset, const_cast<uint8_t*>(in), n); };
     s.store->Restore(key, s.anchor, dirty, read, write);
+    GxGuestWrite::BumpRestoredPages();  // what the restore rewrote, for the GX caches (gx_guest_write.h)
     // Capture consumed the marks; the direct restore copies do not set new ones.
     s.anchor = key;
 }
@@ -226,6 +234,7 @@ void SetLoadWait(bool waiting) {
     DetClock::SetLoadWait(waiting);
     Audio_HLE_SetLoadWait(waiting);
 }
+void SetBootFastForward(bool on, uint64_t until_ticks) { DetClock::SetBootFastForward(on, until_ticks); }
 void SetAudioWaits(bool wait) { Audio_HLE_SetRollbackWaits(wait); }
 void AddAudioPause(int64_t ticks) { Audio_HLE_AddRollbackPause(ticks); }
 double SetAudioMuted(bool muted) {
@@ -390,6 +399,12 @@ bool LeaveButtonsHeld() {
 }
 float DrawAspect() { return DisplaySettings::PictureAspect(); }
 
+bool SceneName(char* out, size_t size) {
+    const std::string name = SaveStates::SceneName();
+    if (size == 0 || name.size() >= size) return false;
+    std::memcpy(out, name.c_str(), name.size() + 1);
+    return true;
+}
 bool SdCardImage(char* out, size_t size) {
     const std::string path = SdCard::PlainImagePath();
     if (path.empty() || path.size() >= size) return false;

@@ -59,6 +59,10 @@ void AdvanceSchedule(std::chrono::nanoseconds amount) noexcept;
 void BeginRollbackBurst() noexcept;
 // While waiting at the loop top for the game's loads: no pacing; paced from the present again after.
 void SetLoadWait(bool waiting) noexcept;
+// Boot fast-forward (brawl_online_core_side.cpp): unpaced, and the audio output dropped, until turned off or until the
+// timeline reaches `untilTicks`. The game sees no difference: the same frames run, only sooner.
+void SetBootFastForward(bool on, uint64_t untilTicks) noexcept;
+bool BootFastForward() noexcept;  // on and not past its cap
 // The real time the current instant of the frame that runs is due at: now, less how late the frame's boundary came
 // (a frame that started late stays that late while its code runs; one woken early for a rollback is ahead by the
 // lead). What Brawl Online's controller reads stand for (Gprb::ReadHostPad: a read behind schedule takes the

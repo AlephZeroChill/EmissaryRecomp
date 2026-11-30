@@ -44,6 +44,15 @@ void stop() noexcept;
 // Producer side. Bytes are copied into the open batch.
 void submit_fifo(const uint8_t* data, uint32_t size);
 void submit_display_list(const uint8_t* data, uint32_t size, bool bigEndian);
+// A display list the caller may send again unchanged (GXCallDisplayListStored): *id names its bytes in the GX thread's
+// store. *id == 0, or an id the store no longer holds: the bytes are copied, stored under a new id written to *id, and
+// decoded as submit_display_list's. Otherwise only the id goes into the batch, and the GX thread decodes the stored
+// bytes: the caller guarantees `data` holds exactly the bytes first sent under *id, and never gives the id for other
+// bytes. Producer thread only (a draw worker filling a job gets submit_display_list's copy and *id is left alone).
+void submit_display_list_stored(const uint8_t* data, uint32_t size, bool bigEndian, uint32_t* id);
+// Drops the store, in stream order: every id handed out so far names nothing afterwards (its holder defines again).
+// A no-op on a draw worker and when nothing is stored.
+void clear_stored_display_lists();
 // GXCallDisplayListCompiled's list (big-endian; digest = the caller's content digest): copied, and on the GX thread
 // submitted from its compiled form, keyed by `data` (the list's own address), as inline decoding does
 // (fifo::submit_compiled_draw_list), or else decoded as submit_display_list's.

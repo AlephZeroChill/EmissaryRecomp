@@ -174,78 +174,85 @@ public:
     }
 };
 
-inline unsigned PpcLowestSetBitIndex(uint32_t value) noexcept {
-    return static_cast<unsigned>(__builtin_ctz(value));
-}
-
+// The non-volatile FPRs of `mask` (bits 14-31) saved on construction and put back on destruction (also when the callee
+// throws), nothing else touched; a null context or an empty mask saves nothing. Inline at every dispatch: the translator
+// measures most masks to a run ending at f31 (f31 alone the most common, every non-volatile FPR for the natives and a
+// callee it knows nothing better of), which is a jump into a straight run of 8-byte moves, as translated code stores these
+// registers (each load is forwarded from a store still in flight, which a wider load spanning two of them is not). A
+// compile-time mask folds to the moves alone. Any other mask: a loop over its registers.
 class PpcNonvolatileFprGuard {
 public:
-    explicit PpcNonvolatileFprGuard(CpuContext* cpu, uint32_t mask = kPpcAllNonvolatileFprMask) noexcept
-        : cpu_(cpu), mask_(mask & kPpcAllNonvolatileFprMask) {
-        if (!cpu_ || mask_ == 0) {
-            return;
-        }
-        // Real masks are a single contiguous register run - f14..f31 for the
-        // conservative default and f23..f31 or similar for a measured writer -
-        // so resolve the run once and copy it as one straight-line block instead
-        // of testing 18 mask bits. Any other mask keeps the per-bit loop, which
-        // saves and restores exactly the same registers.
-        const uint32_t lowest = mask_ & (0u - mask_);
-        const uint32_t aboveRun = mask_ + lowest;
-        if ((aboveRun & (aboveRun - 1u)) == 0u) {
-            const unsigned first = PpcLowestSetBitIndex(mask_);
-            const unsigned end = aboveRun == 0u ? 32u : PpcLowestSetBitIndex(aboveRun);
-            firstSlot_ = static_cast<uint8_t>(first - 14u);
-            slotCount_ = static_cast<uint8_t>(end - first);
-            const size_t count = slotCount_;
-            for (size_t i = 0; i < count; ++i) {
-                saved_[firstSlot_ + i] = cpu_->fpr[first + i];
+    MKW_PPC_FORCE_INLINE explicit PpcNonvolatileFprGuard(CpuContext* cpu,
+                                                         uint32_t mask = kPpcAllNonvolatileFprMask) noexcept
+        : cpu_(cpu), mask_(cpu != nullptr ? mask & kPpcAllNonvolatileFprMask : 0u), first_(32) {
+        if (mask_ != 0 && mask_ == ~0u << __builtin_ctz(mask_)) first_ = static_cast<unsigned>(__builtin_ctz(mask_));
+        switch (first_) {
+        case 14: saved_[0] = cpu_->fpr[14]; [[fallthrough]];
+        case 15: saved_[1] = cpu_->fpr[15]; [[fallthrough]];
+        case 16: saved_[2] = cpu_->fpr[16]; [[fallthrough]];
+        case 17: saved_[3] = cpu_->fpr[17]; [[fallthrough]];
+        case 18: saved_[4] = cpu_->fpr[18]; [[fallthrough]];
+        case 19: saved_[5] = cpu_->fpr[19]; [[fallthrough]];
+        case 20: saved_[6] = cpu_->fpr[20]; [[fallthrough]];
+        case 21: saved_[7] = cpu_->fpr[21]; [[fallthrough]];
+        case 22: saved_[8] = cpu_->fpr[22]; [[fallthrough]];
+        case 23: saved_[9] = cpu_->fpr[23]; [[fallthrough]];
+        case 24: saved_[10] = cpu_->fpr[24]; [[fallthrough]];
+        case 25: saved_[11] = cpu_->fpr[25]; [[fallthrough]];
+        case 26: saved_[12] = cpu_->fpr[26]; [[fallthrough]];
+        case 27: saved_[13] = cpu_->fpr[27]; [[fallthrough]];
+        case 28: saved_[14] = cpu_->fpr[28]; [[fallthrough]];
+        case 29: saved_[15] = cpu_->fpr[29]; [[fallthrough]];
+        case 30: saved_[16] = cpu_->fpr[30]; [[fallthrough]];
+        case 31: saved_[17] = cpu_->fpr[31]; break;
+        case 32:
+            for (uint32_t b = mask_; b != 0; b &= b - 1u) {
+                const unsigned r = static_cast<unsigned>(__builtin_ctz(b));
+                saved_[r - 14u] = cpu_->fpr[r];
             }
-            return;
-        }
-        for (size_t i = 0; i < saved_.size(); ++i) {
-            if ((mask_ & (1u << (14 + i))) == 0) {
-                continue;
-            }
-            saved_[i] = cpu_->fpr[14 + i];
+            break;
+        default: break;
         }
     }
-
-    ~PpcNonvolatileFprGuard() noexcept {
-        if (!cpu_ || mask_ == 0) {
-            return;
-        }
-        if (slotCount_ != 0) {
-            const unsigned first = 14u + firstSlot_;
-            const size_t count = slotCount_;
-            for (size_t i = 0; i < count; ++i) {
-                cpu_->fpr[first + i] = saved_[firstSlot_ + i];
+    MKW_PPC_FORCE_INLINE ~PpcNonvolatileFprGuard() noexcept {
+        switch (first_) {
+        case 14: cpu_->fpr[14] = saved_[0]; [[fallthrough]];
+        case 15: cpu_->fpr[15] = saved_[1]; [[fallthrough]];
+        case 16: cpu_->fpr[16] = saved_[2]; [[fallthrough]];
+        case 17: cpu_->fpr[17] = saved_[3]; [[fallthrough]];
+        case 18: cpu_->fpr[18] = saved_[4]; [[fallthrough]];
+        case 19: cpu_->fpr[19] = saved_[5]; [[fallthrough]];
+        case 20: cpu_->fpr[20] = saved_[6]; [[fallthrough]];
+        case 21: cpu_->fpr[21] = saved_[7]; [[fallthrough]];
+        case 22: cpu_->fpr[22] = saved_[8]; [[fallthrough]];
+        case 23: cpu_->fpr[23] = saved_[9]; [[fallthrough]];
+        case 24: cpu_->fpr[24] = saved_[10]; [[fallthrough]];
+        case 25: cpu_->fpr[25] = saved_[11]; [[fallthrough]];
+        case 26: cpu_->fpr[26] = saved_[12]; [[fallthrough]];
+        case 27: cpu_->fpr[27] = saved_[13]; [[fallthrough]];
+        case 28: cpu_->fpr[28] = saved_[14]; [[fallthrough]];
+        case 29: cpu_->fpr[29] = saved_[15]; [[fallthrough]];
+        case 30: cpu_->fpr[30] = saved_[16]; [[fallthrough]];
+        case 31: cpu_->fpr[31] = saved_[17]; break;
+        case 32:
+            for (uint32_t b = mask_; b != 0; b &= b - 1u) {
+                const unsigned r = static_cast<unsigned>(__builtin_ctz(b));
+                cpu_->fpr[r] = saved_[r - 14u];
             }
-            return;
-        }
-        for (size_t i = 0; i < saved_.size(); ++i) {
-            if ((mask_ & (1u << (14 + i))) == 0) {
-                continue;
-            }
-            cpu_->fpr[14 + i] = saved_[i];
+            break;
+        default: break;
         }
     }
-
     PpcNonvolatileFprGuard(const PpcNonvolatileFprGuard&) = delete;
     PpcNonvolatileFprGuard& operator=(const PpcNonvolatileFprGuard&) = delete;
 
 private:
-    CpuContext* cpu_ = nullptr;
-    uint32_t mask_ = 0;
-    // Contiguous-run description of mask_. slotCount_ == 0 means the mask is not
-    // a single run, so the destructor mirrors the constructor's per-bit loop.
-    uint8_t firstSlot_ = 0;
-    uint8_t slotCount_ = 0;
-    // Every element selected by mask_ is written before it is read. Leaving the
-    // remaining slots uninitialized avoids zero-filling all 18 values around a
-    // call that may preserve only one or two architectural FPRs.
-    std::array<PPC_FPR, 18> saved_;
+    CpuContext* const cpu_;
+    const uint32_t mask_;
+    unsigned first_;  // the run's first register, or 32: not a run ending at f31 (or no mask)
+    PPC_FPR saved_[18];  // slot r - 14; only the mask's slots are written and read
 };
+static_assert(sizeof(PPC_FPR) == 8 && kPpcAllNonvolatileFprMask == 0xffffc000u);
 
 class PpcNonvolatileGprGuard {
 public:

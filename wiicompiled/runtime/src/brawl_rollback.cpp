@@ -12,6 +12,7 @@
 #include "brawl_online_ipc.h"
 #include "brawl_online_core.h"
 #include "memory.h"
+#include "gx_guest_write.h"
 #include "ppc_runtime.h"
 #include "save_states.h"
 #include "gekkonet.h"
@@ -42,7 +43,7 @@
 namespace BrawlRollback {
 namespace {
 struct Range { uint32_t addr, size; };
-struct BackingRange {size_t offset,end;uint8_t* data;};
+struct BackingRange {size_t offset,end;uint8_t* data;uint32_t guest;};
 #include "brawl_rollback_regions.inc"
 using Pads = std::array<uint8_t, 256>;
 struct Snapshot {
@@ -186,7 +187,7 @@ void DiscoverRegions() {
     session.backing.clear();
     size_t packedOffset=0;
     for(const auto r:session.ranges) {
-        session.backing.push_back({packedOffset,packedOffset+r.size,Memory::GetPointer(r.addr,r.size)});
+        session.backing.push_back({packedOffset,packedOffset+r.size,Memory::GetPointer(r.addr,r.size),r.addr});
         packedOffset+=r.size;
     }
     if(session.trackWrites) {
@@ -324,7 +325,8 @@ template<bool Write> MKW_PPC_FORCE_INLINE void TransferPacked(size_t& cursor,siz
     const auto& current=session.backing.at(cursor);
     if(count==64 && offset>=current.offset && offset<current.end && current.end-offset>=64) {
         auto* guest=current.data+offset-current.offset;
-        if constexpr(Write)std::memcpy(guest,bytes,64);else std::memcpy(bytes,guest,64);
+        if constexpr(Write){std::memcpy(guest,bytes,64);GxGuestWrite::NoteRestoredRange(current.guest+uint32_t(offset-current.offset),64);}
+        else std::memcpy(bytes,guest,64);
         return;
     }
     auto at=session.backing.begin()+cursor;
@@ -340,6 +342,7 @@ template<bool Write> MKW_PPC_FORCE_INLINE void TransferPacked(size_t& cursor,siz
         } else {
             if constexpr(Write)std::memcpy(guest,bytes,n);else std::memcpy(bytes,guest,n);
         }
+        if constexpr(Write)GxGuestWrite::NoteRestoredRange(at->guest+uint32_t(offset-at->offset),uint32_t(n));
         bytes+=n;offset+=n;count-=n;
         if(count)++at;
     }
@@ -428,11 +431,13 @@ void Load(int frame,CpuContext* ctx) {
         auto read=[cursor=size_t{0}](size_t offset,uint8_t* out,size_t count) mutable {TransferPacked<false>(cursor,offset,out,count);};
         auto write=[cursor=size_t{0}](size_t offset,const uint8_t* in,size_t count) mutable {TransferPacked<true>(cursor,offset,const_cast<uint8_t*>(in),count);};
         session.incremental.Restore(frame,session.dirtyAnchor,dirty,read,write);
+        GxGuestWrite::BumpRestoredPages();  // what the restore rewrote, for the GX caches (gx_guest_write.h)
         examined=session.incremental.lastRestoreReadBytes;written=session.incremental.lastRestoreWriteBytes;
     } else {
         const auto& bytes=session.fullSnapshots?s.bytes:session.incremental.View(frame);
         size_t pos=0;
-        for(auto r:session.ranges){std::memcpy(Memory::GetPointer(r.addr,r.size),bytes.data()+pos,r.size);pos+=r.size;}
+        for(auto r:session.ranges){std::memcpy(Memory::GetPointer(r.addr,r.size),bytes.data()+pos,r.size);pos+=r.size;GxGuestWrite::NoteRestoredRange(r.addr,r.size);}
+        GxGuestWrite::BumpRestoredPages();
     }
     if(session.verifySnapshots) {
         size_t pos=0;
