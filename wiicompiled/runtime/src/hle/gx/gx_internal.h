@@ -255,10 +255,25 @@ struct HleGxState {
     GXAttrType vtxDesc[26]{};
     VtxAttrFmt vtxAttrFmt[8][26]{};
     // Display-list scans key their decoded index bounds by the active vertex
-    // layout. Most display lists reuse that layout, so recompute its content
-    // hash only after a real VCD/VAT mutation.
+    // layout. Most display lists reuse that layout, so its content hash is kept
+    // by parts (part 0: vtxDesc; part 1 + f: vtxAttrFmt[f]) and only the parts a
+    // real VCD/VAT mutation touched are rehashed; vtxLayoutHash combines the nine.
+    // vtxLayoutDirty: bit per part whose vtxPartHash is stale, and
+    // kVtxLayoutRecombine when only the combination is.
+    static constexpr uint32_t kVtxPartDesc = 1u;
+    static constexpr uint32_t kVtxPartsAll = 0x1FFu;
+    static constexpr uint32_t kVtxLayoutRecombine = 1u << 9;
+    static constexpr uint32_t VtxPartFmt(uint32_t fmt) noexcept { return 2u << fmt; }
     uint64_t vtxLayoutHash = 0;
-    bool vtxLayoutHashDirty = true;
+    uint64_t vtxPartHash[9]{};
+    uint32_t vtxLayoutDirty = kVtxPartsAll;
+    // A label per part, fresh from a process-wide counter (NextVtxPartLabel) at
+    // every mutation of that part, and copied only together with the part's
+    // contents (snapshots, the draw workers' state hand-off). So two equal labels
+    // mean equal contents, on any thread: the applied-state mirrors in gx_dl.cpp
+    // record the label of what they copied and skip the compare when it matches.
+    // Label 0 is the default contents every thread starts with.
+    uint64_t vtxPartLabel[9]{};
     // Bumped on every real vtxDesc/vtxAttrFmt mutation. Consumers that mirror
     // this state (gx_dl.cpp's applied-state mirror) use it to detect that a
     // republish would be a no-op.
@@ -286,13 +301,21 @@ struct HleGxState {
     size_t fifoByteCount = 0;
 
     void ResetVertex();
-    void InvalidateVtxLayoutHash() noexcept {
-        vtxLayoutHashDirty = true;
+    // `parts`: the parts (kVtxPartDesc, VtxPartFmt(f)) whose contents changed.
+    void InvalidateVtxLayoutParts(uint32_t parts) noexcept {
+        vtxLayoutDirty |= parts;
         ++vtxStateGeneration;
+        for (uint32_t m = parts; m != 0; m &= m - 1) vtxPartLabel[__builtin_ctz(m)] = NextVtxPartLabel();
     }
+    static uint64_t NextVtxPartLabel() noexcept;
     GXAttr NextEnabledAttr(int startAttr);
     int GetExpectedCompCount(GXAttr attr, const VtxAttrFmt& fmt);
 };
+
+inline std::atomic<uint64_t> g_vtxPartLabelCounter{1};
+inline uint64_t HleGxState::NextVtxPartLabel() noexcept {
+    return g_vtxPartLabelCounter.fetch_add(1, std::memory_order_relaxed);
+}
 
 struct TexCopyState {
     uint16_t srcLeft = 0;

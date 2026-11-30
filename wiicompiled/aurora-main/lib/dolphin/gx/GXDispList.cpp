@@ -119,6 +119,33 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
   process_display_list(static_cast<const u8*>(data), nbytes, true);
 }
 
+// GXCallDisplayList for a list the caller may call again with the same bytes (runtime hle/gx/gx_dl.cpp, on a
+// display-list scan-cache hit): *id (the caller's, 0 at first) names the bytes in the GX thread's store, so a list it
+// already holds goes over as the id alone instead of a copy (gx_worker.hpp submit_display_list_stored). The caller
+// guarantees `data` holds exactly the bytes first sent under *id. Otherwise as GXCallDisplayList.
+void GXCallDisplayListStored(const void* data, u32 nbytes, uint32_t* id) {
+  if (__gx->dirtyState != 0) {
+    __GXSetDirtyState();
+  }
+  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
+    __GXSendFlushPrim();
+  }
+  if (aurora::gx::fifo::detail::sInDisplayList) {
+    aurora::gx::fifo::write_data(data, nbytes);
+    return;
+  }
+  aurora::gx::fifo::drain();
+  if (aurora::gx::worker::producer()) {
+    aurora::gx::worker::submit_display_list_stored(static_cast<const u8*>(data), nbytes, true, id);
+    return;
+  }
+  process_display_list(static_cast<const u8*>(data), nbytes, true);
+}
+
+// Drops the GX thread's stored lists (in stream order): every id GXCallDisplayListStored gave out names nothing after
+// this, so a list called with one is copied and stored again. Producer thread; a no-op elsewhere.
+void GXClearStoredDisplayLists() { aurora::gx::worker::clear_stored_display_lists(); }
+
 // GXCallDisplayList for the native nw4r g3d path's lists with draws (runtime hle/gx/gx_dl.cpp): the same, except that
 // the list's draw commands may be submitted from a compiled form (fifo::submit_compiled_draw_list, keyed by digest,
 // the list's content digest) instead of being decoded, when that gives the same result.

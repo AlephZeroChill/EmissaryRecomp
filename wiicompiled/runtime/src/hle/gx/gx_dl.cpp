@@ -1,5 +1,7 @@
 extern "C" void aurora_spm_vtx_state(uint8_t* desc26, uint8_t* fmt8x26x3);
 extern "C" void GXCallDisplayListCompiled(const void* data, uint32_t nbytes, uint64_t digest);  // GXDispList.cpp
+extern "C" void GXCallDisplayListStored(const void* data, uint32_t nbytes, uint32_t* id);        // GXDispList.cpp
+extern "C" void GXClearStoredDisplayLists();                                                    // GXDispList.cpp
 extern "C" void aurora_gx_sync();  // aurora.cpp: wait for Aurora's GX thread (no-op when it is off)
 #include "gx_internal.h"
 #include "runtime_log.h"
@@ -367,7 +369,9 @@ struct HleGxVertexStateSnapshot {
     SnapshotVtxArray vtxArray[26];
     GXVtxFmt currentVtxFmt;
     uint64_t vtxLayoutHash;
-    bool vtxLayoutHashDirty;
+    uint64_t vtxPartHash[9];
+    uint64_t vtxPartLabel[9];
+    uint32_t vtxLayoutDirty;
     // Bit per vtxAttrFmt row carried in this snapshot.
     uint32_t vtxAttrFmtRows;
     bool hasVtxDesc;
@@ -377,14 +381,20 @@ struct HleGxVertexStateSnapshot {
 
 constexpr uint32_t kAllVtxAttrFmtRows = 0xFFu;
 
+static void CaptureVtxLayoutBookkeeping(HleGxVertexStateSnapshot& snapshot) {
+    snapshot.vtxLayoutHash = g_hleGxState.vtxLayoutHash;
+    std::memcpy(snapshot.vtxPartHash, g_hleGxState.vtxPartHash, sizeof(snapshot.vtxPartHash));
+    std::memcpy(snapshot.vtxPartLabel, g_hleGxState.vtxPartLabel, sizeof(snapshot.vtxPartLabel));
+    snapshot.vtxLayoutDirty = g_hleGxState.vtxLayoutDirty;
+}
+
 static HleGxVertexStateSnapshot CaptureGxVertexState() {
     HleGxVertexStateSnapshot snapshot;
     std::memcpy(snapshot.vtxDesc, g_hleGxState.vtxDesc, sizeof(snapshot.vtxDesc));
     std::memcpy(snapshot.vtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(snapshot.vtxAttrFmt));
     std::memcpy(snapshot.vtxArray, g_hleGxState.vtxArray, sizeof(snapshot.vtxArray));
     snapshot.currentVtxFmt = g_hleGxState.currentVtxFmt;
-    snapshot.vtxLayoutHash = g_hleGxState.vtxLayoutHash;
-    snapshot.vtxLayoutHashDirty = g_hleGxState.vtxLayoutHashDirty;
+    CaptureVtxLayoutBookkeeping(snapshot);
     snapshot.vtxAttrFmtRows = kAllVtxAttrFmtRows;
     snapshot.hasVtxDesc = true;
     snapshot.hasVtxArray = true;
@@ -413,8 +423,23 @@ static void RestoreGxVertexState(const HleGxVertexStateSnapshot& snapshot) {
     if (snapshot.hasCurrentVtxFmt) {
         g_hleGxState.currentVtxFmt = snapshot.currentVtxFmt;
     }
-    g_hleGxState.vtxLayoutHash = snapshot.vtxLayoutHash;
-    g_hleGxState.vtxLayoutHashDirty = snapshot.vtxLayoutHashDirty;
+    // The restored parts take back their hashes and labels with their contents (a label names those contents, so the
+    // applied-state mirrors may match it again); the parts not carried were not changed since the capture.
+    const uint32_t parts = (snapshot.hasVtxDesc ? HleGxState::kVtxPartDesc : 0u) | (snapshot.vtxAttrFmtRows << 1);
+    if (parts == HleGxState::kVtxPartsAll) {
+        g_hleGxState.vtxLayoutHash = snapshot.vtxLayoutHash;
+        std::memcpy(g_hleGxState.vtxPartHash, snapshot.vtxPartHash, sizeof(snapshot.vtxPartHash));
+        std::memcpy(g_hleGxState.vtxPartLabel, snapshot.vtxPartLabel, sizeof(snapshot.vtxPartLabel));
+        g_hleGxState.vtxLayoutDirty = snapshot.vtxLayoutDirty;
+    } else if (parts != 0) {
+        for (uint32_t m = parts; m != 0; m &= m - 1) {
+            const int part = __builtin_ctz(m);
+            g_hleGxState.vtxPartHash[part] = snapshot.vtxPartHash[part];
+            g_hleGxState.vtxPartLabel[part] = snapshot.vtxPartLabel[part];
+        }
+        g_hleGxState.vtxLayoutDirty = (g_hleGxState.vtxLayoutDirty & ~parts) | (snapshot.vtxLayoutDirty & parts) |
+                                      HleGxState::kVtxLayoutRecombine;
+    }
     // The wholesale desc/attr-fmt overwrite above bypasses the per-field change
     // checks that normally bump this, so mirrors must be told to resync.
     ++g_hleGxState.vtxStateGeneration;
@@ -479,8 +504,7 @@ static void CaptureGxVertexStateForCpWrites(const std::vector<DlCpWrite>& writes
     if (snapshot.hasVtxArray) {
         std::memcpy(snapshot.vtxArray, g_hleGxState.vtxArray, sizeof(snapshot.vtxArray));
     }
-    snapshot.vtxLayoutHash = g_hleGxState.vtxLayoutHash;
-    snapshot.vtxLayoutHashDirty = g_hleGxState.vtxLayoutHashDirty;
+    CaptureVtxLayoutBookkeeping(snapshot);
 }
 
 struct DlScanCacheEntry {
@@ -520,6 +544,14 @@ struct DlScanCacheRecord {
     DlScanCacheEntry result{};
     std::vector<DlCpWrite> cpWrites{};
     std::vector<uint8_t> flattened{};
+    // The GX thread's id for the one stream a hit on this record hands Aurora (GXCallDisplayListStored), lists with
+    // draws only: the list's own bytes, or `flattened`. The flattened stream is fixed once stored; the list's bytes
+    // are the ones the digest was taken from on a hit, by the write generations (rollback restores bump them too,
+    // gx_guest_write.h BumpRestoredPages) or a new digest - the same trust a hit already puts in the recorded CP
+    // writes, index ranges and flattened copy. So the stream equals the bytes first sent under this id. 0: none yet;
+    // a replaced record starts again at 0. Set on the first hit (misses keep plain copies). Register-only lists stay
+    // copies (see their call).
+    mutable uint32_t storedListId = 0;
 };
 
 // A direct-mapped front for the map, by the same key: a hit reads this table's slot and the record's first line,
@@ -545,29 +577,34 @@ struct DlScanCacheState {
 };
 
 static uint64_t HashScanLayoutState() {
-    if (!g_hleGxState.vtxLayoutHashDirty) {
-        return g_hleGxState.vtxLayoutHash;
+    HleGxState& st = g_hleGxState;
+    const uint32_t dirty = st.vtxLayoutDirty;
+    if (dirty == 0) {
+        return st.vtxLayoutHash;
     }
-    // The same 650 values the FNV-1 mix used to take one at a time, packed and hashed in one XXH3 pass.
-    // The hash is only an in-process cache key (equal layouts give equal keys either way); FNV's serial
-    // multiply chain cost ~0.7 us per layout change, and the layout changes dozens of times a frame.
-    std::array<uint32_t, 26 + 8 * 26 * 3> packed;
-    size_t n = 0;
-    for (int attr = 0; attr < 26; ++attr) {
-        packed[n++] = static_cast<uint32_t>(g_hleGxState.vtxDesc[attr]);
+    // The same 650 values the FNV-1 mix used to take one at a time, packed (values, not bytes: the formats have
+    // padding) and hashed by part: the descriptor and each format row, then the nine part hashes together. The hash is
+    // only an in-process cache key (equal layouts give equal keys); a VCD/VAT write changes one part, and the layout
+    // changes dozens of times a frame, so only the parts that changed are hashed again.
+    if (dirty & HleGxState::kVtxPartDesc) {
+        uint32_t packed[26];
+        for (int attr = 0; attr < 26; ++attr) packed[attr] = static_cast<uint32_t>(st.vtxDesc[attr]);
+        st.vtxPartHash[0] = static_cast<uint64_t>(XXH3_64bits(packed, sizeof(packed)));
     }
-    for (int fmt = 0; fmt < 8; ++fmt) {
+    for (uint32_t m = (dirty >> 1) & 0xFFu; m != 0; m &= m - 1) {
+        const int fmt = __builtin_ctz(m);
+        uint32_t packed[26 * 3];
         for (int attr = 0; attr < 26; ++attr) {
-            const auto& f = g_hleGxState.vtxAttrFmt[fmt][attr];
-            packed[n++] = static_cast<uint32_t>(f.cnt);
-            packed[n++] = static_cast<uint32_t>(f.type);
-            packed[n++] = static_cast<uint32_t>(f.frac);
+            const auto& f = st.vtxAttrFmt[fmt][attr];
+            packed[attr * 3 + 0] = static_cast<uint32_t>(f.cnt);
+            packed[attr * 3 + 1] = static_cast<uint32_t>(f.type);
+            packed[attr * 3 + 2] = static_cast<uint32_t>(f.frac);
         }
+        st.vtxPartHash[1 + fmt] = static_cast<uint64_t>(XXH3_64bits(packed, sizeof(packed)));
     }
-    const uint64_t hash = static_cast<uint64_t>(XXH3_64bits(packed.data(), sizeof(packed)));
-    g_hleGxState.vtxLayoutHash = hash;
-    g_hleGxState.vtxLayoutHashDirty = false;
-    return g_hleGxState.vtxLayoutHash;
+    st.vtxLayoutHash = static_cast<uint64_t>(XXH3_64bits(st.vtxPartHash, sizeof(st.vtxPartHash)));
+    st.vtxLayoutDirty = 0;
+    return st.vtxLayoutHash;
 }
 
 static uint64_t DlScanCacheKey(uint32_t listAddr, uint32_t nbytes, uint64_t layoutHash) {
@@ -657,6 +694,7 @@ static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layout
         s_cache.entries.clear();
         s_cache.ClearFront();
         s_cache.storedCommandBytes = 0;
+        GXClearStoredDisplayLists();  // the records' ids went with them: drop what they named, in stream order
         replacing = false;
         replacedBytes = 0;
     }
@@ -1144,11 +1182,25 @@ static thread_local std::array<AppliedArrayState, GX_VA_MAX_ATTR> s_appliedArray
 static thread_local bool s_appliedVtxStateMatchesHle = false;
 static thread_local uint32_t s_appliedVtxStateGeneration = 0;
 
+// The HleGxState::vtxPartLabel of the contents each mirror copy was last made equal to, so an equal label proves the
+// compare below would find them equal and skips it (a different label falls through to the compare). Every write of
+// the mirror arrays sets these or clears them. s_appliedVtxDescLabel: s_appliedVtxDesc and s_appliedSourceVtxDesc
+// (GX_VA_NBT aside); s_vtxDescMemoLabel: s_vtxDescMemo; s_appliedVtxAttrFmtLabel[f]: s_appliedVtxAttrFmt[f].
+constexpr uint64_t kNoVtxPartLabel = ~uint64_t{0};
+static thread_local uint64_t s_appliedVtxDescLabel = kNoVtxPartLabel;
+static thread_local uint64_t s_vtxDescMemoLabel = kNoVtxPartLabel;
+static thread_local uint64_t s_appliedVtxAttrFmtLabel[8] = {kNoVtxPartLabel, kNoVtxPartLabel, kNoVtxPartLabel,
+                                                            kNoVtxPartLabel, kNoVtxPartLabel, kNoVtxPartLabel,
+                                                            kNoVtxPartLabel, kNoVtxPartLabel};
+
 static void InvalidateAppliedAuroraState() {
     s_appliedVtxDescValid = false;
     s_vtxDescMemoValid = false;
     s_appliedVtxAttrFmtValid = false;
     s_appliedVtxStateMatchesHle = false;
+    s_appliedVtxDescLabel = kNoVtxPartLabel;
+    s_vtxDescMemoLabel = kNoVtxPartLabel;
+    for (auto& label : s_appliedVtxAttrFmtLabel) label = kNoVtxPartLabel;
     for (auto& array : s_appliedArrays) {
         array.valid = false;
     }
@@ -1173,6 +1225,8 @@ static void SyncAppliedVtxStateFromHleReal() {
 
     std::memcpy(s_appliedVtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(g_hleGxState.vtxAttrFmt));
     s_appliedVtxAttrFmtValid = true;
+    s_appliedVtxDescLabel = g_hleGxState.vtxPartLabel[0];
+    for (int fmt = 0; fmt < 8; ++fmt) s_appliedVtxAttrFmtLabel[fmt] = g_hleGxState.vtxPartLabel[1 + fmt];
 
     s_appliedVtxStateMatchesHle = true;
     s_appliedVtxStateGeneration = g_hleGxState.vtxStateGeneration;
@@ -1205,11 +1259,19 @@ static bool AuroraVtxDescMatchesLive(GXAttr attr, GXAttrType expected) {
 static void ApplyAuroraVtxDesc() {
     static_assert(GX_VA_NBT == 25 && sizeof(g_hleGxState.vtxDesc) == 26 * sizeof(GXAttrType));
     constexpr size_t kMemoBytes = sizeof(s_vtxDescMemo);
-    if (s_vtxDescMemoValid && s_appliedVtxDescValid && GXShadowVcd() == s_vtxDescMemoShadow &&
-        std::memcmp(g_hleGxState.vtxDesc, s_vtxDescMemo.data(), kMemoBytes) == 0 &&
-        std::memcmp(s_appliedVtxDesc.data(), s_vtxDescMemo.data(), kMemoBytes) == 0 &&
-        std::memcmp(s_appliedSourceVtxDesc.data(), s_vtxDescMemo.data(), kMemoBytes) == 0) {
-        return;
+    const uint64_t label = g_hleGxState.vtxPartLabel[0];
+    if (s_vtxDescMemoValid && s_appliedVtxDescValid && GXShadowVcd() == s_vtxDescMemoShadow) {
+        // Equal labels: the descriptor, the memo and both mirrors are all the contents that label names.
+        if (s_vtxDescMemoLabel == label && s_appliedVtxDescLabel == label) {
+            return;
+        }
+        if (std::memcmp(g_hleGxState.vtxDesc, s_vtxDescMemo.data(), kMemoBytes) == 0 &&
+            std::memcmp(s_appliedVtxDesc.data(), s_vtxDescMemo.data(), kMemoBytes) == 0 &&
+            std::memcmp(s_appliedSourceVtxDesc.data(), s_vtxDescMemo.data(), kMemoBytes) == 0) {
+            s_vtxDescMemoLabel = label;
+            s_appliedVtxDescLabel = label;
+            return;
+        }
     }
     const bool hadValidState = s_appliedVtxDescValid;
     if (!hadValidState) {
@@ -1237,7 +1299,9 @@ static void ApplyAuroraVtxDesc() {
         }
     }
     s_appliedVtxDescValid = true;
+    s_appliedVtxDescLabel = label;  // every entry but GX_VA_NBT now equals the descriptor's, in both mirrors
     std::memcpy(s_vtxDescMemo.data(), g_hleGxState.vtxDesc, kMemoBytes);
+    s_vtxDescMemoLabel = label;
     s_vtxDescMemoShadow = GXShadowVcd();
     s_vtxDescMemoValid = true;
 }
@@ -1253,11 +1317,16 @@ static uint32_t GetIndexedAttrElementSizeBytes(GXAttr attr, const VtxAttrFmt& fm
 
 static void ApplyAuroraVtxAttrFmt(GXVtxFmt fmt) {
     const bool hadValidState = s_appliedVtxAttrFmtValid;
+    const uint64_t label = g_hleGxState.vtxPartLabel[1 + fmt];
     // The row is byte-identical to what was last applied: the loop below would skip every attribute. One compare
     // instead of 24 per display list (6% of the main thread in the menus); any difference, padding included,
-    // takes the exact per-attribute path.
+    // takes the exact per-attribute path. An equal label proves the compare equal without making it.
+    if (hadValidState && s_appliedVtxAttrFmtLabel[fmt] == label) {
+        return;
+    }
     if (hadValidState && std::memcmp(s_appliedVtxAttrFmt[fmt], g_hleGxState.vtxAttrFmt[fmt],
                                      sizeof(s_appliedVtxAttrFmt[fmt])) == 0) {
+        s_appliedVtxAttrFmtLabel[fmt] = label;
         return;
     }
     // Rows other than `fmt` keep their contents and every write below copies
@@ -1279,6 +1348,7 @@ static void ApplyAuroraVtxAttrFmt(GXVtxFmt fmt) {
     // Mirror the whole row (the never-applied NBT and matrix-index entries too, as the full republish does), so an
     // unchanged row matches the compare above next time.
     std::memcpy(s_appliedVtxAttrFmt[fmt], g_hleGxState.vtxAttrFmt[fmt], sizeof(s_appliedVtxAttrFmt[fmt]));
+    s_appliedVtxAttrFmtLabel[fmt] = label;
     s_appliedVtxAttrFmtValid = true;
 }
 
@@ -1513,6 +1583,10 @@ extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes) {
             }
             EnsureAuroraFrameActive();
             GXMarkFrameWork();
+            // Always copied, never by reference (GXCallDisplayListStored): register-only lists include material
+            // TEV color lists the game animates with plain stores and no data-cache flush, so a hit (write
+            // generations) does not mean their bytes are unchanged. Only mayContainDraw is taken from such a
+            // record, and it stays right.
             GXCallDisplayList(list, nbytes);
             // The republish is required even for register-only lists (verified by
             // experiment: dropping it corrupts in-race geometry decode). It is
@@ -1643,7 +1717,11 @@ extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes) {
                 HZ_DL_MARK(hzAurora);
                 EnsureAuroraFrameActive();
                 GXMarkFrameWork();
-                GXCallDisplayList(auroraStream, auroraStreamBytes);
+                // A hit's stream is its record's (the list, or the record's flattened copy): sent by reference.
+                if (cached != nullptr)
+                    GXCallDisplayListStored(auroraStream, auroraStreamBytes, &cached->storedListId);
+                else
+                    GXCallDisplayList(auroraStream, auroraStreamBytes);
                 HZ_DL_SPAN(kHzDlAuroraTicks, hzAurora);
                 // No flip back to GX_DIRECT here
                 HZ_DL_MARK(hzSync);
@@ -1673,6 +1751,8 @@ extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes) {
                 // by the list's content digest (GXCallDisplayListCompiled falls back to decoding the bytes).
                 if (g3dn::g_nativeDraw && probe.digestValid)
                     GXCallDisplayListCompiled(list, nbytes, probe.contentDigest);
+                else if (cached != nullptr)
+                    GXCallDisplayListStored(list, nbytes, &cached->storedListId);
                 else
                     GXCallDisplayList(list, nbytes);
                 HZ_DL_SPAN(kHzDlAuroraTicks, hzAurora);
@@ -2158,12 +2238,12 @@ void ApplyListImage(const ListMirrorImage& im) {
                              st.vtxDesc[GX_VA_NBT] != GX_NONE;
         std::memcpy(st.vtxDesc, im.desc, 13 * sizeof(GXAttrType));
         st.vtxDesc[GX_VA_NBT] = GX_NONE;
-        if (changed) st.InvalidateVtxLayoutHash();
+        if (changed) st.InvalidateVtxLayoutParts(HleGxState::kVtxPartDesc);
     }
     if (im.vcdHi) {  // VcdHi: the texture coordinate descriptors
         const bool changed = std::memcmp(&st.vtxDesc[GX_VA_TEX0], &im.desc[GX_VA_TEX0], 8 * sizeof(GXAttrType)) != 0;
         std::memcpy(&st.vtxDesc[GX_VA_TEX0], &im.desc[GX_VA_TEX0], 8 * sizeof(GXAttrType));
-        if (changed) st.InvalidateVtxLayoutHash();
+        if (changed) st.InvalidateVtxLayoutParts(HleGxState::kVtxPartDesc);
     }
     if (im.vat != 0) {
         VtxAttrFmt* attrs = st.vtxAttrFmt[im.fmt];
@@ -2183,18 +2263,18 @@ void ApplyListImage(const ListMirrorImage& im) {
         if ((im.vat & 1u) != 0) {  // VatA: position, normal, both colours, texture 0
             bool changed = false;
             for (int attr = GX_VA_POS; attr <= GX_VA_TEX0; ++attr) put(attr, true, true, changed);
-            if (changed) st.InvalidateVtxLayoutHash();
+            if (changed) st.InvalidateVtxLayoutParts(HleGxState::VtxPartFmt(im.fmt));
         }
         if ((im.vat & 2u) != 0) {  // VatB: textures 1-4 count and type, 1-3 fraction
             bool changed = false;
             for (int tex = 1; tex <= 4; ++tex) put(GX_VA_TEX0 + tex, true, tex != 4, changed);
-            if (changed) st.InvalidateVtxLayoutHash();
+            if (changed) st.InvalidateVtxLayoutParts(HleGxState::VtxPartFmt(im.fmt));
         }
         if ((im.vat & 4u) != 0) {  // VatC: texture 4 fraction, textures 5-7
             bool changed = false;
             put(GX_VA_TEX0 + 4, false, true, changed);
             for (int tex = 5; tex <= 7; ++tex) put(GX_VA_TEX0 + tex, true, true, changed);
-            if (changed) st.InvalidateVtxLayoutHash();
+            if (changed) st.InvalidateVtxLayoutParts(HleGxState::VtxPartFmt(im.fmt));
         }
     }
     for (uint32_t m = im.baseMask; m != 0; m &= m - 1) {
@@ -2212,22 +2292,32 @@ struct ListMirrorFields {
     GXAttrType desc[26];
     VtxAttrFmt attrs[GX_MAX_VTXFMT][26];
     HleGxState::VtxArray arrays[26];
+    uint64_t partHash[9];
+    uint64_t partLabel[9];
+    uint64_t layoutHash;
     uint32_t generation;
-    bool dirty;
+    uint32_t dirty;
     void Save() {
         std::memcpy(desc, g_hleGxState.vtxDesc, sizeof(desc));
         std::memcpy(attrs, g_hleGxState.vtxAttrFmt, sizeof(attrs));
         std::memcpy(arrays, g_hleGxState.vtxArray, sizeof(arrays));
+        std::memcpy(partHash, g_hleGxState.vtxPartHash, sizeof(partHash));
+        std::memcpy(partLabel, g_hleGxState.vtxPartLabel, sizeof(partLabel));
+        layoutHash = g_hleGxState.vtxLayoutHash;
         generation = g_hleGxState.vtxStateGeneration;
-        dirty = g_hleGxState.vtxLayoutHashDirty;
+        dirty = g_hleGxState.vtxLayoutDirty;
     }
     void Load() const {
         std::memcpy(g_hleGxState.vtxDesc, desc, sizeof(desc));
         std::memcpy(g_hleGxState.vtxAttrFmt, attrs, sizeof(attrs));
         std::memcpy(g_hleGxState.vtxArray, arrays, sizeof(arrays));
+        std::memcpy(g_hleGxState.vtxPartHash, partHash, sizeof(partHash));
+        std::memcpy(g_hleGxState.vtxPartLabel, partLabel, sizeof(partLabel));
+        g_hleGxState.vtxLayoutHash = layoutHash;
         g_hleGxState.vtxStateGeneration = generation;
-        g_hleGxState.vtxLayoutHashDirty = dirty;
+        g_hleGxState.vtxLayoutDirty = dirty;
     }
+    // Not the labels (each path takes fresh ones) nor the hashes (stale where dirty): the contents and dirty parts.
     bool Same(const ListMirrorFields& o) const {
         return std::memcmp(desc, o.desc, sizeof(desc)) == 0 && std::memcmp(attrs, o.attrs, sizeof(attrs)) == 0 &&
                std::memcmp(arrays, o.arrays, sizeof(arrays)) == 0 && generation == o.generation && dirty == o.dirty;

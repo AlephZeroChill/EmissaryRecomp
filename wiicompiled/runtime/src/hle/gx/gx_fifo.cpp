@@ -1363,7 +1363,9 @@ struct HleVertexState {
     GXAttrType vtxDesc[26];
     VtxAttrFmt vtxAttrFmt[8][26];
     uint64_t vtxLayoutHash;
-    bool vtxLayoutHashDirty;
+    uint64_t vtxPartHash[9];
+    uint64_t vtxPartLabel[9];
+    uint32_t vtxLayoutDirty;
     uint32_t vtxStateGeneration;
     HleGxState::VtxArray vtxArray[26];
     GXVtxFmt currentVtxFmt;
@@ -1375,7 +1377,9 @@ extern "C" void GX_HLE_SaveVertexState(void* out) {
     std::memcpy(s.vtxDesc, g_hleGxState.vtxDesc, sizeof(s.vtxDesc));
     std::memcpy(s.vtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(s.vtxAttrFmt));
     s.vtxLayoutHash = g_hleGxState.vtxLayoutHash;
-    s.vtxLayoutHashDirty = g_hleGxState.vtxLayoutHashDirty;
+    std::memcpy(s.vtxPartHash, g_hleGxState.vtxPartHash, sizeof(s.vtxPartHash));
+    std::memcpy(s.vtxPartLabel, g_hleGxState.vtxPartLabel, sizeof(s.vtxPartLabel));
+    s.vtxLayoutDirty = g_hleGxState.vtxLayoutDirty;
     s.vtxStateGeneration = g_hleGxState.vtxStateGeneration;
     std::memcpy(s.vtxArray, g_hleGxState.vtxArray, sizeof(s.vtxArray));
     s.currentVtxFmt = g_hleGxState.currentVtxFmt;
@@ -1387,7 +1391,10 @@ extern "C" void GX_HLE_LoadVertexState(const void* in) {
     std::memcpy(g_hleGxState.vtxDesc, s.vtxDesc, sizeof(s.vtxDesc));
     std::memcpy(g_hleGxState.vtxAttrFmt, s.vtxAttrFmt, sizeof(s.vtxAttrFmt));
     g_hleGxState.vtxLayoutHash = s.vtxLayoutHash;
-    g_hleGxState.vtxLayoutHashDirty = s.vtxLayoutHashDirty;
+    // The labels come with the contents they name (labels are unique process-wide, so another thread's are sound).
+    std::memcpy(g_hleGxState.vtxPartHash, s.vtxPartHash, sizeof(s.vtxPartHash));
+    std::memcpy(g_hleGxState.vtxPartLabel, s.vtxPartLabel, sizeof(s.vtxPartLabel));
+    g_hleGxState.vtxLayoutDirty = s.vtxLayoutDirty;
     g_hleGxState.vtxStateGeneration = s.vtxStateGeneration;
     std::memcpy(g_hleGxState.vtxArray, s.vtxArray, sizeof(s.vtxArray));
     g_hleGxState.currentVtxFmt = s.currentVtxFmt;
@@ -1594,7 +1601,7 @@ extern "C" void GX_HLE_VtxRewritesFinish(const void* saved) {
         }
     }
     if (s_rw.curFmt) g_hleGxState.currentVtxFmt = s.currentVtxFmt;
-    g_hleGxState.InvalidateVtxLayoutHash();
+    g_hleGxState.InvalidateVtxLayoutParts(HleGxState::kVtxPartsAll);
     s_rw = VtxRewrites{};
     s_rwLog.clear();
     s_rwLogDescs.clear();
