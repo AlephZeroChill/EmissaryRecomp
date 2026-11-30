@@ -44,6 +44,8 @@ int64_t TakeMaxBehindNs();
 void SetPresentPacing(bool on, bool lead);
 // The pacing's counters since SetPresentPacing(true), one line (logged at the match's end).
 void PacingReport(char* out, size_t size);
+// The boot's fast-forward (DetClock::SetBootFastForward).
+void SetBootFastForward(bool on, uint64_t until_ticks);
 // The audio clock's waits for rollback re-runs and the fast playbacks' mute (the core's Engine::SetRollbackAudioWaits,
 // AddRollbackAudioPause, SetPlaybackMuted; hle_stubs.h Audio_HLE_SetRollbackWaits). SetLoadWait holds the audio too.
 void SetAudioWaits(bool wait);
@@ -74,6 +76,8 @@ void ScreenMessage(const char* text, uint32_t ms, uint32_t argb);
 void StopGame();
 // The width over height the game's picture is shown at (DisplaySettings::PictureAspect; 0 = not known yet).
 float DrawAspect();
+// The current scene's name (SaveStates::SceneName; "" for none) into `out`.
+bool SceneName(char* out, size_t size);
 // The SD card image the game plays from (SdCard::PlainImagePath; "" for none), into `out` (NUL-terminated): the
 // core reads P+'s Special Versus box from it (Online/SpecialAssets.h). False when there is none or it is too long.
 bool SdCardImage(char* out, size_t size);
