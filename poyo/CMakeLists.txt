@@ -1,5 +1,5 @@
-# Poyo: a PowerPC 750CL (Broadway) AOT + JIT recompilation engine. Standalone: nothing outside this directory is
-# needed to build it (xbyak is vendored in third_party/). Explicit source lists per module; no globbing.
+# Poyo: a PowerPC 750CL (Broadway) AOT + JIT recompilation engine. Standalone with zero third-party dependencies;
+# everything needed to build it is in this tree. Explicit source lists per module; no globbing.
 cmake_minimum_required(VERSION 3.24)
 project(poyo LANGUAGES CXX)
 

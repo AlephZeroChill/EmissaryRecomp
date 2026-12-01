@@ -31,7 +31,7 @@ poyo/
   src/mem/          address-space layout, guest memory window, executable memory, dirty map, snapshots
   src/ir/           IR, SSA builder, verifier, IR interpreter, passes, register allocation
   src/frontend/     region discovery and PPC -> IR lowering
-  src/backend/x64/  x86-64 emitter (xbyak, vendored in third_party/)
+  src/backend/x64/  x86-64 emitter (own TPDE-style TextWriter + CodeWriter, zero third-party deps)
   src/backend/a64/  AArch64 emitter (own encoder)
   src/runtime/      engine: dispatch, code cache, invalidation, hooks, disk cache
   src/loader/       DOL / REL parsing, Gecko code handling, AOT lifting
@@ -568,3 +568,8 @@ core, rollback and the benchmark: ~10 s per replay run, valid only when replay c
      publication (`InstallDragoonLocked`), stale Baseline revival after SDA initialization (`SdaChangedLocked` /
      `ReviveLocked`), FP-environment compare-branch fusion guards, `Op::CallHelper` operand remapping in Dragoon passes,
      and AArch64 perf-map stub naming (`Backend::HelperStubName`).
+  4. *Zero third-party dependencies (`x64_emitter`)*: replaced vendored `third_party/xbyak/` (~9.1k lines) with a
+     Poyo-native ~790-line TPDE-style growing `TextWriter` + minimal x86-64 `CodeWriter` (`src/backend/x64/x64_emitter.{h,cpp}`),
+     eliminating the 8-attempt buffer-retry loop, thread-local `Xbyak::GetError()` state, `Xbyak::LabelManager` hash
+     maps, and `Xbyak::Operand` slicing hazards; verified 249/249 instruction/addressing cases bit-for-bit against
+     GNU `as` (`poyo_backend_x64_encoder_tests`).

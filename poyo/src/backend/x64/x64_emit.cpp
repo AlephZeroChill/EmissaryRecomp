@@ -18,7 +18,7 @@
 
 namespace poyo::backend::x64 {
 
-using namespace Xbyak::util;
+using namespace regs;
 using namespace poyo::ir;
 
 namespace {
@@ -26,10 +26,6 @@ namespace {
 constexpr int32_t kPolicy = static_cast<int32_t>(layout::kPolicyOffset);
 constexpr int32_t kDirty = static_cast<int32_t>(layout::kDirtyOffset);
 constexpr uint32_t kMask = layout::kWindowMask;
-
-// x86 condition nibbles.
-enum Cc : int { kO = 0, kNo = 1, kB = 2, kAe = 3, kE = 4, kNe = 5, kBe = 6, kA = 7, kS = 8, kNs = 9, kP = 10,
-                kNp = 11, kL = 12, kGe = 13, kLe = 14, kG = 15 };
 
 bool HasEffect(const Inst& inst) {
     return (inst.flags & (kFlagSideEffect | kFlagBarrier)) || (GetOpInfo(inst.op).flags & kOpSideEffect) ||
@@ -43,48 +39,30 @@ const Reg64 kArgRegsWin[4] = {rcx, rdx, r8, r9};
 
 }  // namespace
 
-void Jcc(Xbyak::CodeGenerator& g, int cc, const Label& l,
-         Xbyak::CodeGenerator::LabelType lt = Xbyak::CodeGenerator::T_AUTO) {
-    switch (cc & 15) {
-        case kO: g.jo(l, lt); break;
-        case kNo: g.jno(l, lt); break;
-        case kB: g.jb(l, lt); break;
-        case kAe: g.jae(l, lt); break;
-        case kE: g.je(l, lt); break;
-        case kNe: g.jne(l, lt); break;
-        case kBe: g.jbe(l, lt); break;
-        case kA: g.ja(l, lt); break;
-        case kS: g.js(l, lt); break;
-        case kNs: g.jns(l, lt); break;
-        case kP: g.jp(l, lt); break;
-        case kNp: g.jnp(l, lt); break;
-        case kL: g.jl(l, lt); break;
-        case kGe: g.jge(l, lt); break;
-        case kLe: g.jle(l, lt); break;
-        default: g.jg(l, lt); break;
-    }
+void Jcc(CodeWriter& g, int cc, const Label& l, BranchHint lt = BranchHint::Auto) {
+    g.jcc(static_cast<uint8_t>(cc), l, lt);
 }
 
 void Emitter::JccCold(int cc, const Label& l) {
-    Jcc(g, cc, l, Xbyak::CodeGenerator::T_NEAR);
+    g.jcc(static_cast<uint8_t>(cc), l, BranchHint::Near);
     const uint32_t next = Pos();
     hotToCold_.push_back({next - 4, next});
 }
 
 void Emitter::JmpCold(const Label& l) {
-    g.jmp(l, Xbyak::CodeGenerator::T_NEAR);
+    g.jmp(l, BranchHint::Near);
     const uint32_t next = Pos();
     hotToCold_.push_back({next - 4, next});
 }
 
 void Emitter::JccHot(int cc, const Label& l) {
-    Jcc(g, cc, l, Xbyak::CodeGenerator::T_NEAR);
+    g.jcc(static_cast<uint8_t>(cc), l, BranchHint::Near);
     const uint32_t next = Pos();
     coldToHot_.push_back({next - 4, next});
 }
 
 void Emitter::JmpHot(const Label& l) {
-    g.jmp(l, Xbyak::CodeGenerator::T_NEAR);
+    g.jmp(l, BranchHint::Near);
     const uint32_t next = Pos();
     coldToHot_.push_back({next - 4, next});
 }
@@ -172,9 +150,8 @@ void Emitter::Done(ValueId v, const Reg64& r) {
 
 void Emitter::AluOp(Alu op, const Reg64& dst64, int bits, ValueId src) {
     const Src s = Get(src);
-    const Reg32 dst32 = dst64.cvt32();
-    const Operand& d = bits == 64 ? static_cast<const Operand&>(dst64) : static_cast<const Operand&>(dst32);
-    auto apply = [&](const Operand& o) {
+    const Gpr d = bits == 64 ? Gpr(dst64) : Gpr(dst64.cvt32());
+    auto apply = [&](const Rm& o) {
         switch (op) {
             case Alu::Add: g.add(d, o); break;
             case Alu::Sub: g.sub(d, o); break;
@@ -182,8 +159,8 @@ void Emitter::AluOp(Alu op, const Reg64& dst64, int bits, ValueId src) {
             case Alu::Or: g.or_(d, o); break;
             case Alu::Xor: g.xor_(d, o); break;
             case Alu::Cmp: g.cmp(d, o); break;
-            case Alu::Imul: g.imul(static_cast<const Xbyak::Reg&>(d), o); break;
-            case Alu::Test: g.test(d, static_cast<const Xbyak::Reg&>(o)); break;
+            case Alu::Imul: g.imul(d, o); break;
+            case Alu::Test: g.test(d, Gpr{o.reg, o.bits}); break;
         }
     };
     if (s.kind == SrcKind::Reg) {
@@ -198,7 +175,7 @@ void Emitter::AluOp(Alu op, const Reg64& dst64, int bits, ValueId src) {
     if (s.kind == SrcKind::Imm && (bits == 32 || FitsS32(s.imm))) {
         const uint32_t imm = static_cast<uint32_t>(s.imm);
         if (op == Alu::Cmp && imm == 0) {  // same flags as cmp r, 0 for every condition the backend tests
-            g.test(d, static_cast<const Xbyak::Reg&>(d));
+            g.test(d, d);
             return;
         }
         switch (op) {
@@ -208,7 +185,7 @@ void Emitter::AluOp(Alu op, const Reg64& dst64, int bits, ValueId src) {
             case Alu::Or: g.or_(d, imm); return;
             case Alu::Xor: g.xor_(d, imm); return;
             case Alu::Cmp: g.cmp(d, imm); return;
-            case Alu::Imul: g.imul(static_cast<const Xbyak::Reg&>(d), d, static_cast<int>(imm)); return;
+            case Alu::Imul: g.imul(d, d, static_cast<int32_t>(imm)); return;
             case Alu::Test: g.test(d, imm); return;
         }
     }
@@ -449,17 +426,11 @@ Xmm Emitter::VCopy(ValueId v) {
 
 Emitter::VOperand Emitter::VRm(ValueId v) {
     const Src s = Get(v);
-    VOperand o;
-    if (s.kind == SrcKind::Reg) {
-        o.x = X(s.reg);
-    } else if (s.kind == SrcKind::Mem) {
-        o.mem = true;
-        o.m = CtxAddr(s.disp, TypeOf(v) == Type::V128 ? 128 : 64);
-    } else {
-        o.x = TakeV();
-        MaterializeF64(o.x, s.imm);
-    }
-    return o;
+    if (s.kind == SrcKind::Reg) return X(s.reg);
+    if (s.kind == SrcKind::Mem) return CtxAddr(s.disp, TypeOf(v) == Type::V128 ? 128 : 64);
+    const Xmm t = TakeV();
+    MaterializeF64(t, s.imm);
+    return t;
 }
 
 Xmm Emitter::VRes(ValueId v) {
@@ -1536,9 +1507,9 @@ void Emitter::EmitSelect(ValueId v) {
     Label& useC = NewLabel();
     Label& done = NewLabel();
     CmpZero(in.a, 32);
-    g.jz(useC, Xbyak::CodeGenerator::T_SHORT);
+    g.jz(useC, CodeWriter::T_SHORT);
     LoadV(w, in.b);
-    g.jmp(done, Xbyak::CodeGenerator::T_SHORT);
+    g.jmp(done, CodeWriter::T_SHORT);
     g.L(useC);
     LoadV(w, in.c);
     g.L(done);
@@ -1717,23 +1688,23 @@ bool Emitter::EmitInt(ValueId v) {
             LoadI(rax, in.a);
             LoadI(rcx, in.b);
             g.test(ecx, ecx);
-            g.jz(ovf, Xbyak::CodeGenerator::T_SHORT);
+            g.jz(ovf, CodeWriter::T_SHORT);
             if (in.op == Op::DivS) {
                 Label& ok = NewLabel();
                 g.cmp(ecx, -1);
-                g.jne(ok, Xbyak::CodeGenerator::T_SHORT);
+                g.jne(ok, CodeWriter::T_SHORT);
                 g.cmp(eax, 0x80000000u);
-                g.je(ovf, Xbyak::CodeGenerator::T_SHORT);
+                g.je(ovf, CodeWriter::T_SHORT);
                 g.L(ok);
                 g.cdq();
                 g.idiv(ecx);
-                g.jmp(done, Xbyak::CodeGenerator::T_SHORT);
+                g.jmp(done, CodeWriter::T_SHORT);
                 g.L(ovf);
                 g.sar(eax, 31);
             } else {
                 g.xor_(edx, edx);
                 g.div(ecx);
-                g.jmp(done, Xbyak::CodeGenerator::T_SHORT);
+                g.jmp(done, CodeWriter::T_SHORT);
                 g.L(ovf);
                 g.xor_(eax, eax);
             }
@@ -2270,7 +2241,7 @@ void Emitter::EmitLoad(ValueId v) {
     Done(v, r);
 }
 
-void Emitter::EmitLoadFrom(Op op, const Reg64& r, const Xbyak::RegExp& at) {
+void Emitter::EmitLoadFrom(Op op, const Reg64& r, const RegExp& at) {
     const CpuFeatures& cpu = cfg_.features;
     const Reg32 r32 = r.cvt32();
     switch (op) {
@@ -2347,7 +2318,7 @@ void Emitter::EmitGLoad(ValueId v) {
 
 // The store itself: `sv` (a value of `size` bytes, or prepared in a temp) written big-endian (byte-reversed forms:
 // as is) at `at` (`tmp` is used as a temporary when needed).
-void Emitter::WriteStoreValue(const Xbyak::RegExp& at, const Src& sv, uint32_t size, bool swap, const Reg64& tmp) {
+void Emitter::WriteStoreValue(const RegExp& at, const Src& sv, uint32_t size, bool swap, const Reg64& tmp) {
     const CpuFeatures& cpu = cfg_.features;
     const int tid = tmp.getIdx();
     auto mem = [&](int bits) {
@@ -2680,7 +2651,7 @@ void Emitter::EmitDcbz(ValueId v) {
 
 // Sets the dirty bytes of the blocks [first >> 6, last >> 6] of a range of `span` bytes: ceil(span / 64) bytes from
 // first >> 6 (all inside the range's blocks) plus last >> 6. `firstBlock` / `lastBlock` address the two bytes.
-void Emitter::MarkDirtyRange(const Xbyak::RegExp& firstBlock, const Xbyak::RegExp& lastBlock, uint32_t span) {
+void Emitter::MarkDirtyRange(const RegExp& firstBlock, const RegExp& lastBlock, uint32_t span) {
     const uint32_t m = (span + 63) / 64;
     switch (m) {
         case 1: g.mov(byte[firstBlock], 1); break;

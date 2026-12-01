@@ -39,7 +39,7 @@ Guest PPC words (0x80000000..0x9FFFFFFF)
 | `src/mem/` | Guest memory window, W^X `ExecMemory`, dirty scanner, `SnapshotStore` |
 | `src/ir/` | SSA IR, verifier, IR interpreter, Baseline passes, **Dragoon** (`dragoon.*`), unified `pipeline.*`, register allocator |
 | `src/frontend/` | Region discovery and PPC-to-IR lowering |
-| `src/backend/{common,x64,a64}/` | Shared runtime thunks, x86-64 (vendored `xbyak`), and AArch64 (custom encoder) backends |
+| `src/backend/{common,x64,a64}/` | Shared runtime thunks, native x86-64 (`TextWriter` + `CodeWriter`) and AArch64 encoders |
 | `src/runtime/` | `Engine` runtime, dispatch, GQR/SDA tracking, HLE hooks, background `Precompile`/Dragoon workers, portable disk cache |
 | `src/loader/` | DOL / REL parsing and entry discovery |
 | `tests/` | Unit, differential, fuzz, multithreaded, and reclaim test suites |

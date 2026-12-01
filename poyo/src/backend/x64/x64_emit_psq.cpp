@@ -23,10 +23,9 @@
 
 namespace poyo::backend::x64 {
 
-using namespace Xbyak::util;
+using namespace regs;
 using namespace poyo::ir;
-using Xbyak::CodeGenerator;
-using Xbyak::RegExp;
+using CodeGenerator = CodeWriter;
 
 namespace {
 
@@ -54,8 +53,8 @@ void LoadElem(CodeGenerator& g, const Reg32& dst, const RegExp& at, uint32_t typ
         case kS8: g.movsx(dst, byte[at]); break;
         default:
             g.movzx(dst, word[at]);
-            g.rol(Xbyak::Reg16(dst.getIdx()), 8);
-            if (type == kS16) g.movsx(dst, Xbyak::Reg16(dst.getIdx()));
+            g.rol(Reg16(dst.getIdx()), 8);
+            if (type == kS16) g.movsx(dst, Reg16(dst.getIdx()));
             break;
     }
 }

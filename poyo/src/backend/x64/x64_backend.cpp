@@ -21,7 +21,7 @@ namespace poyo::backend {
 
 namespace {
 
-using namespace Xbyak::util;
+using namespace x64::regs;
 using namespace x64;
 
 uint64_t Bits(std::initializer_list<int> ids) {
@@ -164,12 +164,10 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         std::memcpy(d + kConstFresTable, isa::kFresTable, sizeof isa::kFresTable);
     }
 
-    std::vector<uint8_t> buf(16384);
-    Xbyak::ClearError();
-    Xbyak::CodeGenerator gen(buf.size(), buf.data());
+    CodeWriter gen(16384);
     gen.setDefaultJmpNEAR(true);
     Asm s(gen);
-    Xbyak::CodeGenerator& g = gen;
+    CodeWriter& g = gen;
     const Reg64 arg0 = kWin64 ? rcx : rdi;
     const Reg32 arg1d = kWin64 ? edx : esi;
     Label exitL, stopL, mismatchL, fetchExitL;
@@ -553,21 +551,20 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         g.ret();
     }
 
-    const int xerr = Xbyak::GetError();
-    if (xerr) {
-        if (error) *error = std::string("x64: stubs: ") + Xbyak::ConvertErrorToString(xerr);
+    if (!gen.ok()) {
+        if (error) *error = "x64: stubs: code writer error";
         return false;
     }
     const uint32_t size = s.Pos();
-    std::memcpy(buf.data() + exitCmpField, &exitOff, 4);
+    std::memcpy(gen.data() + exitCmpField, &exitOff, 4);
     const uint32_t off = exec.AllocCode(size, 16);
     if (off != 0) {
         if (error) *error = "x64: the stubs did not land at code offset 0";
         return false;
     }
-    if (!ApplyFixups(buf.data(), exec.Executable(off), nullptr, nullptr, size, s.fixups, exec, error)) return false;
+    if (!ApplyFixups(gen.data(), exec.Executable(off), nullptr, nullptr, size, s.fixups, exec, error)) return false;
     exec.BeginWrite();
-    std::memcpy(exec.Writable(off), buf.data(), size);
+    std::memcpy(exec.Writable(off), gen.data(), size);
     exec.Publish(off, size);
     out.compileStub = 0;
     out.exitStub = exitOff;
@@ -598,101 +595,88 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
         return false;
     }
     ExecMemory& exec = *env.exec;
-    size_t cap = 4096 + f.insts.size() * 64;
-    for (int attempt = 0; attempt < 8; ++attempt, cap *= 2) {
-        std::vector<uint8_t> buf(cap);
-        Xbyak::ClearError();
-        Xbyak::CodeGenerator gen(cap, buf.data());
-        Emitter e(gen, cfg_, f, alloc, target_, env);
-        const bool ok = e.Run(error);
-        const int xerr = Xbyak::GetError();
-        Xbyak::ClearError();
-        if (xerr == Xbyak::ERR_CODE_IS_TOO_BIG) continue;
-        if (xerr) {
-            if (error) *error = std::string("x64: ") + Xbyak::ConvertErrorToString(xerr);
+    CodeWriter gen(4096 + f.insts.size() * 32);
+    Emitter e(gen, cfg_, f, alloc, target_, env);
+    if (!e.Run(error)) return false;
+    if (!gen.ok()) {
+        if (error) *error = "x64: code writer error (unbound label or short-branch overflow)";
+        return false;
+    }
+    const uint32_t totalSize = e.Pos();
+    const uint32_t hotSize = e.hotSize();
+    const uint32_t coldSize = totalSize - hotSize;
+    const uint32_t hotOff = env.tier == Tier::Dragoon ? exec.AllocDragoon(hotSize, 16) : exec.AllocCode(hotSize, 16);
+    if (hotOff == ExecMemory::kNoSpace) {
+        if (error) *error = "x64: code arena full";
+        return false;
+    }
+    uint32_t coldOff = 0;
+    if (coldSize > 0) {
+        coldOff = exec.AllocCold(coldSize, 16);
+        if (coldOff == ExecMemory::kNoSpace) {
+            if (error) *error = "x64: cold code arena full";
             return false;
         }
-        if (!ok) return false;
-        const uint32_t totalSize = e.Pos();
-        const uint32_t hotSize = e.hotSize();
-        const uint32_t coldSize = totalSize - hotSize;
-        const uint32_t hotOff = env.tier == Tier::Dragoon ? exec.AllocDragoon(hotSize, 16) : exec.AllocCode(hotSize, 16);
-        if (hotOff == ExecMemory::kNoSpace) {
-            if (error) *error = "x64: code arena full";
-            return false;
-        }
-        uint32_t coldOff = 0;
-        if (coldSize > 0) {
-            coldOff = exec.AllocCold(coldSize, 16);
-            if (coldOff == ExecMemory::kNoSpace) {
-                if (error) *error = "x64: cold code arena full";
+    }
+    uint8_t* hotBuf = gen.data();
+    const uint8_t* hotRx = exec.Executable(hotOff);
+    uint8_t* coldBuf = coldSize > 0 ? gen.data() + hotSize : nullptr;
+    const uint8_t* coldRx = coldSize > 0 ? exec.Executable(coldOff) : nullptr;
+    if (!ApplyFixups(hotBuf, hotRx, coldBuf, coldRx, hotSize, e.fixups, exec, error)) return false;
+
+    // Convert cold-buffer reloc offsets from unified-buffer positions to cold-buffer offsets before adding
+    // cross-jump relocs (whose offsets are already relative to their own buffer).
+    for (Reloc& r : e.relocs) {
+        if (r.cold) r.offset -= hotSize;
+    }
+    if (coldSize > 0) {
+        const int64_t delta = static_cast<int64_t>(coldOff) - static_cast<int64_t>(hotOff + hotSize);
+        for (const CrossJump& j : e.hotToCold()) {
+            int32_t cur = 0;
+            std::memcpy(&cur, hotBuf + j.field, 4);
+            const int64_t targetBuf = static_cast<int64_t>(j.next) + cur;
+            const uint32_t coldRel = static_cast<uint32_t>(targetBuf - hotSize);
+            const int64_t disp = static_cast<int64_t>(cur) + delta;
+            if (disp != static_cast<int32_t>(disp)) {
+                if (error) *error = "x64: hot-to-cold jump out of rel32 reach";
                 return false;
             }
+            const int32_t d = static_cast<int32_t>(disp);
+            std::memcpy(hotBuf + j.field, &d, 4);
+            e.relocs.push_back({j.field, RelocKind::HotToColdRel32, coldRel, false});
         }
-        uint8_t* hotBuf = buf.data();
-        const uint8_t* hotRx = exec.Executable(hotOff);
-        uint8_t* coldBuf = coldSize > 0 ? buf.data() + hotSize : nullptr;
-        const uint8_t* coldRx = coldSize > 0 ? exec.Executable(coldOff) : nullptr;
-        if (!ApplyFixups(hotBuf, hotRx, coldBuf, coldRx, hotSize, e.fixups, exec, error)) return false;
-
-        // Convert cold-buffer reloc offsets from unified-buffer positions to cold-buffer offsets before adding
-        // cross-jump relocs (whose offsets are already relative to their own buffer).
-        for (Reloc& r : e.relocs) {
-            if (r.cold) r.offset -= hotSize;
-        }
-        if (coldSize > 0) {
-            const int64_t delta = static_cast<int64_t>(coldOff) - static_cast<int64_t>(hotOff + hotSize);
-            for (const CrossJump& j : e.hotToCold()) {
-                int32_t cur = 0;
-                std::memcpy(&cur, hotBuf + j.field, 4);
-                const int64_t targetBuf = static_cast<int64_t>(j.next) + cur;
-                const uint32_t coldRel = static_cast<uint32_t>(targetBuf - hotSize);
-                const int64_t disp = static_cast<int64_t>(cur) + delta;
-                if (disp != static_cast<int32_t>(disp)) {
-                    if (error) *error = "x64: hot-to-cold jump out of rel32 reach";
-                    return false;
-                }
-                const int32_t d = static_cast<int32_t>(disp);
-                std::memcpy(hotBuf + j.field, &d, 4);
-                e.relocs.push_back({j.field, RelocKind::HotToColdRel32, coldRel, false});
+        for (const CrossJump& j : e.coldToHot()) {
+            int32_t cur = 0;
+            std::memcpy(&cur, gen.data() + j.field, 4);
+            const uint32_t hotRel = static_cast<uint32_t>(static_cast<int64_t>(j.next) + cur);
+            const uint32_t cf = j.field - hotSize;
+            const int64_t disp = static_cast<int64_t>(cur) - delta;
+            if (disp != static_cast<int32_t>(disp)) {
+                if (error) *error = "x64: cold-to-hot jump out of rel32 reach";
+                return false;
             }
-            for (const CrossJump& j : e.coldToHot()) {
-                int32_t cur = 0;
-                std::memcpy(&cur, buf.data() + j.field, 4);
-                const uint32_t hotRel = static_cast<uint32_t>(static_cast<int64_t>(j.next) + cur);
-                const uint32_t cf = j.field - hotSize;
-                const int64_t disp = static_cast<int64_t>(cur) - delta;
-                if (disp != static_cast<int32_t>(disp)) {
-                    if (error) *error = "x64: cold-to-hot jump out of rel32 reach";
-                    return false;
-                }
-                const int32_t d = static_cast<int32_t>(disp);
-                std::memcpy(coldBuf + cf, &d, 4);
-                e.relocs.push_back({cf, RelocKind::ColdToHotRel32, hotRel, true});
-            }
+            const int32_t d = static_cast<int32_t>(disp);
+            std::memcpy(coldBuf + cf, &d, 4);
+            e.relocs.push_back({cf, RelocKind::ColdToHotRel32, hotRel, true});
         }
-        exec.BeginWrite();
-        std::memcpy(exec.Writable(hotOff), hotBuf, hotSize);
-        if (coldSize > 0) std::memcpy(exec.Writable(coldOff), coldBuf, coldSize);
-        exec.Publish(hotOff, hotSize);
-        if (coldSize > 0) exec.Publish(coldOff, coldSize);
-        out.offset = hotOff;
-        out.size = hotSize;
-        out.coldOffset = coldOff;
-        out.coldSize = coldSize;
-        out.relocs = std::move(e.relocs);
-        return true;
     }
-    if (error) *error = "x64: region too large";
-    return false;
+    exec.BeginWrite();
+    std::memcpy(exec.Writable(hotOff), hotBuf, hotSize);
+    if (coldSize > 0) std::memcpy(exec.Writable(coldOff), coldBuf, coldSize);
+    exec.Publish(hotOff, hotSize);
+    if (coldSize > 0) exec.Publish(coldOff, coldSize);
+    out.offset = hotOff;
+    out.size = hotSize;
+    out.coldOffset = coldOff;
+    out.coldSize = coldSize;
+    out.relocs = std::move(e.relocs);
+    return true;
 }
 
 uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs, const void* fn, void* user,
                                       uint32_t pipeEmptyDelta) noexcept {
     if (!fn || stubs.leafHookFallback == 0) return 0;
-    std::vector<uint8_t> buf(256);
-    Xbyak::ClearError();
-    Xbyak::CodeGenerator g(buf.size(), buf.data());
+    CodeWriter g(256);
     g.setDefaultJmpNEAR(true);
     const Reg64 arg0 = kWin64 ? rcx : rdi;
     const Reg64 arg1 = kWin64 ? rdx : rsi;
@@ -705,7 +689,7 @@ uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs
         // 0F 85 rel32: jne stubs.hookStub (patched once offset is allocated)
         g.db(0x0F);
         g.db(0x85);
-        pipeJneDisp = static_cast<uint32_t>(g.getSize());
+        pipeJneDisp = g.getSize();
         g.dd(0);
     }
 
@@ -723,7 +707,7 @@ uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs
     // reclaimable code memory)
     g.db(0x0F);
     g.db(0x85);
-    const uint32_t fallbackJnzDisp = static_cast<uint32_t>(g.getSize());
+    const uint32_t fallbackJnzDisp = g.getSize();
     g.dd(0);
     g.mov(eax, dword[rbx + Disp(offsetof(State, lr))]);
     g.and_(eax, ~3u);
@@ -731,15 +715,12 @@ uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs
     // 0F 85 rel32: jne stubs.hookMismatch
     g.db(0x0F);
     g.db(0x85);
-    const uint32_t mismatchJneDisp = static_cast<uint32_t>(g.getSize());
+    const uint32_t mismatchJneDisp = g.getSize();
     g.dd(0);
     g.ret(8);
 
-    if (Xbyak::GetError()) {
-        Xbyak::ClearError();
-        return 0;
-    }
-    const uint32_t size = static_cast<uint32_t>(g.getSize());
+    if (!g.ok()) return 0;
+    const uint32_t size = g.getSize();
     const uint32_t off = exec.AllocCode(size, 16);
     if (off == ExecMemory::kNoSpace) return 0;
 
@@ -747,7 +728,7 @@ uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs
         const int64_t rel = static_cast<int64_t>(targetOff) - static_cast<int64_t>(uint64_t{off} + dispPos + 4);
         if (rel != static_cast<int32_t>(rel)) return false;
         const int32_t d = static_cast<int32_t>(rel);
-        std::memcpy(buf.data() + dispPos, &d, 4);
+        std::memcpy(g.data() + dispPos, &d, 4);
         return true;
     };
     if ((pipeEmptyDelta != 0 && !patchRel32(pipeJneDisp, stubs.hookStub)) ||
@@ -756,7 +737,7 @@ uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs
     }
 
     exec.BeginWrite();
-    std::memcpy(exec.Writable(off), buf.data(), size);
+    std::memcpy(exec.Writable(off), g.data(), size);
     exec.Publish(off, size);
     return off;
 }

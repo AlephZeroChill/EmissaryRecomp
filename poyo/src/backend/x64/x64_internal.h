@@ -1,16 +1,14 @@
 // Poyo x86-64 backend internals: the assembler wrapper shared by the stubs and the region emitter, and the region
-// emitter itself. Not a public header (xbyak is included here, in no-exception mode: XBYAK_NO_EXCEPTION is a compile
-// definition of the poyo_backend_x64 target, so every includer agrees).
+// emitter itself. Uses Poyo's native TextWriter + CodeWriter (x64_emitter.h).
 #pragma once
 
 #include "backend/backend.h"
 #include "backend/x64/x64_backend.h"
+#include "backend/x64/x64_emitter.h"
 #include "base/cpu_features.h"
 #include "ir/ir.h"
 #include "ir/regalloc.h"
 #include "runtime/jit_abi.h"
-
-#include <xbyak/xbyak.h>
 
 #include <cstdint>
 #include <deque>
@@ -135,26 +133,20 @@ struct Config {
     uint64_t (*byteStats)[2 * static_cast<size_t>(ir::Op::Count) + 2] = nullptr;
 };
 
-using Xbyak::Address;
-using Xbyak::Label;
-using Xbyak::Operand;
-using Xbyak::Reg32;
-using Xbyak::Reg64;
-using Xbyak::Reg8;
-using Xbyak::Xmm;
+using Address = Mem;
 
-inline Reg64 R64(int id) { return Reg64(id); }
-inline Reg32 R32(int id) { return Reg32(id); }
-inline Reg8 R8(int id) { return Reg8(id, id >= 4 && id < 8); }
-inline Xbyak::Reg16 R16(int id) { return Xbyak::Reg16(id); }
-inline Xmm X(int id) { return Xmm(id); }
+inline Reg64 R64(int id) { return Reg64(static_cast<uint8_t>(id)); }
+inline Reg32 R32(int id) { return Reg32(static_cast<uint8_t>(id)); }
+inline Reg8 R8(int id) { return Reg8(static_cast<uint8_t>(id)); }
+inline Reg16 R16(int id) { return Reg16(static_cast<uint8_t>(id)); }
+inline Xmm X(int id) { return Xmm(static_cast<uint8_t>(id)); }
 
 // The assembler wrapper: position-independent code plus recorded fixups for everything that refers to the code
 // arena, the data arena or a host function, so the bytes can be emitted into a scratch buffer and copied anywhere.
 class Asm {
 public:
-    explicit Asm(Xbyak::CodeGenerator& gen) : g(gen) {}
-    Xbyak::CodeGenerator& g;
+    explicit Asm(CodeWriter& gen) : g(gen) {}
+    CodeWriter& g;
     std::vector<Fixup> fixups;
     std::vector<Reloc> relocs;
     bool inCold = false;
@@ -185,7 +177,7 @@ public:
 // Emits one region.
 class Emitter : public Asm {
 public:
-    Emitter(Xbyak::CodeGenerator& gen, const Config& cfg, const ir::Function& f, const ir::Allocation& a,
+    Emitter(CodeWriter& gen, const Config& cfg, const ir::Function& f, const ir::Allocation& a,
             const ir::TargetRegs& t, const RegionEnv& env)
         : Asm(gen), cfg_(cfg), f_(f), a_(a), t_(t), env_(env) {
         fetchExit = env.stubs.helpers[kStubFetchExit];
@@ -239,14 +231,7 @@ private:
     void LoadV(const Xmm& dst, ir::ValueId v);               // dst = v (movsd for F64, movups for V128)
     Xmm VReg(ir::ValueId v);                                 // v's register, or a temp loaded with it
     Xmm VCopy(ir::ValueId v);                                // a temp holding v that the op may clobber
-    // A register or memory operand (F64: m64, V128: m128). Never copy it into an Xbyak::Operand (that slices an
-    // Address): pass it straight to the instruction.
-    struct VOperand {
-        bool mem = false;
-        Xmm x;
-        Address m = Xbyak::util::qword[Xbyak::util::rbx];
-        operator const Operand&() const { return mem ? static_cast<const Operand&>(m) : static_cast<const Operand&>(x); }
-    };
+    using VOperand = Rm;
     VOperand VRm(ir::ValueId v);
     Xmm VRes(ir::ValueId v);                                 // result register (dest or a temp)
     void VDone(ir::ValueId v, const Xmm& x);
@@ -281,7 +266,7 @@ private:
     void EmitCr(ir::ValueId v);
     void Nibble(const Reg32& dst, const Reg64& src, const Reg64& t);
     void EmitLoad(ir::ValueId v);
-    void EmitLoadFrom(ir::Op op, const Reg64& r, const Xbyak::RegExp& at);
+    void EmitLoadFrom(ir::Op op, const Reg64& r, const RegExp& at);
     void EmitLoadGuard(ir::ValueId v);
     void EmitGLoad(ir::ValueId v);
     void EmitStore(ir::ValueId v, uint32_t prepSize = 0, int prepReg = -1);  // prepSize: host-order value in prepReg
@@ -296,8 +281,8 @@ private:
     void EmitPsqPack(ir::ValueId v);
     void EmitGqrStore(ir::ValueId v, uint32_t n);  // StoreReg of GQRn: the store, then the table check
     void EmitDcbz(ir::ValueId v);
-    void WriteStoreValue(const Xbyak::RegExp& at, const Src& sv, uint32_t size, bool swap, const Reg64& tmp);
-    void MarkDirtyRange(const Xbyak::RegExp& firstBlock, const Xbyak::RegExp& lastBlock, uint32_t span);
+    void WriteStoreValue(const RegExp& at, const Src& sv, uint32_t size, bool swap, const Reg64& tmp);
+    void MarkDirtyRange(const RegExp& firstBlock, const RegExp& lastBlock, uint32_t span);
     void EmitStoreGuard(ir::ValueId v);
     void EmitGStore(ir::ValueId v);
     void EmitGStoreRun(ir::BlockId b, ir::ValueId tok, const ir::ValueId* run, uint32_t len);

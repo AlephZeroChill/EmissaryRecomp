@@ -27,7 +27,7 @@
 
 namespace poyo::backend::x64 {
 
-using namespace Xbyak::util;
+using namespace regs;
 using namespace poyo::ir;
 
 namespace {
@@ -766,12 +766,11 @@ void Emitter::EmitFmaTie(ValueId v, bool packed, bool sub, const Xmm& w, bool wT
     if (sub || sb.kind == SrcKind::Imm) {
         LoadV(t0, in.c);
         if (sub) ConstOp(kConstSignMask, [&](const Address& m) { g.vxorpd(t0, t0, m); });
-        bs.x = t0;
+        bs = t0;
     } else if (sb.kind == SrcKind::Reg) {
-        bs.x = X(sb.reg);
+        bs = X(sb.reg);
     } else {
-        bs.mem = true;
-        bs.m = CtxAddr(sb.disp, packed ? 128 : 64);
+        bs = CtxAddr(sb.disp, packed ? 128 : 64);
     }
     if (packed) {
         g.vsubpd(t1, w, bs);   // ap

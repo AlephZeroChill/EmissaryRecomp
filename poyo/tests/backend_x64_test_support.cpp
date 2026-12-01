@@ -2,13 +2,12 @@
 
 #include "ir_test_support.h"
 
+#include "backend/x64/x64_emitter.h"
 #include "ir/verify.h"
 #include "ir/print.h"
 #include "isa/fpenv.h"
 #include "mem/layout.h"
 #include "runtime/jit_abi.h"
-
-#include <xbyak/xbyak.h>
 
 #include <cinttypes>
 #include <cstdio>
@@ -107,22 +106,21 @@ Harness::Harness(const X64Options& options) {
 Harness::~Harness() = default;
 
 bool Harness::EmitFakeStub() {
-    using namespace Xbyak::util;
-    std::vector<uint8_t> buf(4096);
-    Xbyak::ClearError();
-    Xbyak::CodeGenerator g(buf.size(), buf.data());
+    using namespace poyo::backend::x64;
+    using namespace poyo::backend::x64::regs;
+    CodeWriter g(256);
 #if defined(_WIN32)
-    const Xbyak::Reg64 arg0 = rcx;
-    const Xbyak::Reg32 arg1 = edx;
+    const Reg64 arg0 = rcx;
+    const Reg32 arg1 = edx;
     const uint32_t shadow = 32;
 #else
-    const Xbyak::Reg64 arg0 = rdi;
-    const Xbyak::Reg32 arg1 = esi;
+    const Reg64 arg0 = rdi;
+    const Reg32 arg1 = esi;
     const uint32_t shadow = 0;
 #endif
-    Xbyak::Label stop;
+    Label stop;
     g.cmp(dword[rsp + 8], abi::kSentinelPc);
-    g.je(stop, Xbyak::CodeGenerator::T_NEAR);
+    g.je(stop, CodeWriter::T_NEAR);
     if (shadow) g.sub(rsp, shadow);
     g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
     g.mov(arg1, eax);
@@ -135,14 +133,14 @@ bool Harness::EmitFakeStub() {
     g.mov(eax, abi::kStatusStop);
     g.mov(rcx, reinterpret_cast<uint64_t>(exec_->Executable(stubs_.exitStub)));
     g.jmp(rcx);
-    if (Xbyak::GetError()) {
-        error_ = "fake stub: xbyak error";
+    if (!g.ok()) {
+        error_ = "fake stub: code writer error";
         return false;
     }
-    const uint32_t size = static_cast<uint32_t>(g.getSize());
+    const uint32_t size = g.getSize();
     fakeStub_ = exec_->AllocCode(size, 16);
     exec_->BeginWrite();
-    std::memcpy(exec_->Writable(fakeStub_), buf.data(), size);
+    std::memcpy(exec_->Writable(fakeStub_), g.data(), size);
     exec_->Publish(fakeStub_, size);
     return true;
 }

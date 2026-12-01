@@ -6,7 +6,7 @@
 
 namespace poyo::backend::x64 {
 
-using namespace Xbyak::util;
+using namespace regs;
 
 void Asm::FixCode(uint32_t target, uint32_t immBytes) {
     const uint32_t field = Pos() - 4 - immBytes;
@@ -68,7 +68,7 @@ void Asm::TableTargetEax() {
     g.lea(ecx, ptr[rax - 0x7FFFFFFF - 1]);
     g.cmp(ecx, guest::kFetchSize);
     if (fetchExitLabel)
-        g.jae(*fetchExitLabel, Xbyak::CodeGenerator::T_NEAR);
+        g.jae(*fetchExitLabel, CodeWriter::T_NEAR);
     else
         JccCode(0x3, fetchExit);  // jae
     g.mov(ecx, dword[r15 + rcx + static_cast<int32_t>(layout::kDispatchOffset)]);
