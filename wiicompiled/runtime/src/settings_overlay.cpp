@@ -9,7 +9,6 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "menu/menu_kit.h"
 #include "game_restart.h"
 #include "save_states.h"
-#include "updates.h"
 #include "brawl_version.h"
 #include "settings_overlay.h"
 #include "graphics_info.h"

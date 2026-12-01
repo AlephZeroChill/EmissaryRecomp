@@ -489,14 +489,7 @@ void ModRows(std::vector<MenuRow>& rows) {
 }
 
 void SystemRows(std::vector<MenuRow>& rows) {
-    const std::string update = Updates::Available();
-    rows.push_back({"Version", BRAWL_VERSION,
-                    update.empty() ? "You have the latest version." : "Version " + update + " is out: Update below installs it.",
-                    [](int) {}});
-    if (!update.empty()) {
-        rows.push_back({"Update to " + update, "INSTALL", "Downloads it and restarts the game. Your saves, settings, mods and disc stay.",
-                        [](int step) { if (step == 0 && !Updates::Install()) Flash("Couldn't start the updater."); }});
-    }
+    rows.push_back({"Version", BRAWL_VERSION, "This build's version.", [](int) {}});
     rows.push_back({"Saves", "OPEN FOLDER", "Your Brawl save data (UserData\\Saves).",
                     [](int step) { if (step == 0) OpenFolder(RuntimeConfigFile::ApplicationDataDirectory() / "Saves"); }});
     rows.push_back({"Restart the game", "RESTART", "Starts Brawl again, to apply changes that need it.",
@@ -504,8 +497,8 @@ void SystemRows(std::vector<MenuRow>& rows) {
 }
 
 // Brawl Online's build plays Project+ online only, started and updated by Brawl Online's launcher: no fast-forward, fast
-// menus or save states (Gameplay), no cheats or mod builds (they would differ from the other player's game), no updater
-// or restart of its own (System: a restart is a new process the launcher doesn't know, started without the core's
+// menus or save states (Gameplay), no cheats or mod builds (they would differ from the other player's game), no
+// restart of its own (System: a restart is a new process the launcher doesn't know, started without the core's
 // stop). The mod support underneath stays; only its menus are left out.
 bool TabShown(int tab) {
 #if MKW_BRAWL_ONLINE_CORE
@@ -1203,17 +1196,6 @@ void UpdateGameSpeed() {
         sceneStart = ImGui::GetTime();
     }
     RunTestHooks(scene, ImGui::GetTime() - sceneStart);
-    // #26: a new release is announced once, past the title card (the check runs in the background).
-#if !MKW_BRAWL_ONLINE_CORE  // Brawl Online's launcher updates its build
-    static bool updateTold = false;
-    if (!updateTold && !StartupScreenVisible()) {
-        if (const std::string newer = Updates::Available(); !newer.empty()) {
-            updateTold = true;
-            g_notice = "Brawl Recompiled " + newer + " is out: Options (F10 or Home) > System installs it.";
-            g_noticeFrames = 60 * 10;
-        }
-    }
-#endif
     // Loading and scene changes run long frames by nature: they don't count against the frame rate (aurora's pacing).
     // Menus count neither: the stage select reads the saved custom stages as it opens, a one-time hitch that should cost
     // its own frames only, not seconds at 60.
