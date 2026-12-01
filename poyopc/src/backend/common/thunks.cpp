@@ -199,6 +199,7 @@ uint32_t PoyoThunkPsqPackF32(const poyopc::isa::Pair* value) noexcept {
 }
 
 void PoyoThunkSlowStore(State* s, uint32_t addr, uint64_t value, uint32_t size) noexcept {
+    if (size == 0 || size > 8) return;
     uint8_t bytes[8];
     for (uint32_t i = 0; i < size; ++i) bytes[i] = static_cast<uint8_t>(value >> (8 * (size - 1 - i)));
     const Bus& bus = BusOf(s);
@@ -206,6 +207,7 @@ void PoyoThunkSlowStore(State* s, uint32_t addr, uint64_t value, uint32_t size) 
 }
 
 void PoyoThunkStore(State* s, uint32_t addr, uint64_t value, uint32_t size) noexcept {
+    if (size == 0 || size > 8) return;
     uint8_t bytes[8];
     for (uint32_t i = 0; i < size; ++i) bytes[i] = static_cast<uint8_t>(value >> (8 * (size - 1 - i)));
     poyopc::BusWriteBytes(BusOf(s), addr, bytes, size);
@@ -227,7 +229,8 @@ uint32_t PoyoThunkInterp(State* s, uint32_t pc, uint32_t word) noexcept {
 
 uint64_t PoyoThunkHelper(State* s, uint64_t inst, uint64_t a, uint64_t b, uint64_t c) noexcept {
     const auto id = static_cast<poyopc::ir::HelperId>(inst & 0xFFFF);
-    return poyopc::ir::GetHelperInfo(id).fn(*s, BusOf(s), static_cast<uint32_t>(inst >> 32), a, b, c);
+    const poyopc::ir::HelperInfo& h = poyopc::ir::GetHelperInfo(id);
+    return h.fn ? h.fn(*s, BusOf(s), static_cast<uint32_t>(inst >> 32), a, b, c) : 0;
 }
 
 void PoyoThunkSyncFpEnv(uint32_t fpscr) noexcept { poyopc::isa::ApplyFpscr(fpscr); }

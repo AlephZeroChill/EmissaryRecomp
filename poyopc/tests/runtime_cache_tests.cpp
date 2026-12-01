@@ -3,6 +3,7 @@
 // fuzzing, IR mode.
 #include "runtime_cache_test_util.h"
 
+#include "base/hash.h"
 #include "mem/exec_memory.h"
 #include "runtime/portable.h"
 
@@ -444,4 +445,79 @@ TEST(RuntimeCache_UnalignedAndHookedPcsSkipped) {
     m->engine->WaitForPrecompile();
     CHECK_EQ(m->engine->GetCompileStats().precompiled, 0u);
     CHECK_EQ(CallR3(*m->engine, kF, 0), 77u);
+}
+
+TEST(RuntimeCache_RejectsBadLinkSlotAndWrappedIndexOffset) {
+    // 1. ParseRecord must reject PClass::LinkSlot relocations with FlatMap sentinels, unaligned, or non-canonical pcs.
+    for (uint32_t badTarget : {0xFFFFFFFFu, 0xFFFFFFFEu, 0x40000000u, 0x00000002u, 0x02000000u}) {
+        poyopc::rt::RegionRecord rec;
+        rec.entryPc = kF;
+        rec.requestHash = 1;
+        rec.contentHash = 2;
+        rec.code = {{kF, kF + 4}};
+        rec.words = {interp_test::kBlr};
+        rec.native.bytes = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+        poyopc::rt::PortableReloc pr;
+        pr.offset = 0;
+#if defined(POYO_HOST_X64)
+        pr.kind = poyopc::rt::PKind::X64Rel32;
+        pr.next = 4;
+#else
+        pr.kind = poyopc::rt::PKind::A64B26;
+        pr.next = 0;
+#endif
+        pr.cls = poyopc::rt::PClass::LinkSlot;
+        pr.target = badTarget;
+        rec.native.relocs = {pr};
+        std::vector<uint8_t> raw;
+        poyopc::rt::SerializeRecord(rec, raw);
+        poyopc::rt::RegionRecord parsed;
+        CHECK(!poyopc::rt::ParseRecord(raw.data(), raw.size(), parsed));
+    }
+
+    // 2. DiskCache::LoadIndexFile must reject index entries whose offset + FrameSpan(size) wraps uint64_t.
+    TempDir dir;
+    constexpr uint64_t kFp = 0x123456789ABCDEF0ull;
+    auto c = poyopc::rt::DiskCache::Open(dir.path(), "wrap", kFp, nullptr);
+    REQUIRE(c);
+    poyopc::rt::RegionRecord rec;
+    rec.entryPc = kF;
+    rec.requestHash = 0x42;
+    rec.contentHash = 0x43;
+    rec.code = {{kF, kF + 4}};
+    rec.words = {interp_test::kBlr};
+    rec.native.bytes = {0x90, 0x90, 0x90, 0x90};
+    std::vector<uint8_t> body;
+    poyopc::rt::SerializeRecord(rec, body);
+    c->Put(kF, rec.requestHash, std::move(body));
+    c->Flush();
+    const std::string idxPath = c->path() + "/index";
+    c.reset();
+
+    // Corrupt the index file's single entry offset to UINT64_MAX - 8 (which wraps offset + FrameSpan to < end) and
+    // recompute the index header checksum so only the overflow-safe bounds check catches it.
+    std::vector<uint8_t> idx;
+    {
+        std::ifstream in(idxPath, std::ios::binary);
+        idx.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    REQUIRE(idx.size() == 40 + 24);
+    const uint64_t badOff = ~uint64_t{0} - 8u;
+    for (int i = 0; i < 8; ++i) idx[40 + 16 + i] = static_cast<uint8_t>(badOff >> (8 * i));
+    uint64_t packEnd = 0;
+    for (int i = 0; i < 8; ++i) packEnd |= uint64_t{idx[16 + i]} << (8 * i);
+    const uint64_t newHash = poyopc::Hash64(idx.data() + 40, idx.size() - 40, kFp ^ packEnd);
+    for (int i = 0; i < 8; ++i) idx[32 + i] = static_cast<uint8_t>(newHash >> (8 * i));
+    {
+        std::ofstream out(idxPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(idx.data()), static_cast<std::streamsize>(idx.size()));
+    }
+    auto c2 = poyopc::rt::DiskCache::Open(dir.path(), "wrap", kFp, nullptr);
+    REQUIRE(c2);
+    // Index was rejected and Open fell back to scanning the valid pack frame!
+    CHECK(c2->HasPc(kF));
+    std::vector<poyopc::rt::DiskCache::Entry> cands;
+    c2->Candidates(kF, cands);
+    REQUIRE(cands.size() == 1);
+    CHECK(cands[0].offset != badOff);
 }

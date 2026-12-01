@@ -31,7 +31,7 @@ bool ParseDol(const uint8_t* data, size_t size, DolImage& out, std::string* erro
         if (len == 0) continue;
         if (off < kHeaderSize || len > kMaxSection || uint64_t{off} + len > size)
             return Fail(error, "dol: a section lies outside the file");
-        if (uint64_t{addr} + len > 0x100000000ull) return Fail(error, "dol: a section wraps the address space");
+        if (uint64_t{addr} + len >= 0x100000000ull) return Fail(error, "dol: a section wraps the address space");
         DolSection s;
         s.fileOffset = off;
         s.address = addr;
@@ -43,7 +43,7 @@ bool ParseDol(const uint8_t* data, size_t size, DolImage& out, std::string* erro
     out.bssAddress = Be32(data + 0xD8);
     out.bssSize = Be32(data + 0xDC);
     out.entry = Be32(data + 0xE0);
-    if (out.bssSize > kMaxSection || uint64_t{out.bssAddress} + out.bssSize > 0x100000000ull)
+    if (out.bssSize > kMaxSection || uint64_t{out.bssAddress} + out.bssSize >= 0x100000000ull)
         return Fail(error, "dol: bad bss");
     if (out.sections.empty()) return Fail(error, "dol: no sections");
     if (out.entry & 3) return Fail(error, "dol: unaligned entry point");

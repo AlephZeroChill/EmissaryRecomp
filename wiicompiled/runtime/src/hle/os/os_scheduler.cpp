@@ -617,48 +617,56 @@ PPC_NATIVE_OVERRIDE_VOID(801DEC90, OSUnlockMutex_HLE, (CpuContext* ctx), (ctx));
 extern "C" bool PoyoTryLockMutex(uint32_t mutexPtr)
 {
     if (mutexPtr == 0) return true;
-    const uint32_t currentThread = MemoryInline::FlatRead32(kOSRunningContextAddr);
-    if (currentThread == 0) return true;
-    const uint32_t ownerThread = MemoryInline::FlatRead32(mutexPtr + kMutexOwnerOffset);
-    if (ownerThread == 0) {
-        MemoryInline::FlatWrite32(mutexPtr + kMutexOwnerOffset, currentThread);
-        const uint32_t count = MemoryInline::FlatRead32(mutexPtr + kMutexCountOffset);
-        MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, count + 1u);
-        LinkMutexToThread(currentThread, mutexPtr);
-        return true;
+    try {
+        const uint32_t currentThread = MemoryInline::FlatRead32(kOSRunningContextAddr);
+        if (currentThread == 0) return true;
+        const uint32_t ownerThread = MemoryInline::FlatRead32(mutexPtr + kMutexOwnerOffset);
+        if (ownerThread == 0) {
+            MemoryInline::FlatWrite32(mutexPtr + kMutexOwnerOffset, currentThread);
+            const uint32_t count = MemoryInline::FlatRead32(mutexPtr + kMutexCountOffset);
+            MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, count + 1u);
+            LinkMutexToThread(currentThread, mutexPtr);
+            return true;
+        }
+        if (ownerThread == currentThread) {
+            const uint32_t count = MemoryInline::FlatRead32(mutexPtr + kMutexCountOffset);
+            MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, count + 1u);
+            return true;
+        }
+        return false;
+    } catch (const Memory::AccessViolation&) {
+        return false;
     }
-    if (ownerThread == currentThread) {
-        const uint32_t count = MemoryInline::FlatRead32(mutexPtr + kMutexCountOffset);
-        MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, count + 1u);
-        return true;
-    }
-    return false;
 }
 
 extern "C" bool PoyoTryUnlockMutex(uint32_t mutexPtr)
 {
     if (mutexPtr == 0) return true;
-    const uint32_t currentThread = MemoryInline::FlatRead32(kOSRunningContextAddr);
-    if (currentThread == 0) return true;
-    if (MemoryInline::FlatRead32(mutexPtr + kMutexOwnerOffset) != currentThread) return true;
-    const uint32_t count = MemoryInline::FlatRead32(mutexPtr + kMutexCountOffset) - 1u;
-    if (count != 0) {
-        MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, count);
+    try {
+        const uint32_t currentThread = MemoryInline::FlatRead32(kOSRunningContextAddr);
+        if (currentThread == 0) return true;
+        if (MemoryInline::FlatRead32(mutexPtr + kMutexOwnerOffset) != currentThread) return true;
+        const uint32_t count = MemoryInline::FlatRead32(mutexPtr + kMutexCountOffset) - 1u;
+        if (count != 0) {
+            MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, count);
+            return true;
+        }
+        if (MemoryInline::FlatRead32(mutexPtr + kMutexWaitQueueHeadOffset) != 0) return false;
+        MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, 0u);
+        UnlinkMutexFromThread(currentThread, mutexPtr);
+        MemoryInline::FlatWrite32(mutexPtr + kMutexOwnerOffset, 0u);
+        const int32_t effectivePriority =
+            static_cast<int32_t>(MemoryInline::FlatRead32(currentThread + kThreadPriorityOffset));
+        const int32_t basePriority =
+            static_cast<int32_t>(MemoryInline::FlatRead32(currentThread + kThreadBasePriorityOffset));
+        if (effectivePriority < basePriority) {
+            const int32_t recomputedPriority = ComputeThreadEffectivePriority(currentThread);
+            MemoryInline::FlatWrite32(currentThread + kThreadPriorityOffset, static_cast<uint32_t>(recomputedPriority));
+        }
         return true;
+    } catch (const Memory::AccessViolation&) {
+        return false;
     }
-    if (MemoryInline::FlatRead32(mutexPtr + kMutexWaitQueueHeadOffset) != 0) return false;
-    MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, 0u);
-    UnlinkMutexFromThread(currentThread, mutexPtr);
-    MemoryInline::FlatWrite32(mutexPtr + kMutexOwnerOffset, 0u);
-    const int32_t effectivePriority =
-        static_cast<int32_t>(MemoryInline::FlatRead32(currentThread + kThreadPriorityOffset));
-    const int32_t basePriority =
-        static_cast<int32_t>(MemoryInline::FlatRead32(currentThread + kThreadBasePriorityOffset));
-    if (effectivePriority < basePriority) {
-        const int32_t recomputedPriority = ComputeThreadEffectivePriority(currentThread);
-        MemoryInline::FlatWrite32(currentThread + kThreadPriorityOffset, static_cast<uint32_t>(recomputedPriority));
-    }
-    return true;
 }
 #endif
 

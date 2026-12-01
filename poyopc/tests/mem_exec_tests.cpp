@@ -290,3 +290,18 @@ TEST(mem_exec_publication_threads) {
     for (auto& t : readers) t.join();
     CHECK_EQ(failures.load(), 0u);
 }
+
+TEST(mem_exec_alloc_overflow_guards) {
+    std::string error;
+    CHECK(!ExecMemory::Create(~uint64_t{0}, 4096, &error));
+    CHECK(!ExecMemory::Create(4096, ~uint64_t{0}, &error));
+    auto exec = Make(1 << 20, 64 << 10);
+    REQUIRE(exec);
+    CHECK_EQ(exec->AllocCode(~uint64_t{0} - 15, 16), ExecMemory::kNoSpace);
+    CHECK_EQ(exec->AllocTier2(~uint64_t{0} - 15, 16), ExecMemory::kNoSpace);
+    CHECK_EQ(exec->AllocCold(~uint64_t{0} - 15, 16), ExecMemory::kNoSpace);
+    CHECK_EQ(exec->AllocData(~uint64_t{0} - 15, 16), ExecMemory::kNoSpace);
+    CHECK_EQ(exec->AllocCode(16, 0), ExecMemory::kNoSpace);
+    CHECK_EQ(exec->AllocCode(16, 3), ExecMemory::kNoSpace);
+    CHECK_EQ(exec->AllocData(16, 0), ExecMemory::kNoSpace);
+}

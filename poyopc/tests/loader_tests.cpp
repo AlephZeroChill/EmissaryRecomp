@@ -421,3 +421,68 @@ TEST(Loader_MainDol) {
     std::fprintf(stderr, "  main.dol: %zu sections (%zu text, %zu KiB), entry %08x, %zu function entries\n",
                  img.sections.size(), text, textBytes >> 10, img.entry, entries.size());
 }
+
+TEST(Loader_SecurityBounds) {
+    // 1. ParseRel must validate version and HeaderSize(version) before reading v2/v3 header fields (0x40..0x4B).
+    for (uint32_t ver : {2u, 3u, 99u}) {
+        std::vector<uint8_t> shortRel(0x40, 0);
+        Put32(shortRel, 0x0C, 1);
+        Put32(shortRel, 0x1C, ver);
+        RelModule m;
+        std::string error;
+        CHECK(!ParseRel(shortRel.data(), shortRel.size(), m, &error));
+    }
+
+    // 2. ParseRel quadratic relocation amplification across multiple imports pointing to the same list.
+    {
+        std::vector<uint8_t> d(0x200, 0);
+        Put32(d, 0x0C, 1);      // 1 section
+        Put32(d, 0x10, 0x50);   // sectionInfo
+        Put32(d, 0x1C, 3);      // v3
+        Put32(d, 0x28, 0x60);   // impOffset
+        Put32(d, 0x2C, 8 * 8);  // 8 imports
+        Put32(d, 0x50, 0x100 | 1);
+        Put32(d, 0x54, 0x20);
+        // 8 imports all pointing at a 16-entry relocation list at 0x120 -> 128 relocs > file.size()/8 (64).
+        for (uint32_t i = 0; i < 8; ++i) {
+            Put32(d, 0x60 + 8 * i, i + 1);
+            Put32(d, 0x64 + 8 * i, 0x120);
+        }
+        for (uint32_t i = 0; i < 16; ++i) {
+            d[0x120 + 8 * i + 2] = kRelDolphinNop;
+        }
+        d[0x120 + 8 * 16 + 2] = kRelDolphinEnd;
+        RelModule m;
+        std::string error;
+        CHECK(!ParseRel(d.data(), d.size(), m, &error));
+    }
+
+    // 3. ParseDol rejects a section ending at exactly 0x100000000 (which would wrap uint32 end to 0).
+    {
+        std::vector<uint8_t> dol(0x104, 0);
+        Put32(dol, 0x00, 0x100);       // text0 file offset
+        Put32(dol, 0x48, 0xFFFFFFFCu); // text0 addr
+        Put32(dol, 0x90, 4);           // text0 size
+        Put32(dol, 0xE0, 0xFFFFFFFCu); // entry
+        DolImage img;
+        std::string error;
+        CHECK(!ParseDol(dol.data(), dol.size(), img, &error));
+    }
+
+    // 4. FindCallTargets / RelTextSpans safely handle unaligned high spans and oversized REL sections without OOM.
+    {
+        auto e = NewEngine();
+        std::vector<uint32_t> out;
+        const std::vector<CodeSpan> badSpans = {{0xFFFFFFFEu, 0xFFFFFFFFu}, {0xFFFFFFFDu, 0xFFFFFFFFu}};
+        FindCallTargets(e->memory(), badSpans, out);
+        CHECK(out.empty());
+
+        RelModule huge;
+        RelSection sec;
+        sec.exec = true;
+        sec.offset = 0x80000000u;
+        sec.size = 0x70000000u;  // 1.75 GiB -> rejected by kMaxRelSection cap
+        huge.sections.push_back(sec);
+        CHECK(RelTextSpans(huge).empty());
+    }
+}

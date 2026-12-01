@@ -113,7 +113,8 @@ void DiskCache::LoadIndexFile(std::vector<std::pair<uint32_t, Entry>>& out, uint
         en.size = Rd32(e + 4);
         en.requestHash = Rd64(e + 8);
         en.offset = Rd64(e + 16);
-        if (en.offset < kPackHeader || en.size > kMaxBody || en.offset + FrameSpan(en.size) > end) {
+        if (en.offset < kPackHeader || en.size > kMaxBody || en.offset > end ||
+            end - en.offset < FrameSpan(en.size)) {
             out.resize(first);  // inconsistent: ignore the whole index, scan instead
             return;
         }

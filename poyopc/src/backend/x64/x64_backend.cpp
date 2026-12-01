@@ -113,8 +113,7 @@ public:
     bool Compile(const ir::Function& f, const ir::Allocation& alloc, const RegionEnv& env, CompiledCode& out,
                  std::string* error) noexcept override;
     uint32_t EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs, const void* fn, void* user,
-                              uint32_t pipeEmptyDelta,
-                              uint32_t (*hookFallback)(State*, uint32_t, uint32_t) noexcept) noexcept override;
+                              uint32_t pipeEmptyDelta) noexcept override;
 
 private:
     Config cfg_;
@@ -237,6 +236,22 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     const uint32_t mismatchOff = s.Pos();
     g.L(mismatchL);
     s.DispatchEax();
+    // Permanent fallback tail (< stubs.end) for direct leaf-hook trampolines whose callback returned non-Return.
+    // Entered via jnz from EmitLeafHookStub with eax = hookResult (uint8_t zero-extended) and ebp = guest pc.
+    // Keeping the call to PoyoRtHookFallback below stubs.end guarantees its host return address survives arena reclaim.
+    uint32_t leafFallbackOff = 0;
+    if (symbols.hookFallback) {
+        leafFallbackOff = s.Pos();
+        const Reg32 arg2d = kWin64 ? r8d : edx;
+        g.mov(qword[rbx + SlotDisp(abi::kSlotFrameSp)], rsp);
+        if (kShadowBytes) g.sub(rsp, kShadowBytes);
+        g.mov(arg2d, eax);
+        g.mov(arg1d, ebp);
+        g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
+        s.CallAbs(reinterpret_cast<const void*>(symbols.hookFallback), kSymHookFallback);
+        if (kShadowBytes) g.add(rsp, kShadowBytes);
+        // Fall through directly into hookGoL with eax = target offset (or exitOff -> stopL).
+    }
     const uint32_t hookGoOff = s.Pos();
     g.L(hookGoL);
     g.cmp(eax, exitOff);
@@ -541,10 +556,9 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         if (error) *error = "x64: the stubs did not land at code offset 0";
         return false;
     }
+    if (!ApplyFixups(buf.data(), exec.Executable(off), nullptr, nullptr, size, s.fixups, exec, error)) return false;
     exec.BeginWrite();
     std::memcpy(exec.Writable(off), buf.data(), size);
-    if (!ApplyFixups(exec.Writable(off), exec.Executable(off), nullptr, nullptr, size, s.fixups, exec, error))
-        return false;
     exec.Publish(off, size);
     out.compileStub = 0;
     out.exitStub = exitOff;
@@ -552,6 +566,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     out.hookStub = hookOff;
     out.hookMismatch = mismatchOff;
     out.hookGo = hookGoOff;
+    out.leafHookFallback = leafFallbackOff;
     out.staleReturnStub = staleOff;
     out.trampoline = trampOff;
     out.end = exec.codeUsed();
@@ -605,14 +620,11 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
                 return false;
             }
         }
-        exec.BeginWrite();
-        uint8_t* hotW = exec.Writable(hotOff);
+        uint8_t* hotBuf = buf.data();
         const uint8_t* hotRx = exec.Executable(hotOff);
-        std::memcpy(hotW, buf.data(), hotSize);
-        uint8_t* coldW = coldSize > 0 ? exec.Writable(coldOff) : nullptr;
+        uint8_t* coldBuf = coldSize > 0 ? buf.data() + hotSize : nullptr;
         const uint8_t* coldRx = coldSize > 0 ? exec.Executable(coldOff) : nullptr;
-        if (coldSize > 0) std::memcpy(coldW, buf.data() + hotSize, coldSize);
-        if (!ApplyFixups(hotW, hotRx, coldW, coldRx, hotSize, e.fixups, exec, error)) return false;
+        if (!ApplyFixups(hotBuf, hotRx, coldBuf, coldRx, hotSize, e.fixups, exec, error)) return false;
 
         // Convert cold-buffer reloc offsets from unified-buffer positions to cold-buffer offsets before adding
         // cross-jump relocs (whose offsets are already relative to their own buffer).
@@ -623,7 +635,7 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
             const int64_t delta = static_cast<int64_t>(coldOff) - static_cast<int64_t>(hotOff + hotSize);
             for (const CrossJump& j : e.hotToCold()) {
                 int32_t cur = 0;
-                std::memcpy(&cur, buf.data() + j.field, 4);
+                std::memcpy(&cur, hotBuf + j.field, 4);
                 const int64_t targetBuf = static_cast<int64_t>(j.next) + cur;
                 const uint32_t coldRel = static_cast<uint32_t>(targetBuf - hotSize);
                 const int64_t disp = static_cast<int64_t>(cur) + delta;
@@ -632,7 +644,7 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
                     return false;
                 }
                 const int32_t d = static_cast<int32_t>(disp);
-                std::memcpy(hotW + j.field, &d, 4);
+                std::memcpy(hotBuf + j.field, &d, 4);
                 e.relocs.push_back({j.field, RelocKind::HotToColdRel32, coldRel, false});
             }
             for (const CrossJump& j : e.coldToHot()) {
@@ -646,10 +658,13 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
                     return false;
                 }
                 const int32_t d = static_cast<int32_t>(disp);
-                std::memcpy(coldW + cf, &d, 4);
+                std::memcpy(coldBuf + cf, &d, 4);
                 e.relocs.push_back({cf, RelocKind::ColdToHotRel32, hotRel, true});
             }
         }
+        exec.BeginWrite();
+        std::memcpy(exec.Writable(hotOff), hotBuf, hotSize);
+        if (coldSize > 0) std::memcpy(exec.Writable(coldOff), coldBuf, coldSize);
         exec.Publish(hotOff, hotSize);
         if (coldSize > 0) exec.Publish(coldOff, coldSize);
         out.offset = hotOff;
@@ -664,18 +679,14 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
 }
 
 uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs, const void* fn, void* user,
-                                      uint32_t pipeEmptyDelta,
-                                      uint32_t (*hookFallback)(State*, uint32_t, uint32_t) noexcept) noexcept {
-    if (!fn || !hookFallback) return 0;
+                                      uint32_t pipeEmptyDelta) noexcept {
+    if (!fn || stubs.leafHookFallback == 0) return 0;
     std::vector<uint8_t> buf(256);
     Xbyak::ClearError();
     Xbyak::CodeGenerator g(buf.size(), buf.data());
     g.setDefaultJmpNEAR(true);
     const Reg64 arg0 = kWin64 ? rcx : rdi;
     const Reg64 arg1 = kWin64 ? rdx : rsi;
-    const Reg32 arg1d = kWin64 ? edx : esi;
-    const Reg32 arg2d = kWin64 ? r8d : edx;
-    Label slowL;
 
     uint32_t pipeJneDisp = 0;
     if (pipeEmptyDelta != 0) {
@@ -699,7 +710,12 @@ uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs
     if (kShadowBytes) g.add(rsp, kShadowBytes);
     g.movzx(eax, al);  // HookResult is uint8_t: upper 24 bits of eax are undefined per SysV / Win64 ABI
     g.test(eax, eax);
-    g.jnz(slowL);
+    // 0F 85 rel32: jnz stubs.leafHookFallback (permanent stub < stubs.end so PoyoRtHookFallback never returns into
+    // reclaimable code memory)
+    g.db(0x0F);
+    g.db(0x85);
+    const uint32_t fallbackJnzDisp = static_cast<uint32_t>(g.getSize());
+    g.dd(0);
     g.mov(eax, dword[rbx + Disp(offsetof(State, lr))]);
     g.and_(eax, ~3u);
     g.cmp(eax, dword[rsp + 8]);
@@ -710,32 +726,25 @@ uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs
     g.dd(0);
     g.ret(8);
 
-    g.L(slowL);
-    g.mov(qword[rbx + SlotDisp(abi::kSlotFrameSp)], rsp);
-    if (kShadowBytes) g.sub(rsp, kShadowBytes);
-    g.mov(arg2d, eax);
-    g.mov(arg1d, ebp);
-    g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
-    g.mov(rax, reinterpret_cast<uint64_t>(hookFallback));
-    g.call(rax);
-    if (kShadowBytes) g.add(rsp, kShadowBytes);
-    // E9 rel32: jmp stubs.hookGo
-    g.db(0xE9);
-    const uint32_t hookGoJmpDisp = static_cast<uint32_t>(g.getSize());
-    g.dd(0);
-
-    if (Xbyak::GetError()) return 0;
+    if (Xbyak::GetError()) {
+        Xbyak::ClearError();
+        return 0;
+    }
     const uint32_t size = static_cast<uint32_t>(g.getSize());
     const uint32_t off = exec.AllocCode(size, 16);
     if (off == ExecMemory::kNoSpace) return 0;
 
-    auto patchRel32 = [&](uint32_t dispPos, uint32_t targetOff) {
-        const int32_t rel = static_cast<int32_t>(targetOff) - static_cast<int32_t>(off + dispPos + 4);
-        std::memcpy(buf.data() + dispPos, &rel, 4);
+    auto patchRel32 = [&](uint32_t dispPos, uint32_t targetOff) -> bool {
+        const int64_t rel = static_cast<int64_t>(targetOff) - static_cast<int64_t>(uint64_t{off} + dispPos + 4);
+        if (rel != static_cast<int32_t>(rel)) return false;
+        const int32_t d = static_cast<int32_t>(rel);
+        std::memcpy(buf.data() + dispPos, &d, 4);
+        return true;
     };
-    if (pipeEmptyDelta != 0) patchRel32(pipeJneDisp, stubs.hookStub);
-    patchRel32(mismatchJneDisp, stubs.hookMismatch);
-    patchRel32(hookGoJmpDisp, stubs.hookGo);
+    if ((pipeEmptyDelta != 0 && !patchRel32(pipeJneDisp, stubs.hookStub)) ||
+        !patchRel32(fallbackJnzDisp, stubs.leafHookFallback) || !patchRel32(mismatchJneDisp, stubs.hookMismatch)) {
+        return 0;
+    }
 
     exec.BeginWrite();
     std::memcpy(exec.Writable(off), buf.data(), size);

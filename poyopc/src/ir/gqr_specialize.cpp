@@ -146,7 +146,7 @@ uint32_t FoldReadOnlySda2(Function& f, FoldReadFn readBytes, void* user) {
 
     // Collect constant-address stores so we never fold a word that the region itself statically writes.
     struct Span {
-        uint32_t lo, hi;
+        uint64_t lo, hi;
     };
     std::vector<Span> constStores;
     for (const Block& blk : f.blocks) {
@@ -155,15 +155,17 @@ uint32_t FoldReadOnlySda2(Function& f, FoldReadFn readBytes, void* user) {
             const uint32_t sz = StoreBytes(in.op);
             if (sz == 0) continue;
             if (!IsGroupedStore(in.op) && in.a != kNoValue && f.insts[in.a].op == Op::ConstI32) {
-                const uint32_t addr = static_cast<uint32_t>(f.insts[in.a].imm);
+                const uint64_t addr = static_cast<uint32_t>(f.insts[in.a].imm);
                 constStores.push_back({addr, addr + sz});
             }
         }
     }
 
     auto overlapsConstStore = [&](uint32_t addr, uint32_t sz) -> bool {
+        const uint64_t a64 = addr;
+        const uint64_t end64 = a64 + sz;
         for (const Span& s : constStores) {
-            if (addr < s.hi && s.lo < addr + sz) return true;
+            if (a64 < s.hi && s.lo < end64) return true;
         }
         return false;
     };
@@ -183,9 +185,11 @@ uint32_t FoldReadOnlySda2(Function& f, FoldReadFn readBytes, void* user) {
             if (overlapsConstStore(addr, sz)) continue;
             // If r13 (_SDA_BASE_, writable) is also known and distinct from r2, avoid its 4 KiB pages.
             if ((f.sdaMask & 2u) && f.sdaAssumed[1] != r2) {
-                const uint32_t sdaLo = (f.sdaAssumed[1] - 0x8000u) & ~0xFFFu;
-                const uint32_t sdaHi = ((f.sdaAssumed[1] + 0x8000u + 0xFFFu) & ~0xFFFu);
-                if (sdaLo < sdaHi && addr < sdaHi && sdaLo < addr + sz) continue;
+                const uint64_t r13 = f.sdaAssumed[1];
+                const uint64_t sdaLo = (r13 > 0x8000ull ? r13 - 0x8000ull : 0ull) & ~0xFFFull;
+                const uint64_t sdaHi = (r13 + 0x8000ull + 0xFFFull) & ~0xFFFull;
+                const uint64_t a64 = addr;
+                if (a64 < sdaHi && sdaLo < a64 + sz) continue;
             }
             uint8_t raw[8] = {};
             if (!readBytes(user, addr, raw, sz)) continue;

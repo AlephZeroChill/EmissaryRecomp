@@ -395,3 +395,83 @@ TEST(RuntimeHooks_DispatchCost) {
         }
     });
 }
+
+// Regression for leaf-hook executable-code UAF: a leaf hook returning non-Return (RunOriginal / ContinueAt) while
+// arena reclamation runs inside LeafHookFallbackFromCode must return into permanent stub memory (< stubs_.end),
+// never into the reclaimed leaf-hook trampoline.
+TEST(RuntimeHooks_LeafFallbackSurvivesReclaim) {
+    ForBothModes([](Mode mode) {
+        auto m = Machine::Create(mode);
+        constexpr uint32_t kAlt = 0x80011000u;
+        constexpr uint32_t kFlushHook = 0x80013000u;
+        // kF: r3 += 10; blr
+        Asm f(kF);
+        f.addi(r3, r3, 10);
+        f.blr();
+        f.Finish();
+        m->Load(f);
+        // kAlt: r3 += 20; blr
+        Asm alt(kAlt);
+        alt.addi(r3, r3, 20);
+        alt.blr();
+        alt.Finish();
+        m->Load(alt);
+        // kFlushHook: blr (no-op until hooked to call Flush() + Return)
+        Asm fl(kFlushHook);
+        fl.blr();
+        fl.Finish();
+        m->Load(fl);
+        // kCaller: frame; bl kFlushHook; bl kF; bl kF; restore; blr
+        Asm caller(kCaller);
+        caller.stwu(r1, -16, r1);
+        caller.mflr(r0);
+        caller.stw(r0, 20, r1);
+        caller.blTo(kFlushHook);
+        caller.blTo(kF);
+        caller.blTo(kF);
+        caller.lwz(r0, 20, r1);
+        caller.mtlr(r0);
+        caller.addi(r1, r1, 16);
+        caller.blr();
+        caller.Finish();
+        m->Load(caller);
+
+        struct Ctx {
+            Engine* engine = nullptr;
+            uint32_t calls = 0;
+            uint32_t altPc = 0;
+        } ctx{m->engine.get(), 0, kAlt};
+
+        m->engine->SetLeafHook(
+            kF,
+            [](State& s, void* u) noexcept -> HookResult {
+                auto* c = static_cast<Ctx*>(u);
+                const uint32_t n = c->calls++;
+                if (n == 0) return HookResult::RunOriginal;
+                if (n == 1) {
+                    s.pc = c->altPc;
+                    return HookResult::ContinueAt;
+                }
+                s.gpr[3] += 1;
+                return HookResult::Return;
+            },
+            &ctx);
+
+        // Prime compilation + leaf stub before installing the flushing hook.
+        CHECK_EQ(CallR3(*m, kCaller, 1), 31u);  // 1 + 10 (RunOriginal) + 20 (ContinueAt kAlt)
+        ctx.calls = 0;
+        m->engine->SetHook(
+            kFlushHook,
+            [](State&, void* u) noexcept -> HookResult {
+                // Flush() marks reclaimPending_ = true while active_ > 0; returning Return takes HookFromCode's
+                // lock-free fast path without reclaiming yet, so reclaim runs inside LeafHookFallbackFromCode when
+                // kCaller immediately calls kF and its leaf hook returns RunOriginal.
+                static_cast<Engine*>(u)->Flush();
+                return HookResult::Return;
+            },
+            m->engine.get());
+        const uint64_t reclaimsBefore = m->stats().reclaims;
+        CHECK_EQ(CallR3(*m, kCaller, 5), 35u);  // 5 + 10 + 20
+        if (m->native) CHECK(m->stats().reclaims > reclaimsBefore);
+    });
+}

@@ -35,9 +35,15 @@ std::unique_ptr<ExecMemory> ExecMemory::Create(uint64_t codeBytes, uint64_t data
 
 bool ExecMemory::Build(uint64_t codeBytes, uint64_t dataBytes, std::string* error) noexcept {
     const uint64_t granule = vm::MapGranularity();
-    const uint64_t code = AlignUp(codeBytes ? codeBytes : 1, granule);
-    const uint64_t data = AlignUp(dataBytes ? dataBytes : 1, granule);
-    if (code + data > kMaxReach) {
+    const uint64_t reqCode = codeBytes ? codeBytes : 1;
+    const uint64_t reqData = dataBytes ? dataBytes : 1;
+    if (reqCode > kMaxReach || reqData > kMaxReach) {
+        if (error) *error = "code + data arenas exceed the host's code-to-data reach";
+        return false;
+    }
+    const uint64_t code = AlignUp(reqCode, granule);
+    const uint64_t data = AlignUp(reqData, granule);
+    if (code < reqCode || data < reqData || code > kMaxReach || data > kMaxReach - code) {
         if (error) *error = "code + data arenas exceed the host's code-to-data reach";
         return false;
     }
@@ -102,8 +108,9 @@ bool ExecMemory::Build(uint64_t codeBytes, uint64_t dataBytes, std::string* erro
 }
 
 uint32_t ExecMemory::AllocCode(uint64_t size, uint64_t align) noexcept {
+    if (align == 0 || (align & (align - 1)) != 0) return kNoSpace;
     const uint64_t at = AlignUp(codeUsed_, align);
-    if (at + size > tier2Base_) return kNoSpace;
+    if (at < codeUsed_ || at > tier2Base_ || size > tier2Base_ - at) return kNoSpace;
     const uint64_t need = at + size;
     if (need > codeCommitted_) {
         const uint64_t next = std::min(tier2Base_, AlignUp(need, commitGranule_));
@@ -118,8 +125,9 @@ uint32_t ExecMemory::AllocCode(uint64_t size, uint64_t align) noexcept {
 
 uint32_t ExecMemory::AllocTier2(uint64_t size, uint64_t align) noexcept {
     if (tier2Base_ == coldBase_) return AllocCode(size, align);
+    if (align == 0 || (align & (align - 1)) != 0) return kNoSpace;
     const uint64_t at = AlignUp(tier2Used_, align);
-    if (at + size > coldBase_) return kNoSpace;
+    if (at < tier2Used_ || at > coldBase_ || size > coldBase_ - at) return kNoSpace;
     const uint64_t need = at + size;
     if (need > tier2Committed_) {
         const uint64_t next = std::min(coldBase_, AlignUp(need, commitGranule_));
@@ -134,8 +142,9 @@ uint32_t ExecMemory::AllocTier2(uint64_t size, uint64_t align) noexcept {
 
 uint32_t ExecMemory::AllocCold(uint64_t size, uint64_t align) noexcept {
     if (coldBase_ == codeSize_) return AllocCode(size, align);
+    if (align == 0 || (align & (align - 1)) != 0) return kNoSpace;
     const uint64_t at = AlignUp(coldUsed_, align);
-    if (at + size > codeSize_) return kNoSpace;
+    if (at < coldUsed_ || at > codeSize_ || size > codeSize_ - at) return kNoSpace;
     const uint64_t need = at + size;
     if (need > coldCommitted_) {
         const uint64_t next = std::min(codeSize_, AlignUp(need, commitGranule_));
@@ -156,14 +165,15 @@ void ExecMemory::Publish(uint32_t offset, uint64_t size) noexcept {
 }
 
 void ExecMemory::Reset(uint32_t keep) noexcept {
-    codeUsed_ = keep;
+    codeUsed_ = keep <= tier2Base_ ? keep : static_cast<uint32_t>(tier2Base_);
     tier2Used_ = static_cast<uint32_t>(tier2Base_);
     coldUsed_ = static_cast<uint32_t>(coldBase_);
 }
 
 uint32_t ExecMemory::AllocData(uint64_t size, uint64_t align) noexcept {
+    if (align == 0 || (align & (align - 1)) != 0) return kNoSpace;
     const uint64_t at = AlignUp(dataUsed_, align);
-    if (at + size > dataSize_) return kNoSpace;
+    if (at < dataUsed_ || at > dataSize_ || size > dataSize_ - at) return kNoSpace;
     const uint64_t need = at + size;
     if (need > dataCommitted_) {
         const uint64_t next = std::min(dataSize_, AlignUp(need, commitGranule_));
@@ -175,6 +185,8 @@ uint32_t ExecMemory::AllocData(uint64_t size, uint64_t align) noexcept {
     return static_cast<uint32_t>(at);
 }
 
-void ExecMemory::ResetData(uint32_t keep) noexcept { dataUsed_ = keep; }
+void ExecMemory::ResetData(uint32_t keep) noexcept {
+    dataUsed_ = keep <= dataSize_ ? keep : static_cast<uint32_t>(dataSize_);
+}
 
 }  // namespace poyopc

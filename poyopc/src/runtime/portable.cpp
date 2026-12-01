@@ -146,6 +146,8 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 break;
             case PClass::LinkSlot: {
                 if (!at.linkSlot) return Fail(why, "link slot callback missing");
+                if (r.target >= layout::kWindowSize || (r.target & 3u) != 0 || guest::Canonical(r.target) != r.target)
+                    return Fail(why, "bad link slot target");
                 const uint32_t slot = at.linkSlot(at.linkSlotUser, r.target);
                 if (slot == ExecMemory::kNoSpace) {
                     if (full) *full = true;
@@ -173,7 +175,8 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
         switch (r.kind) {
             case PKind::X64Rel32: {
                 if (r.cls == PClass::Symbol) return Fail(why, "rel32 to a symbol");
-                if (r.next < static_cast<int32_t>(r.offset + 4) || static_cast<uint32_t>(r.next) > size)
+                if (static_cast<int64_t>(r.next) < static_cast<int64_t>(r.offset) + 4 ||
+                    static_cast<uint32_t>(r.next) > size)
                     return Fail(why, "rel32 origin outside the code");
                 const int64_t d = target - (rx + offset + r.next);
                 if (d != static_cast<int32_t>(d)) return Fail(why, "rel32 out of reach");
@@ -185,6 +188,7 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 Put64(f, static_cast<uint64_t>(target));
                 break;
             case PKind::A64Adrp: {
+                if (r.offset & 3u) return Fail(why, "unaligned AArch64 relocation");
                 if (r.cls != PClass::Validity && r.cls != PClass::Const && r.cls != PClass::PromoteCounter)
                     return Fail(why, "adrp to code");
                 const int64_t pages = (target >> 12) - (here >> 12);
@@ -195,6 +199,7 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 break;
             }
             case PKind::A64B26: {
+                if (r.offset & 3u) return Fail(why, "unaligned AArch64 relocation");
                 if (r.cls != PClass::Stub) return Fail(why, "branch to a non-stub");
                 const int64_t delta = target - here;
                 if ((delta & 3) || delta < -(int64_t{1} << 27) || delta >= (int64_t{1} << 27))
@@ -203,6 +208,7 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 break;
             }
             case PKind::A64Abs64: {
+                if (r.offset & 3u) return Fail(why, "unaligned AArch64 relocation");
                 if (r.cls != PClass::Symbol) return Fail(why, "abs64 of a non-symbol");
                 const uint64_t v = static_cast<uint64_t>(target);
                 for (int k = 0; k < 4; ++k) {
@@ -663,8 +669,13 @@ bool ParseRecord(const uint8_t* data, size_t size, RegionRecord& out) noexcept {
         const uint32_t width = PKindWidth(p.kind);
         if (width == 0 || p.offset > bufSize || bufSize - p.offset < width) return false;
         if (p.cls == PClass::Symbol && p.target >= symbols) return false;
+        if (p.cls == PClass::LinkSlot &&
+            (p.target >= layout::kWindowSize || (p.target & 3u) != 0 || guest::Canonical(p.target) != p.target))
+            return false;
         if (p.cls == PClass::ColdCode && (coldSize == 0 || p.target > coldSize)) return false;
         if (p.cls == PClass::HotCode && p.target > codeSize) return false;
+        if ((p.kind == PKind::A64Adrp || p.kind == PKind::A64B26 || p.kind == PKind::A64Abs64) && (p.offset & 3u))
+            return false;
         if (p.kind == PKind::X64Rel32 &&
             (p.next < static_cast<int64_t>(p.offset) + 4 || static_cast<int64_t>(p.next) > bufSize))
             return false;

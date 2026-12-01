@@ -21,6 +21,8 @@ namespace poyopc::backend {
 struct RuntimeSymbols {
     uint32_t (*lookup)(State* s, uint32_t pc) noexcept = nullptr;  // PoyoRtLookup
     uint32_t (*hook)(State* s, uint32_t pc) noexcept = nullptr;    // PoyoRtHook (0 = guest return, else an offset)
+    // PoyoRtHookFallback: cold fallback for a direct leaf-hook trampoline whose callback returned non-Return.
+    uint32_t (*hookFallback)(State* s, uint32_t pc, uint32_t hookResult) noexcept = nullptr;
     // PoyoRtGqrWrite: a compiled StoreReg of GQRn wrote a value the GQR table says the runtime must hear about
     // (jit_abi.h "GQR table"). Null: the stubs skip the call (backend tests without a runtime).
     void (*gqrWrite)(State* s, uint32_t n) noexcept = nullptr;
@@ -42,6 +44,7 @@ struct StubOffsets {
     uint32_t hookStub = 0;
     uint32_t hookMismatch = 0;     // inside hookStub: LR mismatch dispatch tail (used by direct leaf-hook stubs)
     uint32_t hookGo = 0;           // inside hookStub: nonzero offset continuation tail (used by direct leaf-hook stubs)
+    uint32_t leafHookFallback = 0; // permanent fallback stub (< end) for leaf hooks returning non-Return
     uint32_t staleReturnStub = 0;  // where the runtime points rewritten host-return slots (jit_abi.h "Reclamation")
     uint32_t trampoline = 0;  // `uint32_t (*)(State*, uint8_t* mem, uint32_t entryOffset)` at Executable(trampoline)
     uint32_t end = 0;         // first byte after the stubs (ExecMemory::Reset(end) keeps them)
@@ -141,14 +144,12 @@ public:
     // Optional per-leaf-hook fast trampoline in `exec` (0 = not supported or arena full; caller falls back to
     // stubs.hookStub). Calls `fn(State&, user)` directly without entering Runtime::HookFromCode.
     virtual uint32_t EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs, const void* fn, void* user,
-                                      uint32_t pipeEmptyDelta,
-                                      uint32_t (*hookFallback)(State*, uint32_t, uint32_t) noexcept) noexcept {
+                                      uint32_t pipeEmptyDelta) noexcept {
         (void)exec;
         (void)stubs;
         (void)fn;
         (void)user;
         (void)pipeEmptyDelta;
-        (void)hookFallback;
         return 0;
     }
     // A human-readable disassembly of emitted bytes, if the backend has one (debugging; may return false).

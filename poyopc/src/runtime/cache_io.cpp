@@ -197,7 +197,7 @@ ModuleIdentity CurrentModuleIdentity() noexcept {
 std::unique_ptr<File> File::Open(const std::string& path) noexcept {
     int fd;
     do {
-        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) return nullptr;
     std::unique_ptr<File> f(new File());
@@ -264,7 +264,7 @@ bool MakeDirs(const std::string& path) noexcept {
     for (size_t i = 1; i <= path.size(); ++i) {
         if (i < path.size() && path[i] != '/') continue;
         const std::string part = path.substr(0, i);
-        if (::mkdir(part.c_str(), 0755) != 0 && errno != EEXIST) return false;
+        if (::mkdir(part.c_str(), 0700) != 0 && errno != EEXIST) return false;
     }
     struct stat st;
     return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
@@ -275,7 +275,7 @@ bool ReplaceFileAtomic(const std::string& from, const std::string& to) noexcept 
 }
 
 bool ReadWholeFile(const std::string& path, std::vector<uint8_t>& out, size_t limit) noexcept {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     struct stat st;
     bool ok = ::fstat(fd, &st) == 0 && st.st_size >= 0 && static_cast<uint64_t>(st.st_size) <= limit;
@@ -294,7 +294,7 @@ bool ReadWholeFile(const std::string& path, std::vector<uint8_t>& out, size_t li
 }
 
 bool WriteWholeFile(const std::string& path, const void* data, size_t size) noexcept {
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
     const uint8_t* p = static_cast<const uint8_t*>(data);
     bool ok = true;

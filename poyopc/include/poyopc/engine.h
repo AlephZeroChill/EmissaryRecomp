@@ -79,6 +79,9 @@ struct EngineOptions {
     // Local disk cache of compiled host code, keyed by the guest words it was compiled from (empty: none). A
     // subdirectory per engine build / host / CPU-feature set is created inside; several processes may share it.
     // Records are only used after their guest words compare equal to guest memory.
+    // SECURITY: records contain native executable machine code verified only with a non-cryptographic integrity
+    // checksum (not a MAC/signature). `diskCacheDir` MUST be a private, local, trusted directory writable only by
+    // the current user — never point it at world-writable storage or load untrusted/downloaded cache packs.
     std::string diskCacheDir;
     uint32_t compileThreads = 0;        // Precompile worker threads (0: hardware threads - 1, at least 1, at most 16)
     // Guest address of a write-gather pipe in the MMIO window (StoreHandler), e.g. 0xCC008000 for the GX FIFO; 0: none

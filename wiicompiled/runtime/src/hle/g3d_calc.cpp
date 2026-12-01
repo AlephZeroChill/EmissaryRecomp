@@ -818,26 +818,43 @@ void BlendMatrix(CpuContext* ctx, const uint8_t* entries, uint32_t n, uint32_t z
     }
 }
 
-// The byte code's commands all within the model's matrices, and the whole byte code in one view of the window (the
-// native then has no reason to stop half way, and reads it at Canonical(address) + offset). One walk with plain
-// window reads (loads need no store policy), the span checked once at the end; the walk stops before it could read
-// past the window's end. (Was a PlainRange per command, store-policy loop included: ~0.5% of the game thread.)
-bool ValidSkinningByteCode(const uint8_t* m, uint32_t byteCode, uint32_t mtxCount) {
+// Validate and snapshot the skinning bytecode into an immutable host buffer (`out`) in one pass. Copying as we
+// validate prevents TOCTOU mutation by concurrent guest threads or callees, and rejecting overlap with any array or
+// stack window written by CalcSkinningNative preserves exact self-modifying guest semantics via fallback.
+bool CopyAndValidateSkinningByteCode(const uint8_t* m, uint32_t byteCode, uint32_t mtxCount,
+                                     std::vector<uint8_t>& out) {
     constexpr uint32_t kLongestCommand = 4u + 6u * 255u;
-    const uint32_t start = byteCode;
+    const uint32_t cStart = Canonical(byteCode);
+    out.clear();
+    uint32_t off = 0;
     for (uint32_t steps = 0; steps < 0x10000u; ++steps) {
-        if (Canonical(byteCode) > MemoryInline::kLeanWindowSize - kLongestCommand) return false;
-        const uint8_t* const p = m + Canonical(byteCode);
-        if (p[0] == 1) return OneView(start, byteCode + 4u - start);
-        if (p[0] == 3) {
+        if (off > MemoryInline::kLeanWindowSize - kLongestCommand ||
+            cStart > MemoryInline::kLeanWindowSize - kLongestCommand - off)
+            return false;
+        const uint8_t* const p = m + cStart + off;
+        const uint8_t cmd = p[0];
+        if (cmd == 1) {
+            const uint32_t len = off + 4u;
+            if (!OneView(byteCode, len)) return false;
+            out.insert(out.end(), p, p + 4);
+            return true;
+        }
+        if (cmd == 3) {
             const uint32_t n = p[3];
-            if ((uint32_t(p[1]) << 8) + p[2] >= mtxCount) return false;
+            const uint32_t cmdLen = 4u + 6u * n;
+            const size_t base = out.size();
+            out.insert(out.end(), p, p + cmdLen);
+            const uint8_t* const c = out.data() + base;
+            if ((uint32_t(c[1]) << 8) + c[2] >= mtxCount) return false;
             for (uint32_t i = 0; i < n; ++i)
-                if ((uint32_t(p[4 + 6 * i]) << 8) + p[5 + 6 * i] >= mtxCount) return false;
-            byteCode += 4u + 6u * n;
+                if ((uint32_t(c[4 + 6 * i]) << 8) + c[5 + 6 * i] >= mtxCount) return false;
+            off += cmdLen;
         } else {
-            if ((uint32_t(p[1]) << 8) + p[2] >= mtxCount) return false;
-            byteCode += 5u;
+            const size_t base = out.size();
+            out.insert(out.end(), p, p + 5);
+            const uint8_t* const c = out.data() + base;
+            if ((uint32_t(c[1]) << 8) + c[2] >= mtxCount) return false;
+            off += 5u;
         }
     }
     return false;
@@ -892,9 +909,21 @@ bool CalcSkinningNative(CpuContext* ctx) {
         byteCode = ctx->gpr[3];
     }
     // Declining from here repeats only the frame stores and the lookup above, byte for byte.
+    thread_local std::vector<uint8_t> bcCopy;
     std::optional<InsnCount::Scope> checkPhase;
     if (InsnCount::On()) checkPhase.emplace(kSkinSites[2], InsnCount::kNative);
-    const bool valid = byteCode == 0 || ValidSkinningByteCode(m, byteCode, mtxCount);
+    bool valid = true;
+    if (byteCode != 0) {
+        valid = CopyAndValidateSkinningByteCode(m, byteCode, mtxCount, bcCopy);
+        if (valid) {
+            const uint32_t bcLen = static_cast<uint32_t>(bcCopy.size());
+            if (Overlap(byteCode, bcLen, modelArray, 48u * mtxCount) ||
+                Overlap(byteCode, bcLen, attribArray, 4u * mtxCount) ||
+                Overlap(byteCode, bcLen, kSkinTemporary, 48u * mtxCount) ||
+                Overlap(byteCode, bcLen, r1 - 0x400u, 0x408u))
+                valid = false;
+        }
+    }
     checkPhase.reset();
     if (!valid) {
         ctx->gpr[1] = r1;
@@ -903,11 +932,12 @@ bool CalcSkinningNative(CpuContext* ctx) {
     }
     bool weighted = false;
     uint32_t lastWeight = 0;
-    while (byteCode != 0) {
-        const uint8_t* const p = m + Canonical(byteCode);
+    size_t bcPos = 0;
+    while (byteCode != 0 && bcPos < bcCopy.size()) {
+        const uint8_t* const p = bcCopy.data() + bcPos;
         const uint8_t c = p[0];
         if (c == 1) break;  // END
-        if (c == 3) {        // WEIGHT
+        if (c == 3) {       // WEIGHT
             const uint32_t target = (uint32_t(p[1]) << 8) + p[2];
             const uint32_t n = p[3];
             F4 rows[3];
@@ -918,27 +948,13 @@ bool CalcSkinningNative(CpuContext* ctx) {
             uint32_t attrib = kRootAttrib;
             uint8_t* const attribHost = m + Canonical(attribArray);
             uint8_t* const slot = attribHost + 4u * target;
-            // The original stores the running value to the target's slot after each entry (an entry naming the target
-            // reads it back); only the last store stays. Kept in a register and stored once, unless the slot overlaps
-            // this command's entries, which those stores would change before they are read.
-            if (slot + 4 <= p + 4 || slot >= p + 4 + 6u * n) {
-                for (uint32_t i = 0; i < n; ++i) {
-                    const uint8_t* const e = p + 4 + 6u * i;
-                    const uint32_t id = (uint32_t(e[0]) << 8) + e[1];
-                    attrib &= id == target ? attrib : Load32(attribHost + 4u * id);
-                    lastWeight = Load32(e + 2);
-                }
-                Store32(slot, attrib);
-            } else {
-                Store32(slot, attrib);
-                for (uint32_t i = 0; i < n; ++i) {
-                    const uint8_t* const e = p + 4 + 6u * i;
-                    const uint32_t id = (uint32_t(e[0]) << 8) + e[1];
-                    attrib &= Load32(attribHost + 4u * id);  // the target's own slot reads the running value
-                    Store32(slot, attrib);
-                    lastWeight = Load32(e + 2);
-                }
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint8_t* const e = p + 4 + 6u * i;
+                const uint32_t id = (uint32_t(e[0]) << 8) + e[1];
+                attrib &= id == target ? attrib : Load32(attribHost + 4u * id);
+                lastWeight = Load32(e + 2);
             }
+            Store32(slot, attrib);
             MarkPair(Canonical(attribArray + 4u * target));
             weighted = weighted || n != 0;
             const uint32_t dst = Canonical(modelArray + 48u * target);
@@ -947,7 +963,7 @@ bool CalcSkinningNative(CpuContext* ctx) {
             StoreRow(m + dst + 32, rows[2]);
             MarkPair(dst);
             MarkPair(dst + 40u);
-            byteCode += 4u + 6u * n;
+            bcPos += 4u + 6u * n;
         } else {  // EVPMTX
             InsnCount::Scope phase(kSkinSites[1], InsnCount::kNative);
             const uint32_t mtx = (uint32_t(p[1]) << 8) + p[2];
@@ -969,7 +985,7 @@ bool CalcSkinningNative(CpuContext* ctx) {
             ctx->gpr[5] = kSkinTemporary + 48u * mtx;
             ctx->lr = 0x801A56C8u;
             func_801EC1B8(ctx);
-            byteCode += 5u;
+            bcPos += 5u;
         }
     }
     // The weight words the original stored at 8(r1) for each lfs: the last one stays.
@@ -1241,7 +1257,7 @@ bool CalcViewLCFull(CpuContext* ctx) {
     static const int32_t kGuardToMtx33 = GuardIndex(0x80162798u);
     static const int32_t kGuardCopy = GuardIndex(0x801EC184u);
     if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardGetResNode) || !CalleeUnpatched(kGuardToMtx33) ||
-        !CalleeUnpatched(kGuardCopy) || !PlainRange(kLcBase, 0x4000u))
+        !CalleeUnpatched(kGuardCopy) || !PlainRange(kLcBase, 0x4000u) || !PlainRange(ctx->gpr[1] - 208u, 216u))
         return false;
     const uint32_t r1 = ctx->gpr[1], lr = ctx->lr, xer = ctx->xer;
     int64_t entryCrv[8];
@@ -1548,7 +1564,7 @@ bool Mtx44CopyNative(CpuContext* ctx) {
 bool CameraMtxNative(CpuContext* ctx) {
     static const int32_t kGuardCopy = GuardIndex(0x801EC184u);
     const uint32_t r1 = ctx->gpr[1], lr = ctx->lr, handle = ctx->gpr[3], out = ctx->gpr[4];
-    if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardCopy)) return false;
+    if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardCopy) || !PlainRange(r1 - 16u, 24u)) return false;
     const uint32_t sp = r1 - 16u;
     const bool eabi = EabiTranslation();  // kFnEabiDeadSaveBytes: the callers' EABI entry saved r31/r30 as 0
     MemoryInline::FlatWriteRam32(sp, r1);
@@ -1601,7 +1617,8 @@ bool CameraMtxNative(CpuContext* ctx) {
 bool EnvTexMtxNative(CpuContext* ctx) {
     static const int32_t kGuardIdentity = GuardIndex(0x801EC158u);
     const uint32_t r1 = ctx->gpr[1], r2 = ctx->gpr[2], out = ctx->gpr[4];
-    if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardIdentity) || (out != 0 && !PlainRange(out, 48u)))
+    if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardIdentity) || !PlainRange(r1 - 16u, 24u) ||
+        (out != 0 && !PlainRange(out, 48u)))
         return false;
     const uint32_t sp = r1 - 16u;
     MemoryInline::FlatWriteRam32(sp, r1);
@@ -1679,7 +1696,7 @@ bool LightSettingCopyNative(CpuContext* ctx) {
     static const int32_t kGuardBlocks = GuardIndex(0x8019DFACu);
     if (!LeanReady() || !CalleeUnpatched(kGuardBlocks)) return false;
     const uint32_t r1 = ctx->gpr[1], dst = ctx->gpr[3], src = ctx->gpr[4];
-    if (!OneView(dst, 16u) || !OneView(src, 16u)) return false;
+    if (!OneView(dst, 16u) || !OneView(src, 16u) || !PlainRange(r1 - 32u, 40u)) return false;
     const uint32_t numObj = GuestLoad16(src), numSet = GuestLoad16(src + 2u);
     const bool fits = !(GuestLoad16(dst) < numObj) && !(GuestLoad16(dst + 2u) < numSet);
     const uint32_t objD = GuestLoad32(dst + 4u), objS = GuestLoad32(src + 4u);
@@ -2344,11 +2361,11 @@ extern "C" void G3dCalc_LCStoreBlocks(CpuContext* ctx) {
     uint8_t* const lc = Memory::GetPointer(lcAddr, bytes);
     if (mem != nullptr && lc != nullptr) {
         if ((dmaL & 0x10u) != 0) {
+            std::memmove(lc, mem, bytes);
             BrawlDirtyMemory::Mark(lcAddr, bytes);
-            std::memcpy(lc, mem, bytes);
         } else {
+            std::memmove(mem, lc, bytes);
             BrawlDirtyMemory::Mark(memAddr, bytes);
-            std::memcpy(mem, lc, bytes);
             g3dcalc::QueueDmaNotify(memAddr, bytes);
         }
     }
@@ -2548,7 +2565,9 @@ bool PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
         (t3l != 5u && t3l != 7u) || (t3s != 5u && t3s != 7u) || (t6l != 5u && t6l != 7u))
         return false;
     const uint32_t numKeys = GuestLoad16(track);
+    if (numKeys == 0) return false;
     const uint32_t first = track + 16u;
+    if (!OneView(first, numKeys * 4u)) return false;
     const uint32_t last = track + ((numKeys - 1u) << 2) + 16u;
     const PsqLoader keyFrame(gqr2), keyValue(gqr3), keySlope(gqr6);
     const PsqFrameStorer storeIndex(gqr3), storeFrame(gqr2);
@@ -2566,17 +2585,22 @@ bool PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
         const double f3 = SubSingle(frame, first0);
         const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
         const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
+        if (idx >= numKeys) return false;
         uint32_t key = track + (static_cast<uint32_t>(idx) << 2) + 16u;
         const uint32_t r4 = QuantToU8(storeFrame, frame);
         uint32_t k = GuestLoad8(key);
         if (r4 >= k) {
+            uint32_t steps = 0;
             do {
                 key += 4u;
+                if (key > last || ++steps > numKeys) return false;
                 k = GuestLoad8(key);
             } while (k <= r4);
             key -= 4u;
         } else {
+            uint32_t steps = 0;
             do {
+                if (key <= first || ++steps > numKeys) return false;
                 key -= 4u;
                 k = GuestLoad8(key);
             } while (r4 < k);
@@ -2585,6 +2609,7 @@ bool PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
         if (frame == k0) {
             f1 = value(key);
         } else {
+            if (key >= last) return false;
             const uint32_t w0 = GuestLoad32(key);
             const double v0 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w0 >> 12) & 0xFFFu)));
             const double s0 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w0 << 20) >> 20));
@@ -2610,7 +2635,9 @@ bool PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
         (t6l != 5u && t6l != 7u) || (t6s != 5u && t6s != 7u) || (t7l != 5u && t7l != 7u))
         return false;
     const uint32_t numKeys = GuestLoad16(track);
+    if (numKeys == 0) return false;
     const uint32_t first = track + 16u;
+    if (!OneView(first, numKeys * 6u)) return false;
     const uint32_t last = track + (numKeys - 1u) * 6u + 16u;
     const PsqLoader keyFrame(gqr6), keyValue(gqr3), keySlope(gqr7);
     const PsqFrameStorer storeIndex(gqr3), storeFrame(gqr6);
@@ -2624,17 +2651,22 @@ bool PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
         const double f3 = SubSingle(frame, first0);
         const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
         const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
+        if (idx >= numKeys) return false;
         uint32_t key = track + static_cast<uint32_t>(idx) * 6u + 16u;
         const int32_t quantized = static_cast<int16_t>(QuantToU16(storeFrame, frame));
         int32_t k = static_cast<int16_t>(GuestLoad16(key));
         if (quantized >= k) {
+            uint32_t steps = 0;
             do {
                 key += 6u;
+                if (key > last || ++steps > numKeys) return false;
                 k = static_cast<int16_t>(GuestLoad16(key));
             } while (k <= quantized);
             key -= 6u;
         } else {
+            uint32_t steps = 0;
             do {
+                if (key <= first || ++steps > numKeys) return false;
                 key -= 6u;
                 k = static_cast<int16_t>(GuestLoad16(key));
             } while (quantized < k);
@@ -2643,6 +2675,7 @@ bool PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
         if (frame == k0) {
             f1 = ScaledScalar(track, keyValue.Scalar(key + 2u));
         } else {
+            if (key >= last) return false;
             const uint32_t next = key + 6u;
             const double v0 = ScaledScalar(track, keyValue.Scalar(key + 2u));
             const double s0 = keySlope.Scalar(key + 4u);
@@ -2662,7 +2695,9 @@ bool PoyoKeyFVS96(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
     const uint32_t t3l = (gqr3 >> 16) & 7u, t3s = gqr3 & 7u;
     if (!LeanReady() || !TrackHeaderOk(track) || (t3l != 5u && t3l != 7u) || (t3s != 5u && t3s != 7u)) return false;
     const uint32_t numKeys = GuestLoad16(track);
+    if (numKeys == 0) return false;
     const uint32_t first = track + 8u;
+    if (!OneView(first, numKeys * 12u)) return false;
     const uint32_t last = track + (numKeys - 1u) * 12u + 8u;
     double f1;
     if (frame <= GuestLoadFloat(first)) {
@@ -2675,19 +2710,27 @@ bool PoyoKeyFVS96(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
         const double f3 = SubSingle(frame, GuestLoadFloat(first));
         const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
         const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
+        if (idx >= numKeys) return false;
         uint32_t key = track + idx * 12u + 8u;
         if (frame < GuestLoadFloat(key)) {
-            do key -= 12u;
-            while (frame < GuestLoadFloat(key));
+            uint32_t steps = 0;
+            do {
+                if (key <= first || ++steps > numKeys) return false;
+                key -= 12u;
+            } while (frame < GuestLoadFloat(key));
         } else {
-            do key += 12u;
-            while (GuestLoadFloat(key) <= frame);
+            uint32_t steps = 0;
+            do {
+                key += 12u;
+                if (key > last || ++steps > numKeys) return false;
+            } while (GuestLoadFloat(key) <= frame);
             key -= 12u;
         }
         const double k0 = GuestLoadFloat(key);
         if (frame == k0) {
             f1 = GuestLoadFloat(key + 4u);
         } else {
+            if (key >= last) return false;
             f1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(GuestLoadFloat(key + 12u), k0), GuestLoadFloat(key + 4u),
                              GuestLoadFloat(key + 16u), GuestLoadFloat(key + 8u), GuestLoadFloat(key + 20u));
         }

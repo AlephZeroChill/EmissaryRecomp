@@ -2,6 +2,7 @@
 
 #include "base/base.h"
 #include "mem/dirty_scan.h"
+#include "mem/guest_map.h"
 #include "mem/vm.h"
 
 #include <climits>
@@ -106,6 +107,9 @@ std::unique_ptr<SnapshotStore> SnapshotStore::Create(uint8_t* base, const Range*
         if (r.windowOffset % kScanUnit != 0 || r.size % kScanUnit != 0 || r.size == 0 ||
             uint64_t{r.windowOffset} + r.size > layout::kWindowSize)
             return fail("snapshot: ranges must be 4 KiB aligned and inside the window");
+        bool allRam = true;
+        guest::ForEachSpan(r.windowOffset, r.size, [&](uint32_t, uint32_t, uint32_t, bool ram) { allRam &= ram; });
+        if (!allRam) return fail("snapshot: ranges must lie inside guest RAM");
         for (size_t j = 0; j < i; ++j)
             if (r.windowOffset < ranges[j].windowOffset + ranges[j].size &&
                 ranges[j].windowOffset < r.windowOffset + r.size)

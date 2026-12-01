@@ -96,6 +96,7 @@ static_assert(kStubCount <= 16);
 enum Symbol : uint32_t {
     kSymLookup = 1,
     kSymHook,
+    kSymHookFallback,
     kSymSlowStore,
     kSymDcbz,
     kSymInvalidate,

@@ -337,9 +337,9 @@ inline uint16_t R16(uint32_t a) { return MemoryInline::FlatRead16(a); }
 inline int16_t RS16(uint32_t a) { return static_cast<int16_t>(MemoryInline::FlatRead16(a)); }
 inline uint8_t R8(uint32_t a) { return MemoryInline::FlatRead8(a); }
 inline int8_t RS8(uint32_t a) { return static_cast<int8_t>(MemoryInline::FlatRead8(a)); }
-inline void W32(uint32_t a, uint32_t v) { MemoryInline::FlatWriteRam32(a, v); }
-inline void W16(uint32_t a, uint16_t v) { MemoryInline::FlatWriteRam16(a, v); }
-inline void W8(uint32_t a, uint8_t v) { MemoryInline::FlatWriteRam8(a, v); }
+inline void W32(uint32_t a, uint32_t v) { MemoryInline::FlatWrite32(a, v); }
+inline void W16(uint32_t a, uint16_t v) { MemoryInline::FlatWrite16(a, v); }
+inline void W8(uint32_t a, uint8_t v) { MemoryInline::FlatWrite8(a, v); }
 // A guest offset field (nw4r ofs_to_ptr): 0 means none.
 inline uint32_t Ofs(uint32_t base, uint32_t field) {
     const int32_t o = RS32(base + field);

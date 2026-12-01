@@ -318,9 +318,9 @@ private:
     // any WaitWorldLocked / ReclaimWorldLocked): checks State's GQRs against the assumptions; a difference drops the
     // regions that relied on the old value before any of them runs.
     void GqrSyncLocked(const State& s) noexcept;
-    void GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning) noexcept;
+    void GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning, bool callerInCode) noexcept;
     void GqrPublishLocked(uint32_t n) noexcept;  // the GQR table entry from gqr_
-    void SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning) noexcept;
+    void SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning, bool callerInCode) noexcept;
     void SdaPublishLocked(uint32_t k) noexcept;  // the SDA table entry from gqr_
     // What a compile may assume now (nothing in IR mode).
     ir::GqrAssumption GqrAssumptionLocked() const noexcept;
@@ -396,8 +396,11 @@ private:
     uint32_t (*trampoline_)(State*, uint8_t*, uint32_t) = nullptr;
     Bus bus_;  // runtime-level bus (frontend reads; embedder-independent)
 
+    std::mutex callbackMu_;  // serializes SetStoreHandler / SetTimebase writers for their seqlocks
+    std::atomic<uint32_t> timebaseSeq_{0};
     std::atomic<uint64_t (*)(void*)> timebaseFn_{nullptr};
     std::atomic<void*> timebaseUser_{nullptr};
+    std::atomic<uint32_t> storeSeq_{0};
     std::atomic<StoreHandler> storeFn_{nullptr};
     std::atomic<void*> storeUser_{nullptr};
     uint32_t pipe_ = 0;  // EngineOptions::gatherPipeAddress (0: no pipe), validated by Init

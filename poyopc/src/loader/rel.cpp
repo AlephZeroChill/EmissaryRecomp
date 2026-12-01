@@ -57,10 +57,11 @@ void DecodeHeader(const uint8_t* h, RelModule& m, uint32_t* numSections, uint32_
 bool ParseRel(const uint8_t* data, size_t size, RelModule& out, std::string* error) noexcept {
     out = RelModule{};
     if (!data || size < 0x40) return Fail(error, "rel: shorter than its header");
+    const uint32_t version = Be32(data + 0x1C);
+    if (version < 1 || version > 3) return Fail(error, "rel: unknown version");
+    if (size < HeaderSize(version)) return Fail(error, "rel: shorter than its header");
     uint32_t numSections = 0, sectionInfo = 0;
     DecodeHeader(data, out, &numSections, &sectionInfo);
-    if (out.version < 1 || out.version > 3) return Fail(error, "rel: unknown version");
-    if (size < HeaderSize(out.version)) return Fail(error, "rel: shorter than its header");
     if (numSections == 0 || numSections > kMaxSections) return Fail(error, "rel: bad section count");
     if (uint64_t{sectionInfo} + uint64_t{numSections} * 8 > size) return Fail(error, "rel: section table outside");
     for (uint32_t i = 0; i < numSections; ++i) {
@@ -78,19 +79,22 @@ bool ParseRel(const uint8_t* data, size_t size, RelModule& out, std::string* err
         if (idx >= numSections) return Fail(error, "rel: section index out of range");
     if (out.impSize % 8 != 0 || uint64_t{out.impOffset} + out.impSize > size)
         return Fail(error, "rel: import table outside");
-    const uint32_t maxEntries = static_cast<uint32_t>(size / 8);
+    const size_t maxEntries = size / 8;
+    size_t totalRelocs = 0;
     for (uint32_t i = 0; i < out.impSize / 8; ++i) {
         const uint8_t* e = data + out.impOffset + 8 * i;
         RelImport imp;
         imp.module = Be32(e);
         imp.offset = Be32(e + 4);
-        uint32_t at = imp.offset;
+        size_t at = imp.offset;
         uint8_t section = 0;
         uint32_t offset = 0;
-        for (uint32_t n = 0;; ++n) {
-            if (n > maxEntries || uint64_t{at} + 8 > size) return Fail(error, "rel: relocation list runs off the file");
+        for (size_t n = 0;; ++n) {
+            if (n > maxEntries || totalRelocs > maxEntries || at > size || size - at < 8)
+                return Fail(error, "rel: relocation list runs off the file");
             const uint8_t* r = data + at;
             at += 8;
+            ++totalRelocs;
             const uint8_t type = r[2];
             if (type == kRelDolphinEnd) break;
             if (type == kRelDolphinSection) {
@@ -146,9 +150,11 @@ bool ReadLinkedRel(const GuestMemory& memory, uint32_t moduleAddress, RelModule&
 }
 
 std::vector<CodeSpan> RelTextSpans(const RelModule& linked) {
+    constexpr uint32_t kMaxRelSection = 0x05000000u;  // largest RAM bank (80 MiB)
     std::vector<CodeSpan> spans;
     for (const RelSection& s : linked.sections)
-        if (s.exec && s.offset != 0 && s.size != 0 && uint64_t{s.offset} + s.size < 0x100000000ull)
+        if (s.exec && s.offset != 0 && s.size != 0 && s.size <= kMaxRelSection &&
+            uint64_t{s.offset} + s.size < 0x100000000ull)
             spans.push_back({s.offset, s.offset + s.size});
     return spans;
 }

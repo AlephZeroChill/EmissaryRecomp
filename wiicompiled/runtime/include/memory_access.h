@@ -88,7 +88,20 @@ template <typename T>
 MKW_MEMORY_FORCE_INLINE bool LeanTryStore(uint32_t address, T swapped) {
     uint8_t* const base = g_leanBase;
     const uint32_t canonical = address & kLeanMask;
+#if MKW_POYOPC
+    if constexpr (sizeof(T) > 1) {
+        const uint32_t last = canonical + static_cast<uint32_t>(sizeof(T)) - 1u;
+        if (last > kLeanMask ||
+            (base[kLeanPolicyOffset + (canonical >> kLeanPolicyShift)] |
+             base[kLeanPolicyOffset + (last >> kLeanPolicyShift)]) != 0) [[unlikely]] {
+            return false;
+        }
+    } else {
+        if (base[kLeanPolicyOffset + (canonical >> kLeanPolicyShift)] != 0) [[unlikely]] return false;
+    }
+#else
     if (base[kLeanPolicyOffset + (canonical >> kLeanPolicyShift)] != 0) [[unlikely]] return false;
+#endif
 #if MKW_LEAN_DIRTY_MARKS
     const uint16_t both = 0x0101;
     std::memcpy(base + kLeanDirtyOffset + (canonical >> 6), &both, sizeof(both));

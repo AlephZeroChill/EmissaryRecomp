@@ -18,8 +18,8 @@ enum class Sym : uint32_t {
 // Shared helper stubs (StubOffsets::helpers[...]).
 enum HelperStub : uint32_t {
     // bl, w16 = the guest address, x17 = the value in host order (its low 1 / 2 / 4 / 8 bytes stored big-endian): a
-    // complete store (PoyoThunkStore: both pages' policy, slow path, dirty marks). Preserves x0-x14, x19-x29 and
-    // v0-v31 (whole); clobbers x15-x17, x30 and the flags.
+    // complete store (PoyoThunkStore: both pages' policy, slow path, dirty marks). Preserves x0-x11, x19-x29 and
+    // v0-v31 (whole); clobbers x12-x17, x30 and the flags.
     kStubStore1,
     kStubStore2,
     kStubStore4,

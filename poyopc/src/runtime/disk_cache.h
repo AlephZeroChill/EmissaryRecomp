@@ -12,7 +12,9 @@
 // and the next writer (under the exclusive lock) truncates the pack to its last good frame before appending. Valid
 // frames are immutable, so readers pread them without the lock. Several processes (and several engines of one process)
 // may share a directory; each one's in-memory index grows with what its writer sees on disk.
-// Nothing here is trusted for correctness: the runtime compares a record's guest words with guest memory before use.
+// Crash/corruption safety: the runtime compares a record's guest words with guest memory before use and rejects
+// damaged frames. Trust boundary: records store native host machine code protected by a non-cryptographic checksum,
+// so the cache directory itself is a trusted native-code execution boundary (created 0700/0600 with O_NOFOLLOW).
 #pragma once
 
 #include "runtime/cache_io.h"

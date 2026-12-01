@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #if defined(__linux__)
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -90,6 +91,7 @@ bool Runtime::Init(std::string* error) noexcept {
     backend::RuntimeSymbols symbols;
     symbols.lookup = &PoyoRtLookup;
     symbols.hook = &PoyoRtHook;
+    symbols.hookFallback = &PoyoRtHookFallback;
     symbols.gqrWrite = &PoyoRtGqrWrite;
     symbols.promote = &PoyoRtPromote;
     symbols.gatherPipe = pipe_;
@@ -738,8 +740,7 @@ uint32_t Runtime::PublishHookLocked(uint32_t canon, HookEntry& h) noexcept {
     if (!backend_) return 0;
     if (h.leaf && h.leafStub == 0 && exec_ && !arenaFull_) {
         const uint32_t pipeDelta = pipe_ ? static_cast<uint32_t>(kGatherPipeBufferBytes - 8) : 0u;
-        h.leafStub = backend_->EmitLeafHookStub(*exec_, stubs_, reinterpret_cast<const void*>(h.fn), h.user, pipeDelta,
-                                                &PoyoRtHookFallback);
+        h.leafStub = backend_->EmitLeafHookStub(*exec_, stubs_, reinterpret_cast<const void*>(h.fn), h.user, pipeDelta);
         if (h.leafStub != 0 && exec_->codeUsed() > h.leafStub)
             PerfMapAdd(exec_->Executable(h.leafStub), static_cast<size_t>(exec_->codeUsed() - h.leafStub), "poyo_leaf",
                        canon | 0x80000000u);
@@ -799,13 +800,11 @@ void Runtime::WriteDeferred(uint32_t address, const void* data, uint32_t size) n
 }
 
 void Runtime::InvalidateGranules(const uint32_t* offsets, size_t count, uint32_t granule) noexcept {
-    if (count == 0) return;
+    if (count == 0 || granule == 0) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    const uint8_t* policy = memory_->PolicyMap();
     for (size_t i = 0; i < count; ++i) {
         const uint32_t o = offsets[i] & layout::kWindowMask;
-        if ((policy[o >> kPageShift] | policy[(o + granule - 1) >> kPageShift]) & layout::kPolicyCode)
-            InvalidateLocked(o, granule, kNil);
+        if (memory_->AnyPolicy(o, granule, layout::kPolicyCode)) InvalidateLocked(o, granule, kNil);
     }
 }
 
@@ -909,23 +908,51 @@ void Runtime::ClearHook(uint32_t pc) noexcept {
 }
 
 void Runtime::SetStoreHandler(StoreHandler fn, void* user) noexcept {
+    std::lock_guard<std::mutex> lock(callbackMu_);
+    const uint32_t seq = storeSeq_.load(std::memory_order_relaxed);
+    storeSeq_.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    storeFn_.store(fn, std::memory_order_relaxed);
     storeUser_.store(user, std::memory_order_relaxed);
-    storeFn_.store(fn, std::memory_order_release);
+    storeSeq_.store(seq + 2u, std::memory_order_release);
 }
 
 void Runtime::MmioStore(uint32_t address, const uint8_t* bytes, uint32_t size) const noexcept {
-    if (StoreHandler fn = storeFn_.load(std::memory_order_acquire))
-        fn(storeUser_.load(std::memory_order_relaxed), address, bytes, size);
+    StoreHandler fn = nullptr;
+    void* user = nullptr;
+    for (;;) {
+        const uint32_t seq1 = storeSeq_.load(std::memory_order_acquire);
+        if (seq1 & 1u) continue;
+        fn = storeFn_.load(std::memory_order_relaxed);
+        user = storeUser_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (storeSeq_.load(std::memory_order_relaxed) == seq1) break;
+    }
+    if (fn) fn(user, address, bytes, size);
 }
 
 void Runtime::SetTimebase(uint64_t (*timebase)(void* user), void* user) noexcept {
+    std::lock_guard<std::mutex> lock(callbackMu_);
+    const uint32_t seq = timebaseSeq_.load(std::memory_order_relaxed);
+    timebaseSeq_.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    timebaseFn_.store(timebase, std::memory_order_relaxed);
     timebaseUser_.store(user, std::memory_order_relaxed);
-    timebaseFn_.store(timebase, std::memory_order_release);
+    timebaseSeq_.store(seq + 2u, std::memory_order_release);
 }
 
 uint64_t Runtime::ReadTimebase() const noexcept {
-    uint64_t (*fn)(void*) = timebaseFn_.load(std::memory_order_acquire);
-    return fn ? fn(timebaseUser_.load(std::memory_order_relaxed)) : 0;
+    uint64_t (*fn)(void*) = nullptr;
+    void* user = nullptr;
+    for (;;) {
+        const uint32_t seq1 = timebaseSeq_.load(std::memory_order_acquire);
+        if (seq1 & 1u) continue;
+        fn = timebaseFn_.load(std::memory_order_relaxed);
+        user = timebaseUser_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (timebaseSeq_.load(std::memory_order_relaxed) == seq1) break;
+    }
+    return fn ? fn(user) : 0;
 }
 
 void Runtime::RequestStop() noexcept {
@@ -956,6 +983,7 @@ void Runtime::Flush() noexcept {
 // Bus hooks
 
 bool Runtime::SlowStore(Entry* e, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept {
+    if (size == 0) return false;
     const uint32_t last = address + size - 1;
     // The MMIO window is not adjacent to RAM, so a store touches one or the other. No lock: never code.
     if (guest::IsMmio(address) || guest::IsMmio(last)) {
@@ -1005,6 +1033,12 @@ void Runtime::PipeBegin(Entry& e) const noexcept {
 }
 
 void Runtime::PipeAppend(Entry& e, const uint8_t* bytes, uint32_t size) noexcept {
+    if (size == 0) return;
+    if (size > kGatherPipeBufferBytes) {
+        PipeDrain(e);
+        MmioStore(pipe_, bytes, size);
+        return;
+    }
     uint64_t& cursor = e.state->scratch[abi::kSlotPipeCursor];
     uint8_t* at = reinterpret_cast<uint8_t*>(cursor);
     if (static_cast<size_t>(e.pipe + kGatherPipeBufferBytes - at) < size) {
@@ -1065,8 +1099,13 @@ void PerfMapAdd(const void* code, size_t size, const char* prefix, uint32_t pc) 
     static FILE* file = [] {
         char path[64];
         std::snprintf(path, sizeof(path), "/tmp/perf-%d.map", static_cast<int>(getpid()));
-        FILE* f = std::fopen(path, "a");
-        if (f != nullptr) std::setvbuf(f, nullptr, _IOLBF, 0);
+        const int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) return static_cast<FILE*>(nullptr);
+        FILE* f = ::fdopen(fd, "a");
+        if (f != nullptr)
+            std::setvbuf(f, nullptr, _IOLBF, 0);
+        else
+            ::close(fd);
         return f;
     }();
     if (!file) return;
@@ -1096,7 +1135,7 @@ void PerfMapEmitStubs(const ExecMemory& exec, const backend::StubOffsets& stubs)
         "poyo_stub_iexit",   "poyo_stub_gqr",     "poyo_stub_psqld0",  "poyo_stub_psqld1",
         "poyo_stub_psqst0",  "poyo_stub_psqst1",  "poyo_stub_fexit",   "poyo_stub_promote",
     };
-    std::array<Entry, 22> list{};
+    std::array<Entry, 23> list{};
     size_t n = 0;
     auto push = [&](uint32_t off, const char* name) {
         if (off < stubs.end) list[n++] = {off, name};
@@ -1105,6 +1144,7 @@ void PerfMapEmitStubs(const ExecMemory& exec, const backend::StubOffsets& stubs)
     push(stubs.exitStub, "poyo_stub_exit");
     push(stubs.sentinelStub, "poyo_stub_sentinel");
     push(stubs.hookStub, "poyo_stub_hook");
+    if (stubs.leafHookFallback != 0) push(stubs.leafHookFallback, "poyo_stub_leaf_fallback");
     push(stubs.staleReturnStub, "poyo_stub_stale_return");
     push(stubs.trampoline, "poyo_stub_trampoline");
     for (size_t i = 0; i < 16; ++i)

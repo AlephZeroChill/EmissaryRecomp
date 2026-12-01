@@ -62,6 +62,14 @@ public:
 
     bool Compile(const ir::Function& f, const ir::Allocation& alloc, const backend::RegionEnv& env,
                  backend::CompiledCode& out, std::string* error) noexcept override {
+        if (!env.exec || alloc.order.empty() || alloc.order[0] != 0) {
+            if (error) *error = "a64: no ExecMemory or no entry block";
+            return false;
+        }
+        if (alloc.spillBytesUsed > abi::kSpillBytes) {
+            if (error) *error = "a64: allocation needs more spill bytes than State::scratch has";
+            return false;
+        }
         ExecMemory& exec = *env.exec;
         const uint64_t targetCapacity = env.targetArenaCapacity ? env.targetArenaCapacity : exec.codeCapacity();
         RegionCode rc;

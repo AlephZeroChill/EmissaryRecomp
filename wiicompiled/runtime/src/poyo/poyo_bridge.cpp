@@ -295,8 +295,8 @@ std::vector<std::unique_ptr<CodeGuard>> g_codeGuards;
 std::atomic<uint64_t> g_codeGuardGen{1};
 std::atomic<uint64_t> g_codeGuardCheckedGen{0};
 std::mutex g_codeGuardMu;
-uint32_t g_textMin = UINT32_MAX;
-uint32_t g_textMax = 0;
+uint64_t g_textMin = UINT64_MAX;
+uint64_t g_textMax = 0;
 
 bool g_mtxBodiesOn = false;
 bool g_g3dCalcBodiesOn = false;
@@ -358,27 +358,41 @@ inline void EnsureCodeGuardsFresh() {
     }
 }
 
-void NotePossibleCodePatch(uint32_t address, uint32_t size) {
-    if (size == 0 || g_textMin >= g_textMax) return;
-    const uint32_t end = address + size;
-    if (end > g_textMin && address < g_textMax) {
+inline uint32_t CanonicalMemOffset(uint32_t address) noexcept {
+    const uint32_t o = address & MemoryInline::kLeanMask;
+    return o < poyopc::layout::kMem1.viewBytes ? (o & (poyopc::layout::kMem1.size - 1u)) : o;
+}
+
+bool NotePossibleCodePatch(uint32_t address, uint32_t size) {
+    if (size == 0 || g_textMin >= g_textMax) return false;
+    // Canonicalize into [0, 1 GiB) with MEM1 mirrors folded to [0, 32 MiB) so cached (0x80..), uncached (0xC0..),
+    // physical (0x00..), canonical, and MEM1 alias addresses all match main.dol's canonical text range.
+    const uint64_t lo = CanonicalMemOffset(address);
+    const uint64_t hi = lo + uint64_t{size};
+    const bool wrapsMem1 = lo < poyopc::layout::kMem1.size && hi > poyopc::layout::kMem1.size;
+    if (wrapsMem1 || (hi > g_textMin && lo < g_textMax)) {
         g_codeGuardGen.fetch_add(1, std::memory_order_acq_rel);
+        return true;
     }
+    return false;
 }
 
 // CallGuestOriginal's target: the hook there lets the next call through to the guest code, once.
 thread_local uint32_t t_bypass = 0;
 
-// Optional hook call counter (BRAWL_POYO_HOOK_STATS=1): prints top 30 native hooks at process exit.
+// Optional hook call counter (BRAWL_POYO_HOOK_STATS=1): prints top 35 native hooks to stderr.
+struct NativeHookBinding {
+    const TranslatedFunctionInfo* info = nullptr;
+    std::atomic<uint64_t> calls{0};
+    bool countEnabled = false;
+};
+std::vector<std::unique_ptr<NativeHookBinding>> g_nativeBindings;
+
 struct HookStats {
     bool enabled = false;
     std::atomic<uint64_t> total{0};
     std::mutex mu;
-    struct Entry {
-        const TranslatedFunctionInfo* info = nullptr;
-        uint64_t calls = 0;
-    };
-    std::vector<Entry> entries;
+    std::vector<const NativeHookBinding*> entries;
     HookStats() { enabled = EnvU32("BRAWL_POYO_HOOK_STATS", 0) != 0; }
     static HookStats& Instance() {
         static HookStats s;
@@ -387,28 +401,28 @@ struct HookStats {
     static void Dump() {
         auto& self = Instance();
         std::lock_guard<std::mutex> lock(self.mu);
-        std::vector<Entry> sorted = self.entries;
-        std::sort(sorted.begin(), sorted.end(), [](const Entry& a, const Entry& b) { return a.calls > b.calls; });
+        struct Row {
+            const TranslatedFunctionInfo* info;
+            uint64_t calls;
+        };
+        std::vector<Row> sorted;
+        sorted.reserve(self.entries.size());
         uint64_t sum = 0;
-        for (const auto& e : sorted) sum += e.calls;
-        if (FILE* f = std::fopen("/tmp/poyo_hooks.txt", "w")) {
-            std::fprintf(f, "[poyopc] hook stats: %llu total NativeHook calls\n", (unsigned long long)sum);
-            for (size_t i = 0; i < sorted.size() && i < 35; ++i) {
-                if (sorted[i].calls == 0) break;
-                std::fprintf(f, "  %6.2f%%  %10llu  0x%08X  %s\n",
-                             sum ? 100.0 * sorted[i].calls / sum : 0.0,
-                             (unsigned long long)sorted[i].calls, sorted[i].info->address, sorted[i].info->name);
-            }
-            std::fclose(f);
+        for (const NativeHookBinding* b : self.entries) {
+            const uint64_t c = b->calls.load(std::memory_order_relaxed);
+            sum += c;
+            sorted.push_back({b->info, c});
+        }
+        std::sort(sorted.begin(), sorted.end(), [](const Row& a, const Row& b) { return a.calls > b.calls; });
+        std::fprintf(stderr, "[poyopc] hook stats: %llu total NativeHook calls\n", (unsigned long long)sum);
+        for (size_t i = 0; i < sorted.size() && i < 35; ++i) {
+            if (sorted[i].calls == 0) break;
+            std::fprintf(stderr, "  %6.2f%%  %10llu  0x%08X  %s\n",
+                         sum ? 100.0 * sorted[i].calls / sum : 0.0,
+                         (unsigned long long)sorted[i].calls, sorted[i].info->address, sorted[i].info->name);
         }
     }
 };
-
-struct NativeHookBinding {
-    const TranslatedFunctionInfo* info = nullptr;
-    uint64_t* counter = nullptr;
-};
-std::vector<std::unique_ptr<NativeHookBinding>> g_nativeBindings;
 
 poyopc::HookResult FastDisableInterrupts(State& s, void*) noexcept {
     s.gpr[3] = static_cast<uint32_t>(OS__DisableInterrupts_HLE());
@@ -490,7 +504,7 @@ bool PureLeafUsesFp(uint32_t a) noexcept {
 
 poyopc::HookResult FastLeafIntHook(State& s, void* user) noexcept {
     const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
-    CpuContext cpu;
+    CpuContext cpu{};
     cpu.gpr[1] = s.gpr[1];
     std::memcpy(&cpu.gpr[3], &s.gpr[3], 8 * sizeof(uint32_t));
     try {
@@ -507,7 +521,7 @@ poyopc::HookResult FastLeafIntHook(State& s, void* user) noexcept {
 
 poyopc::HookResult FastLeafTypedHook(State& s, void* user) noexcept {
     const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
-    CpuContext cpu;
+    CpuContext cpu{};
     cpu.gpr[1] = s.gpr[1];
     std::memcpy(&cpu.gpr[3], &s.gpr[3], 8 * sizeof(uint32_t));
     for (int i = 1; i <= 8; ++i) cpu.fpr[i].raw = s.fpr[i].ps0;
@@ -718,7 +732,7 @@ poyopc::HookResult LeafG3dHook(State& s, void* user) noexcept {
     EnsureCodeGuardsFresh();
     if (b->guard && b->guard->intact.load(std::memory_order_acquire) == 0) return poyopc::HookResult::RunOriginal;
     SyncHostNiMirror(s.fpscr);
-    CpuContext cpu;
+    CpuContext cpu{};
     cpu.gpr[1] = s.gpr[1];
     cpu.gpr[2] = s.gpr[2];
     cpu.gpr[3] = s.gpr[3];
@@ -747,7 +761,7 @@ poyopc::HookResult LeafGameMathHook(State& s, void* user) noexcept {
     if (b->guard && b->guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]]
         return poyopc::HookResult::RunOriginal;
     SyncHostNiMirror(s.fpscr);
-    CpuContext cpu;
+    CpuContext cpu{};
     cpu.gpr[1] = s.gpr[1];
     cpu.gpr[2] = s.gpr[2];
     cpu.gpr[3] = s.gpr[3];
@@ -775,9 +789,10 @@ poyopc::HookResult LeafAxfxJoinHook(State&, void*) noexcept {
 
 bool IsPureLeafTypedNative(const TranslatedFunctionInfo* info) {
     const uint32_t a = info->address;
-    // Excluded GX functions that can call guest callbacks, wake threads, present frames, or initialize GX/PE.
+    // Excluded GX functions that can call guest callbacks, wake threads, present frames, service deferred VI/alarm
+    // callbacks (GX__Begin_HLE 0x801F1088), or initialize GX/PE.
     if (a == 0x801F0D2Cu || a == 0x801F0A30u || a == 0x801ED908u || a == 0x801F0DACu || a == 0x801F0530u ||
-        a == 0x801F1D24u)
+        a == 0x801F1D24u || a == 0x801F1088u)
         return false;
     // Pure GX state / draw / display-list HLE functions.
     if (std::strncmp(info->name, "GX__", 4) == 0 || std::strncmp(info->name, "__GX__", 6) == 0) return true;
@@ -787,10 +802,10 @@ bool IsPureLeafTypedNative(const TranslatedFunctionInfo* info) {
 }
 
 poyopc::HookResult NativeHook(State& s, void* user) noexcept {
-    const auto* bind = static_cast<const NativeHookBinding*>(user);
+    auto* bind = static_cast<NativeHookBinding*>(user);
     const TranslatedFunctionInfo* info = bind->info;
-    if (bind->counter) {
-        ++(*bind->counter);
+    if (bind->countEnabled) {
+        bind->calls.fetch_add(1, std::memory_order_relaxed);
         const uint64_t n = HookStats::Instance().total.fetch_add(1, std::memory_order_relaxed) + 1;
         if ((n & 0xFFFFFu) == 0) HookStats::Dump();
     }
@@ -912,6 +927,8 @@ poyopc::HookResult LoopHook(State& s, void* user) noexcept {
         char text[256];
         std::snprintf(text, sizeof text, "main-loop hook at 0x%08X threw: %s", pc, e.what());
         Fatal(text);
+    } catch (...) {
+        Fatal("main-loop hook threw");
     }
 }
 
@@ -958,6 +975,8 @@ poyopc::HookResult WrapHook(State& s, void* user) noexcept {
         }
     } catch (const std::exception& e) {
         Fatal(std::string("wrap hook threw: ") + e.what());
+    } catch (...) {
+        Fatal("wrap hook threw");
     }
     return poyopc::HookResult::Return;
 }
@@ -974,6 +993,8 @@ void MmioStore(void*, uint32_t address, const uint8_t* bytes, uint32_t size) noe
             GX_HLE_FIFO_WriteBurst(bytes, size);
         } catch (const std::exception& e) {
             Fatal(std::string("GX FIFO write threw: ") + e.what());
+        } catch (...) {
+            Fatal("GX FIFO write threw");
         }
         return;
     }
@@ -990,6 +1011,8 @@ void MmioStore(void*, uint32_t address, const uint8_t* bytes, uint32_t size) noe
             }
         } catch (const std::exception& e) {
             Fatal(std::string("GX FIFO write threw: ") + e.what());
+        } catch (...) {
+            Fatal("GX FIFO write threw");
         }
     }
     // Every device but the gather pipe is an HLE function: a store anywhere else in the window is a guest bug or a
@@ -1064,7 +1087,7 @@ uint32_t LoadBootImage() {
 
     // Snapshot pristine main.dol text sections + sorted function entries for NativeCodeIntact() guards.
     g_pristineText.clear();
-    g_textMin = UINT32_MAX;
+    g_textMin = UINT64_MAX;
     g_textMax = 0;
     for (const auto& sec : image.sections) {
         if (!sec.text || sec.size == 0) continue;
@@ -1072,8 +1095,9 @@ uint32_t LoadBootImage() {
         ps.address = sec.address;
         ps.size = sec.size;
         ps.bytes.assign(dol.data() + sec.fileOffset, dol.data() + sec.fileOffset + sec.size);
-        g_textMin = std::min(g_textMin, sec.address);
-        g_textMax = std::max(g_textMax, sec.address + sec.size);
+        const uint64_t canonStart = CanonicalMemOffset(sec.address);
+        g_textMin = std::min(g_textMin, canonStart);
+        g_textMax = std::max(g_textMax, canonStart + uint64_t{sec.size});
         g_pristineText.push_back(std::move(ps));
     }
     g_dolEntries = entries;
@@ -1104,7 +1128,10 @@ void InstallHooks() {
     size_t natives = 0;
     auto& hstats = HookStats::Instance();
     g_nativeBindings.clear();
-    hstats.entries.reserve(400);
+    {
+        std::lock_guard<std::mutex> lock(hstats.mu);
+        hstats.entries.clear();
+    }
     for (const TranslatedFunctionInfo* info : TranslatedFunctionRegistry::PublishedWinners()) {
         if (info->kind != FunctionKind::Native || info->rawCpuInvoker == nullptr) continue;
         if (std::find(std::begin(kGuestOwned), std::end(kGuestOwned), info->address) != std::end(kGuestOwned)) continue;
@@ -1144,8 +1171,9 @@ void InstallHooks() {
         auto bind = std::make_unique<NativeHookBinding>();
         bind->info = info;
         if (hstats.enabled) {
-            hstats.entries.push_back({info, 0});
-            bind->counter = &hstats.entries.back().calls;
+            bind->countEnabled = true;
+            std::lock_guard<std::mutex> lock(hstats.mu);
+            hstats.entries.push_back(bind.get());
         }
         void* userPtr = bind.get();
         g_nativeBindings.push_back(std::move(bind));
@@ -1295,13 +1323,13 @@ thread_local bool t_inWriteCode = false;
 
 void HostWrote(uint32_t address, uint32_t size) {
     if (t_inWriteCode) return;
-    NotePossibleCodePatch(address, size);
+    if (NotePossibleCodePatch(address, size)) RefreshCodeGuardsNow();
     if (g_engine && size != 0 && g_memory->AnyPolicy(address, size, poyopc::layout::kPolicyCode))
         g_engine->InvalidateRange(address, size);
 }
 
 void IcInvalidate(uint32_t address, uint32_t size) {
-    NotePossibleCodePatch(address, size);
+    if (NotePossibleCodePatch(address, size)) RefreshCodeGuardsNow();
     if (g_engine && size != 0 && g_memory->AnyPolicy(address, size, poyopc::layout::kPolicyCode))
         g_engine->InvalidateIfChanged(address, size);
 }
@@ -1314,7 +1342,7 @@ void WriteCode(uint32_t address, const void* data, uint32_t size) {
     } else {
         g_engine->Write(address, data, size);
     }
-    NotePossibleCodePatch(address, size);
+    if (NotePossibleCodePatch(address, size) && !t_deferCodeInv) RefreshCodeGuardsNow();
     const bool prev = t_inWriteCode;
     t_inWriteCode = true;
     BrawlDirtyMemory::Mark(address, size);

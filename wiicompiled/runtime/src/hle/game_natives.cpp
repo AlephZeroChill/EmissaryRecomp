@@ -751,7 +751,7 @@ template <typename Writes, typename Fixup, typename Native>
 //     s1-0x110, saved f18-f31 as zeros at [s1-0xE0, s1)) overlaid by the final isApproximatelyEqual's (back chain s1
 //     at s1-0x70; rows at s1-0x20, s1-0x40, s1-0x60 as far as it got)
 // ---------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kQsWindowBelow = 0x480u;  // R0 - 15 - 0xF0 - 0x270 - 0x120 rounded up
+constexpr uint32_t kQsWindowBelow = 0x490u;  // R0 - 15 - 0xF0 - 0x270 - 0x120 = R0 - 0x48F, rounded up to 0x490
 constexpr uint32_t kSdata2A = 0x5638u;       // r2 - 0x5638: 10 words (eps 2^-23, 0.5, 0, 3, -1, 1, 0.001, 0, 0, 1)
 constexpr uint32_t kSdata2B = 0x55E8u;       // r2 - 0x55E8: 6 words (0.5, 1, 0, 3, 1, 0)
 constexpr uint32_t kSdata2C = 0x55A0u;       // r2 - 0x55A0: 2 words (0, 1)
@@ -1473,8 +1473,8 @@ bool MtScaleNative(CpuContext* ctx) {
     if (!MathNativesAllowed() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
         return false;
     const uint32_t pm = ctx->gpr[3], out = ctx->gpr[4], R = ctx->gpr[1], r2 = ctx->gpr[2], s = R - 0x40u;
-    if (!PlainRange(s, 0x48u) || !PlainRange(out, 12u) || !OneView(pm, 0x2Cu) || Overlap(out, 12u, s, 0x48u) ||
-        Overlap(pm, 0x2Cu, s, 0x48u) || !OneView(r2 - kMtSqrtK, 12u) || !OneView(r2 - kMtZero, 4u))
+    if (!PlainRange(s, 0x48u) || !PlainRange(out, 12u) || !OneView(pm, 0x30u) || Overlap(out, 12u, s, 0x48u) ||
+        Overlap(pm, 0x30u, s, 0x48u) || !OneView(r2 - kMtSqrtK, 12u) || !OneView(r2 - kMtZero, 4u))
         return false;
     FpFlagsClear();
     static constexpr uint32_t kSqrtK[3] = {0u, 0x3F000000u, 0x40400000u};

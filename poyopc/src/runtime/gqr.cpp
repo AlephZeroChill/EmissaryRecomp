@@ -56,7 +56,8 @@ uint32_t* SdaTable(ExecMemory& exec, const backend::StubOffsets& stubs) noexcept
 
 void Runtime::GqrPublishLocked(uint32_t n) noexcept {
     const uint32_t seq = gqrSeq_.load(std::memory_order_relaxed);
-    gqrSeq_.store(seq + 1u, std::memory_order_release);
+    gqrSeq_.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     gqrValue_[n].store(gqr_.value[n], std::memory_order_relaxed);
     gqrKnown_.store(gqr_.known, std::memory_order_relaxed);
     gqrDynamic_.store(gqr_.dynamic, std::memory_order_relaxed);
@@ -74,7 +75,8 @@ void Runtime::GqrPublishLocked(uint32_t n) noexcept {
 
 void Runtime::SdaPublishLocked(uint32_t k) noexcept {
     const uint32_t seq = gqrSeq_.load(std::memory_order_relaxed);
-    gqrSeq_.store(seq + 1u, std::memory_order_release);
+    gqrSeq_.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     sdaValue_[k].store(gqr_.sdaValue[k], std::memory_order_relaxed);
     sdaKnown_.store(gqr_.sdaKnown, std::memory_order_relaxed);
     sdaDynamic_.store(gqr_.sdaDynamic, std::memory_order_relaxed);
@@ -102,12 +104,14 @@ bool Runtime::GqrFastMatches(const State& s) const noexcept {
     const uint8_t sdaActive = static_cast<uint8_t>(3u & ~sdaDynamic_.load(std::memory_order_relaxed));
     if ((sdaActive & 1u) && s.gpr[2] != sdaValue_[0].load(std::memory_order_relaxed)) return false;
     if ((sdaActive & 2u) && s.gpr[13] != sdaValue_[1].load(std::memory_order_relaxed)) return false;
-    return gqrSeq_.load(std::memory_order_acquire) == seq1;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return gqrSeq_.load(std::memory_order_relaxed) == seq1;
 }
 
-void Runtime::GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning) noexcept {
+void Runtime::GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning, bool callerInCode) noexcept {
     const uint8_t bit = static_cast<uint8_t>(1u << n);
     if (gqr_.dynamic & bit) return;
+    const uint32_t selfCount = callerInCode ? 1u : 0u;
     if (!(gqr_.known & bit)) {
         gqr_.known |= bit;
         gqr_.value[n] = value;
@@ -124,6 +128,13 @@ void Runtime::GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning) no
             }
         }
         GqrPublishLocked(n);
+        if (!(gqr_.dynamic & bit)) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (running_.load(std::memory_order_seq_cst) > selfCount) {
+                gqr_.dynamic |= bit;
+                GqrPublishLocked(n);
+            }
+        }
         return;
     }
     if (gqr_.value[n] == value) return;
@@ -141,11 +152,22 @@ void Runtime::GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning) no
     else
         gqr_.value[n] = value;
     GqrPublishLocked(n);
+    // Dekker check against HookFromCode's lock-free fast path (running_.fetch_add(seq_cst) -> GqrFastMatches):
+    // if another activation entered compiled code concurrently while observing the old value, promote to dynamic
+    // before releasing mutex_ so no region specialized for the new value can ever be published.
+    if (!(gqr_.dynamic & bit)) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (running_.load(std::memory_order_seq_cst) > selfCount) {
+            gqr_.dynamic |= bit;
+            GqrPublishLocked(n);
+        }
+    }
 }
 
-void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning) noexcept {
+void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning, bool callerInCode) noexcept {
     const uint8_t bit = static_cast<uint8_t>(1u << k);
     if (gqr_.sdaDynamic & bit) return;
+    const uint32_t selfCount = callerInCode ? 1u : 0u;
     const bool wasDirectTier2 = DirectTier2ActiveLocked();
     if (!(gqr_.sdaKnown & bit)) {
         gqr_.sdaKnown |= bit;
@@ -163,6 +185,13 @@ void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning) no
             if (!wasDirectTier2 && nowDirectTier2) ClearStagedLocked();
         }
         SdaPublishLocked(k);
+        if (!(gqr_.sdaDynamic & bit)) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (running_.load(std::memory_order_seq_cst) > selfCount) {
+                gqr_.sdaDynamic |= bit;
+                SdaPublishLocked(k);
+            }
+        }
         return;
     }
     if (gqr_.sdaValue[k] == value) return;
@@ -188,6 +217,13 @@ void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning) no
         ClearStagedLocked();
     }
     SdaPublishLocked(k);
+    if (!(gqr_.sdaDynamic & bit)) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (running_.load(std::memory_order_seq_cst) > selfCount) {
+            gqr_.sdaDynamic |= bit;
+            SdaPublishLocked(k);
+        }
+    }
 }
 
 void Runtime::GqrSyncLocked(const State& s) noexcept {
@@ -198,20 +234,21 @@ void Runtime::GqrSyncLocked(const State& s) noexcept {
         while (active) {
             const uint32_t n = static_cast<uint32_t>(__builtin_ctz(active));
             active &= static_cast<uint8_t>(active - 1u);
-            if (s.gqr[n] != gqr_.value[n]) GqrChangedLocked(n, s.gqr[n], running_.load(std::memory_order_seq_cst) > 0);
+            if (s.gqr[n] != gqr_.value[n])
+                GqrChangedLocked(n, s.gqr[n], running_.load(std::memory_order_seq_cst) > 0, false);
         }
         const uint8_t sdaActive = static_cast<uint8_t>(3u & ~gqr_.sdaDynamic);
         if ((sdaActive & 1u) && s.gpr[2] != gqr_.sdaValue[0])
-            SdaChangedLocked(0, s.gpr[2], running_.load(std::memory_order_seq_cst) > 0);
+            SdaChangedLocked(0, s.gpr[2], running_.load(std::memory_order_seq_cst) > 0, false);
         if ((sdaActive & 2u) && s.gpr[13] != gqr_.sdaValue[1])
-            SdaChangedLocked(1, s.gpr[13], running_.load(std::memory_order_seq_cst) > 0);
+            SdaChangedLocked(1, s.gpr[13], running_.load(std::memory_order_seq_cst) > 0, false);
         return;
     }
     // Caller is outside compiled code (inCode == false), so `running_` counts only OTHER activations in compiled code.
     const bool otherRunning = running_.load(std::memory_order_seq_cst) > 0;
-    for (uint32_t n = 0; n < 8; ++n) GqrChangedLocked(n, s.gqr[n], otherRunning);
-    SdaChangedLocked(0, s.gpr[2], otherRunning);
-    SdaChangedLocked(1, s.gpr[13], otherRunning);
+    for (uint32_t n = 0; n < 8; ++n) GqrChangedLocked(n, s.gqr[n], otherRunning, false);
+    SdaChangedLocked(0, s.gpr[2], otherRunning, false);
+    SdaChangedLocked(1, s.gpr[13], otherRunning, false);
 }
 
 void Runtime::GqrWrite(State& s, uint32_t n) noexcept {
@@ -220,10 +257,10 @@ void Runtime::GqrWrite(State& s, uint32_t n) noexcept {
     // compiled code iff `running_ > 1`.
     const bool otherRunning = running_.load(std::memory_order_seq_cst) > 1;
     if (n < 8u) {
-        GqrChangedLocked(n, s.gqr[n], otherRunning);
+        GqrChangedLocked(n, s.gqr[n], otherRunning, true);
     } else if (n < 10u) {
         const uint32_t k = n - 8u;
-        SdaChangedLocked(k, s.gpr[k == 0 ? 2 : 13], otherRunning);
+        SdaChangedLocked(k, s.gpr[k == 0 ? 2 : 13], otherRunning, true);
     }
 }
 

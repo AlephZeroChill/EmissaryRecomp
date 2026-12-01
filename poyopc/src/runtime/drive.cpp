@@ -63,7 +63,8 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
     e.bus = MakeBus(&e, true);
     e.epoch = stopEpoch_.load(std::memory_order_acquire);
     const uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    e.stackLimit = sp > options_.hostStackBudget ? sp - options_.hostStackBudget : 0;
+    const uint64_t stackBudget = std::max<uint64_t>(options_.hostStackBudget, 16u << 10);
+    e.stackLimit = sp > stackBudget ? sp - stackBudget : 0;
     s.scratch[abi::kSlotRuntime] = reinterpret_cast<uint64_t>(&e);
     s.scratch[abi::kSlotBus] = reinterpret_cast<uint64_t>(&e.bus);
     s.scratch[abi::kSlotStackLimit] = e.stackLimit;
@@ -517,6 +518,7 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
         }
         case HookResult::RunOriginal: offset = OriginalLocked(lock, e, s, pc); break;
         case HookResult::Exit:
+        default:
             e.pending = Pending::HookExit;
             offset = stubs_.exitStub;
             break;
@@ -542,6 +544,7 @@ uint32_t Runtime::LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint
         }
         case HookResult::RunOriginal: offset = OriginalLocked(lock, e, s, pc & ~3u); break;
         case HookResult::Exit:
+        default:
             e.pending = Pending::HookExit;
             offset = stubs_.exitStub;
             break;
@@ -603,6 +606,14 @@ void Runtime::ReclaimWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
         any = true;
         if (a->hasFrames && exec_) frames += RewriteFramesLocked(*a);
     }
+    if (hookSnaps_.size() > 1) {
+        const HookSnapshot* cur = hookSnap_.load(std::memory_order_relaxed);
+        std::unique_ptr<HookSnapshot> keep;
+        for (auto& snap : hookSnaps_)
+            if (snap.get() == cur) keep = std::move(snap);
+        hookSnaps_.clear();
+        if (keep) hookSnaps_.push_back(std::move(keep));
+    }
     ReclaimLocked();
     reclaiming_.store(false, std::memory_order_seq_cst);
     worldCv_.notify_all();
@@ -627,8 +638,9 @@ __attribute__((no_sanitize("address"))) uint64_t Runtime::RewriteFramesLocked(co
     const uintptr_t base = reinterpret_cast<uintptr_t>(exec_->codeBase());
     const uintptr_t lo = base + stubs_.end, hi = base + exec_->codeCapacity();
     const uintptr_t stale = base + stubs_.staleReturnStub;
+    const uint64_t stackBudget = std::max<uint64_t>(options_.hostStackBudget, 16u << 10);
     if (a.topSp > a.resetSp || (a.resetSp - a.topSp) % abi::kFrameBytes != 0 ||
-        a.resetSp - a.topSp > options_.hostStackBudget + 4 * abi::kFrameBytes)
+        a.resetSp - a.topSp > stackBudget + 4 * abi::kFrameBytes)
         Fatal("PoyoPC: an activation's guest frames are not walkable (top %p, sentinel %p)",
               reinterpret_cast<void*>(a.topSp), reinterpret_cast<void*>(a.resetSp));
     uint64_t n = 0;

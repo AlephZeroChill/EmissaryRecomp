@@ -112,7 +112,7 @@ void UnmapViewAnywhere(uint8_t* view, uint64_t) noexcept {
 
 bool Reservation::CheckPiece(uint64_t offset, uint64_t size, std::string* error) const noexcept {
     if (!data_) return FailText(error, "reservation not made");
-    if (offset % granule_ != 0 || size % granule_ != 0 || size == 0 || offset + size > size_) {
+    if (offset % granule_ != 0 || size % granule_ != 0 || size == 0 || offset + size > size_ || offset + size < offset) {
         if (error) {
             char buffer[160];
             std::snprintf(buffer, sizeof buffer, "piece [+%#llx, +%#llx) is not aligned to the %#llx-byte granule",
@@ -197,7 +197,8 @@ bool Reservation::ZeroReadOnly(uint64_t offset, uint64_t size, std::string* erro
 bool Reservation::View(const SharedObject& object, uint64_t objectOffset, uint64_t offset, uint64_t size,
                        Access access, std::string* error) noexcept {
     if (!CheckPiece(offset, size, error)) return false;
-    if (!object.valid() || objectOffset + size > object.size()) return FailText(error, "view outside its object");
+    if (!object.valid() || objectOffset > object.size() || size > object.size() - objectOffset)
+        return FailText(error, "view outside its object");
     Split(offset, size);
     void* p = reinterpret_cast<MapViewOfFile3Fn>(mapViewOfFile3_)(reinterpret_cast<HANDLE>(object.handle()),
                                                                    GetCurrentProcess(), data_ + offset, objectOffset,

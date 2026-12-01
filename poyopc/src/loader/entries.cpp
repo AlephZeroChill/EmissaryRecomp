@@ -41,20 +41,27 @@ uint32_t Hex(const std::string& t) {
 }  // namespace
 
 void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& text, std::vector<uint32_t>& out) {
+    constexpr uint32_t kChunk = 1u << 20;  // 1 MiB bounded scan buffer
     std::vector<uint8_t> buf;
     for (const CodeSpan& s : text) {
-        const uint32_t start = (s.start + 3) & ~3u;
-        if (s.end <= start) continue;
-        const uint32_t size = (s.end - start) & ~3u;
-        buf.resize(size);
-        memory.Read(start, buf.data(), size);
-        for (uint32_t i = 0; i < size; i += 4) {
-            const uint32_t w = (uint32_t{buf[i]} << 24) | (uint32_t{buf[i + 1]} << 16) | (uint32_t{buf[i + 2]} << 8) |
-                               buf[i + 3];
-            if ((w & 0xFC000003u) != 0x48000001u) continue;  // b with LK = 1, AA = 0
-            const int32_t li = static_cast<int32_t>(w << 6) >> 6 & ~3;
-            const uint32_t target = start + i + static_cast<uint32_t>(li);
-            if (target != start + i + 4 && Inside(text, target)) out.push_back(target);  // not the "get pc" idiom
+        const uint64_t start64 = (uint64_t{s.start} + 3u) & ~uint64_t{3};
+        if (s.end <= start64) continue;
+        const uint32_t start = static_cast<uint32_t>(start64);
+        const uint32_t total = (s.end - start) & ~3u;
+        for (uint32_t base = 0; base < total;) {
+            const uint32_t chunk = total - base > kChunk ? kChunk : (total - base);
+            if (buf.size() < chunk) buf.resize(chunk);
+            memory.Read(start + base, buf.data(), chunk);
+            for (uint32_t i = 0; i < chunk; i += 4) {
+                const uint32_t w = (uint32_t{buf[i]} << 24) | (uint32_t{buf[i + 1]} << 16) |
+                                   (uint32_t{buf[i + 2]} << 8) | buf[i + 3];
+                if ((w & 0xFC000003u) != 0x48000001u) continue;  // b with LK = 1, AA = 0
+                const int32_t li = static_cast<int32_t>(w << 6) >> 6 & ~3;
+                const uint32_t pc = start + base + i;
+                const uint32_t target = pc + static_cast<uint32_t>(li);
+                if (target != pc + 4 && Inside(text, target)) out.push_back(target);  // not the "get pc" idiom
+            }
+            base += chunk;
         }
     }
     SortUnique(out);
@@ -78,7 +85,10 @@ std::vector<uint32_t> RelFunctionEntries(const GuestMemory& memory, const RelMod
     FindCallTargets(memory, text, out);
     for (uint32_t a : {linked.prolog, linked.epilog, linked.unresolved})
         if (!(a & 3) && Inside(text, a)) out.push_back(a);
-    for (const CodeSpan& s : text) out.push_back((s.start + 3) & ~3u);
+    for (const CodeSpan& s : text) {
+        const uint64_t a = (uint64_t{s.start} + 3u) & ~uint64_t{3};
+        if (a < s.end) out.push_back(static_cast<uint32_t>(a));
+    }
     if (file) {
         // Relocations against the module's own executable sections: calls and function pointers (vtables, tables).
         for (const RelImport& imp : file->imports) {

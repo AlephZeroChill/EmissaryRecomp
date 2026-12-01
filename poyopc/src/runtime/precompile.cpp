@@ -55,9 +55,10 @@ bool Shrink(frontend::RegionOptions& o) noexcept {
 bool SameStubs(const backend::StubOffsets& a, const backend::StubOffsets& b) noexcept {
     return a.compileStub == b.compileStub && a.exitStub == b.exitStub && a.sentinelStub == b.sentinelStub &&
            a.hookStub == b.hookStub && a.hookMismatch == b.hookMismatch && a.hookGo == b.hookGo &&
-           a.staleReturnStub == b.staleReturnStub && a.trampoline == b.trampoline && a.end == b.end &&
-           a.constData == b.constData && a.dataEnd == b.dataEnd && a.gqrTable == b.gqrTable &&
-           a.sdaTable == b.sdaTable && std::equal(std::begin(a.helpers), std::end(a.helpers), std::begin(b.helpers));
+           a.leafHookFallback == b.leafHookFallback && a.staleReturnStub == b.staleReturnStub &&
+           a.trampoline == b.trampoline && a.end == b.end && a.constData == b.constData && a.dataEnd == b.dataEnd &&
+           a.gqrTable == b.gqrTable && a.sdaTable == b.sdaTable &&
+           std::equal(std::begin(a.helpers), std::end(a.helpers), std::begin(b.helpers));
 }
 
 // A worker's view of the hook set: the canonical hooked pcs copied under the engine lock with its snapshot, so its
@@ -132,8 +133,8 @@ uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& e
     h.Add32(static_cast<uint32_t>(ir::Op::Count));
     h.Add64(HostSymbols::Get().fingerprint());
     // The stubs' placement and the backend's constants (Stub / Const relocations are relative to them).
-    for (uint32_t v : {stubs.compileStub, stubs.exitStub, stubs.sentinelStub, stubs.hookStub, stubs.staleReturnStub,
-                       stubs.trampoline,
+    for (uint32_t v : {stubs.compileStub, stubs.exitStub, stubs.sentinelStub, stubs.hookStub, stubs.leafHookFallback,
+                       stubs.staleReturnStub, stubs.trampoline,
                        stubs.end, stubs.constData, stubs.dataEnd, stubs.gqrTable, stubs.sdaTable})
         h.Add32(v);
     for (uint32_t v : stubs.helpers) h.Add32(v);
@@ -555,7 +556,7 @@ struct Runtime::Snapshot {
 
     static bool ReadWord(void* u, uint32_t addr, uint32_t* outWord) noexcept {
         const auto& s = *static_cast<const Snapshot*>(u);
-        if (addr >= s.from && addr + 4u <= s.to) {
+        if (addr >= s.from && s.to - s.from >= 4u && addr <= s.to - 4u) {
             *outWord = BusRead32(s.bus, addr);
             return true;
         }
@@ -620,7 +621,7 @@ bool Runtime::SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, fr
                 } else {
                     continue;
                 }
-                if (target >= from && target + 64u <= to) continue;
+                if (target >= from && to - from >= 64u && target <= to - 64u) continue;
                 if (!guest::IsRam(target) || InSortedHooks(&snap.hooks, target)) continue;
                 targets.push_back(target);
             }
@@ -798,6 +799,7 @@ bool Runtime::EnsureWorkerExec(Worker& w) noexcept {
             backend::RuntimeSymbols symbols;
             symbols.lookup = &PoyoRtLookup;
             symbols.hook = &PoyoRtHook;
+            symbols.hookFallback = &PoyoRtHookFallback;
             symbols.gqrWrite = &PoyoRtGqrWrite;  // the same stub code, so the same helper offsets
             symbols.promote = &PoyoRtPromote;
             symbols.gatherPipe = pipe_;

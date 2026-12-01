@@ -210,7 +210,8 @@ bool Reservation::ZeroReadOnly(uint64_t offset, uint64_t size, std::string* erro
 bool Reservation::View(const SharedObject& object, uint64_t objectOffset, uint64_t offset, uint64_t size,
                        Access access, std::string* error) noexcept {
     if (!CheckPiece(offset, size, error)) return false;
-    if (!object.valid() || objectOffset + size > object.size()) return FailText(error, "view outside its object");
+    if (!object.valid() || objectOffset > object.size() || size > object.size() - objectOffset)
+        return FailText(error, "view outside its object");
 #if defined(__linux__)
     void* p = mmap(data_ + offset, size, Prot(access), MAP_SHARED | MAP_FIXED, static_cast<int>(object.handle()),
                    static_cast<off_t>(objectOffset));

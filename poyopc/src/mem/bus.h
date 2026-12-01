@@ -48,6 +48,7 @@ POYO_FORCE_INLINE uint64_t BusRead64(const Bus& bus, uint32_t a) noexcept {
 // A store of `size` (1..32) big-endian bytes: the slow path when either end's page has a policy byte, else the bytes
 // and the dirty marks of every 64-byte block they touch.
 POYO_FORCE_INLINE void BusWriteBytes(const Bus& bus, uint32_t a, const uint8_t* bytes, uint32_t size) noexcept {
+    if (POYO_UNLIKELY(size == 0)) return;
     const uint32_t first = a & layout::kWindowMask;
     const uint32_t last = (a + size - 1) & layout::kWindowMask;
     const uint8_t* policy = bus.Policy();
