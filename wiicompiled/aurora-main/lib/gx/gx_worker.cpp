@@ -45,7 +45,7 @@ struct DeferredJob {
 };
 namespace {
 enum class Kind : uint8_t {
-  Fifo, DisplayList, RawDraw, Call, Bp, SourceVtxDesc, Job, CompiledList, StateList,
+  Fifo, GuestFifo, DisplayList, RawDraw, Call, Bp, SourceVtxDesc, Job, CompiledList, StateList,
   ListDefine, ListRef, ListClear // submit_display_list_stored, clear_stored_display_lists
 };
 struct Item {
@@ -152,7 +152,7 @@ std::atomic<uint64_t> g_freeJobsHead{0}; // returned (GX thread)
 std::atomic<uint64_t> g_freeJobsTail{0}; // reused (producer)
 
 // Large hand-offs keep wake-ups rare; an idle GX thread gets work early so it starts with the frame.
-constexpr size_t kFlushBytes = 32 * 1024;
+constexpr size_t kFlushBytes = 8 * 1024;
 constexpr size_t kEarlyFlushBytes = 2 * 1024;
 
 // Stored display lists (submit_display_list_stored): a list the GX thread has already received is sent again as its id
@@ -395,6 +395,8 @@ void run_items(Batch& batch, std::unique_lock<std::recursive_mutex>& batchLock) 
         g_gxState.sourceVtxDesc[item.offset >> 8] = static_cast<GXAttrType>(item.offset & 0xFFu);
       } else if (item.kind == Kind::Fifo) {
         decode_fifo(data, item.size);
+      } else if (item.kind == Kind::GuestFifo) {
+        fifo::process_stream(data, item.size);
       } else if (item.kind == Kind::DisplayList) {
         fifo::process_display_list_bytes(data, item.size, item.bigEndian);
       } else if (item.kind == Kind::CompiledList) {
@@ -481,8 +483,9 @@ void append(Kind kind, const uint8_t* data, uint32_t size, bool bigEndian, uint8
   const auto offset = static_cast<uint32_t>(batch.bytes.size());
   batch.bytes.insert(batch.bytes.end(), data, data + size);
   Item* last = batch.items.empty() ? nullptr : &batch.items.back();
-  if (kind == Kind::Fifo && last != nullptr && last->kind == Kind::Fifo && last->offset + last->size == offset) {
-    last->size += size; // each drain ends on a command boundary, so FIFO bytes concatenate into one stream
+  if ((kind == Kind::Fifo || kind == Kind::GuestFifo) && last != nullptr && last->kind == kind &&
+      last->offset + last->size == offset) {
+    last->size += size; // contiguous FIFO chunks concatenate into one stream
   } else {
     batch.items.push_back({kind, bigEndian, prim, fmt, vtxCount, offset, size});
   }
@@ -552,6 +555,8 @@ void stop() noexcept {
 }
 
 void submit_fifo(const uint8_t* data, uint32_t size) { append(Kind::Fifo, data, size, true); }
+
+void submit_guest_fifo(const uint8_t* data, uint32_t size) { append(Kind::GuestFifo, data, size, true); }
 
 void submit_display_list(const uint8_t* data, uint32_t size, bool bigEndian) {
   append(Kind::DisplayList, data, size, bigEndian);
@@ -798,3 +803,23 @@ void note_frame() noexcept {
 }
 
 } // namespace aurora::gx::worker
+
+extern "C" void aurora_submit_guest_fifo(const uint8_t* data, uint32_t size) {
+  if (data == nullptr || size == 0) {
+    return;
+  }
+  if (aurora::gx::fifo::get_buffer_size() != 0) {
+    aurora::gx::fifo::drain();
+  }
+  if (aurora::gx::worker::producer()) {
+    aurora::gx::worker::submit_guest_fifo(data, size);
+    return;
+  }
+  const auto waited = aurora::wait_for_frame_worker_sealed();
+  (void)waited;
+  aurora::gx::fifo::process_stream(data, size);
+}
+
+extern "C" void aurora_flush_guest_fifo() {
+  aurora::gx::worker::flush_point();
+}

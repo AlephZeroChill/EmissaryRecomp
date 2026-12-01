@@ -43,6 +43,8 @@ void stop() noexcept;
 
 // Producer side. Bytes are copied into the open batch.
 void submit_fifo(const uint8_t* data, uint32_t size);
+// Raw big-endian Wii guest FIFO bytes (may split packets across chunks; decoded via fifo::process_stream).
+void submit_guest_fifo(const uint8_t* data, uint32_t size);
 void submit_display_list(const uint8_t* data, uint32_t size, bool bigEndian);
 // A display list the caller may send again unchanged (GXCallDisplayListStored): *id names its bytes in the GX thread's
 // store. *id == 0, or an id the store no longer holds: the bytes are copied, stored under a new id written to *id, and

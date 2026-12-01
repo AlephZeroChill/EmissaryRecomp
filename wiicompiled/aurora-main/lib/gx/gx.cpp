@@ -68,6 +68,7 @@ static u64 s_textureCacheStamps = 0;
 static inline void note_texture_cache_stamp() noexcept { ++s_textureCacheStamps; }
 
 static std::array<u64, MaxTextures> s_lastNoCopyResolveRevision{};
+static std::array<u64, MaxTextures> s_lastTlutResolveRevision{};
 static void mark_copy_texture_cache_changed() noexcept;
 static size_t static_texture_source_cache_size() noexcept;
 static size_t static_palette_texture_source_cache_size() noexcept;
@@ -1397,7 +1398,9 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     const bool sameResolvedTexture = canCacheUpload && s_lastTextureResolveIdentityValid[i] &&
                                      s_lastTextureResolveIdentity[i] == identity;
     // The primary per-texmap memo below consumes neither the source key nor its hash, so building them ahead of it wasted make_static_texture_key on the hottest path (same texture bound across consecutive draws).
-    if (sameResolvedTexture && s_lastNoCopyResolveRevision[i] == s_copyTextureStateRevision) {
+    const bool paletteFmt = is_palette_format(obj.format());
+    if (sameResolvedTexture && s_lastNoCopyResolveRevision[i] == s_copyTextureStateRevision &&
+        (!paletteFmt || s_lastTlutResolveRevision[i] == g_gxState.tlutLoadRevision)) {
       continue;
     }
     const bool canUseStaticSourceKey =
@@ -1435,28 +1438,44 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     }
 
     GXState::CopyTextureRef* copyRef = find_copy_texture_for_texobj(obj);
-    if (sameResolvedTexture) {
+    if (sameResolvedTexture && (!paletteFmt || s_lastTlutResolveRevision[i] == g_gxState.tlutLoadRevision)) {
       if (copyRef == nullptr) {
         s_lastNoCopyResolveRevision[i] = s_copyTextureStateRevision;
         continue;
       }
-      if (!is_palette_format(obj.format()) && textureBind.ref == copyRef->handle) {
+      if (!paletteFmt && textureBind.ref == copyRef->handle) {
         s_lastNoCopyResolveRevision[i] = 0;
         continue;
       }
     }
 
     gfx::TextureHandle handle;
-    if (is_palette_format(obj.format())) {
-      const auto tlutIdx = static_cast<size_t>(obj.tlut);
-      if (tlutIdx < g_gxState.loadedTluts.size()) {
-        const auto& tlut = g_gxState.loadedTluts[tlutIdx];
+    if (paletteFmt) {
+      const u32 rawTlut = static_cast<u32>(obj.tlut);
+      GXTlutObj_ hwTlut{};
+      const GXTlutObj_* resolvedTlut = nullptr;
+      if ((rawTlut & 0x80000000u) != 0) {
+        const u32 tmemOff = rawTlut & 0x3FFu;
+        const auto& slot = g_gxState.tmemTluts[tmemOff];
+        if (slot.data != nullptr && slot.numEntries != 0) {
+          hwTlut.data = slot.data;
+          hwTlut.format = static_cast<GXTlutFmt>((rawTlut >> 10) & 3u);
+          hwTlut.numEntries = slot.numEntries;
+          hwTlut.tlutObjId = 0x80000000u | tmemOff;
+          hwTlut.tlutDataVersion = slot.revision;
+          resolvedTlut = &hwTlut;
+        }
+      } else if (rawTlut < g_gxState.loadedTluts.size()) {
+        const auto& tlut = g_gxState.loadedTluts[rawTlut];
         if (tlut.data != nullptr) {
-          if (copyRef != nullptr) {
-            handle = resolve_dynamic_palette_texture(obj, *copyRef, tlut);
-          } else if (obj.data != nullptr) {
-            handle = resolve_static_palette_texture(obj, tlut);
-          }
+          resolvedTlut = &tlut;
+        }
+      }
+      if (resolvedTlut != nullptr) {
+        if (copyRef != nullptr) {
+          handle = resolve_dynamic_palette_texture(obj, *copyRef, *resolvedTlut);
+        } else if (obj.data != nullptr) {
+          handle = resolve_static_palette_texture(obj, *resolvedTlut);
         }
       }
     } else if (copyRef != nullptr) {
@@ -1487,6 +1506,7 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     s_lastTextureResolveIdentity[i] = identity;
     s_lastTextureResolveIdentityValid[i] = true;
     s_lastNoCopyResolveRevision[i] = (copyRef == nullptr) ? s_copyTextureStateRevision : 0;
+    s_lastTlutResolveRevision[i] = g_gxState.tlutLoadRevision;
     s_lastStaticSourceResolveKeyValid[i] = canUseStaticSourceKey && copyRef == nullptr;
     if (s_lastStaticSourceResolveKeyValid[i]) {
       s_lastStaticSourceResolveKey[i] = staticSourceKey;

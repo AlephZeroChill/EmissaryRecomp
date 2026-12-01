@@ -14,6 +14,9 @@ extern bool g_replayingDisplayList;
 
 // Process a buffer of GX FIFO commands
 uint32_t process(const uint8_t* data, uint32_t size, bool bigEndian);
+// Process a streaming big-endian guest FIFO chunk, carrying any partial trailing packet to the next call.
+void process_stream(const uint8_t* data, uint32_t size);
+void reset_stream_carry() noexcept;
 
 // Submit already-packed direct vertex bytes against the current GX state. With the GX thread on, the vertices are
 // copied into its queue and the draw is decoded there in order; the result is then true unless the arguments are empty
