@@ -81,6 +81,7 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "dvd_root.h"
 #include "game_folder.h"
 #include "nand_path.h"
+#include "poyo_bridge.h"
 #include "abi_bridge.h"
 #include "guest_flat_memory.h"
 #include "fault_report.h"
@@ -1045,6 +1046,10 @@ void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
 }
 
 const TranslatedFunctionInfo* ResolveEntry() {
+#if MKW_POYOPC
+    static TranslatedFunctionInfo start{.address = kDefaultEntryAddress, .name = "__start"};  // main.dol's entry
+    return &start;
+#endif
     const auto* entry = TranslatedFunctionRegistry::FindByAddressPtr(kDefaultEntryAddress);
     if (!entry) {
         std::ostringstream oss;
@@ -1488,6 +1493,9 @@ int RuntimeMain(int argc, char** argv) {
         }
         SystemBridge::Initialize();
         TranslatedFunctionRegistry::Finalize();
+#if MKW_POYOPC
+        PoyoBridge::InstallHooks();  // the natives as PoyoPC hooks
+#endif
 
         // Initialize Aurora (graphics backend)
         // We use auto backend (or specific if needed) and set a default window size.

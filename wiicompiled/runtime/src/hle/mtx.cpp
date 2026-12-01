@@ -1490,3 +1490,210 @@ extern "C" void BrawlMtx_C_MTXLightPerspective(CpuContext* ctx)
     if (LightPerspectiveNative(ctx)) [[likely]] return;
     [[clang::musttail]] return func_801ECBF0_body(ctx);
 }
+
+#if MKW_POYOPC
+extern "C" bool BrawlMtx_TryPSMTXCopy(CpuContext* ctx) { return g_mode == 0 && CopyNative(ctx); }
+extern "C" bool BrawlMtx_TryPSMTXConcat(CpuContext* ctx) { return g_mode == 0 && ConcatNative(ctx); }
+extern "C" bool BrawlMtx_TryPSMTXConcatArray(CpuContext* ctx) { return g_mode == 0 && ConcatArrayNative(ctx); }
+extern "C" bool BrawlMtx_TryPSMTXInverse(CpuContext* ctx) { return g_mode == 0 && InverseNative(ctx); }
+
+// Direct PoyoPC leaf-hook entry points: operate straight on State::gpr without CpuContext copies,
+// dead-stack stwu writes, or unused volatile FPR SetPairs shuffles.
+extern "C" bool BrawlMtx_PoyoPSMTXCopy(uint32_t srcAddr, uint32_t dstAddr, uint32_t gqr0)
+{
+#if MKW_LEAN_MEMORY
+    if (g_mode != 0 || gqr0 != 0) return false;
+    uint8_t* const m = Window();
+    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
+    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
+    const uint32_t src = Canonical(srcAddr);
+    const uint32_t dst = Canonical(dstAddr);
+    if (!Fits(src, 48) || !Fits(dst, 48) || !PlainStores48(m, dst)) return false;
+    const int64_t shift = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
+    if (shift > 0 && shift < 48) return false;
+    const F4 v0 = LoadRow(m + src), v1 = LoadRow(m + src + 16), v2 = LoadRow(m + src + 32);
+    StoreRow(m + dst, v0);
+    StoreRow(m + dst + 16, v1);
+    StoreRow(m + dst + 32, v2);
+    MarkMatrixStores(dirty, dst);
+    return true;
+#else
+    (void)srcAddr; (void)dstAddr; (void)gqr0;
+    return false;
+#endif
+}
+
+extern "C" bool BrawlMtx_PoyoPSMTXConcat(uint32_t aAddr, uint32_t bAddr, uint32_t abAddr, uint32_t gqr0)
+{
+#if MKW_LEAN_MEMORY
+    if (g_mode != 0 || gqr0 != 0) return false;
+    uint8_t* const m = Window();
+    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
+    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
+    const uint32_t a = Canonical(aAddr);
+    const uint32_t b = Canonical(bAddr);
+    const uint32_t ab = Canonical(abAddr);
+    if (!Fits(a, 48) || !Fits(b, 48) || !Fits(ab, 48) || !PlainStores48(m, ab)) return false;
+    F4 a0 = LoadRow(m + a), a1 = LoadRow(m + a + 16), a2 = LoadRow(m + a + 32);
+    F4 b0 = LoadRow(m + b), b1 = LoadRow(m + b + 16), b2 = LoadRow(m + b + 32);
+    F4 unit = LoadUnit(m + Canonical(kConcatUnit));
+    F4 r0 = ConcatRow<false>(a0, b0, b1, b2, unit);
+    F4 r1 = ConcatRow<false>(a1, b0, b1, b2, unit);
+    F4 r2 = ConcatRow<false>(a2, b0, b1, b2, unit);
+    if (AnyLane((r0 != r0) | (r1 != r1) | (r2 != r2))) [[unlikely]] {
+        a0 = Quiet(a0); a1 = Quiet(a1); a2 = Quiet(a2);
+        b0 = Quiet(b0); b1 = Quiet(b1); b2 = Quiet(b2);
+        unit = Quiet(unit);
+        r0 = ConcatRow<true>(a0, b0, b1, b2, unit);
+        r1 = ConcatRow<true>(a1, b0, b1, b2, unit);
+        r2 = ConcatRow<true>(a2, b0, b1, b2, unit);
+    }
+    StoreRow(m + ab, r0);
+    StoreRow(m + ab + 16, r1);
+    StoreRow(m + ab + 32, r2);
+    MarkMatrixStores(dirty, ab);
+    return true;
+#else
+    (void)aAddr; (void)bAddr; (void)abAddr; (void)gqr0;
+    return false;
+#endif
+}
+
+extern "C" bool BrawlMtx_PoyoPSMTXConcatArray(uint32_t aAddr, uint32_t srcAddr, uint32_t dstAddr, uint32_t count,
+                                              uint32_t r13, uint32_t gqr0)
+{
+#if MKW_LEAN_MEMORY
+    if (g_mode != 0 || gqr0 != 0 || count < 2) return false;
+    uint8_t* const m = Window();
+    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
+    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
+    const uint32_t a = Canonical(aAddr);
+    const uint32_t src = Canonical(srcAddr);
+    const uint32_t dst = Canonical(dstAddr);
+    const uint32_t unitCanonical = Canonical(r13 - 22976u);
+    const uint64_t size = 48ull * count;
+    if (!Fits(a, 48) || !Fits(src, size) || !Fits(dst, size) || !Fits(unitCanonical, 8) || !PlainStores(dst, size))
+        return false;
+    const int64_t shift = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
+    if (shift > 0 && shift < 96) return false;
+    const F4 rows[3] = {Quiet(LoadRow(m + a)), Quiet(LoadRow(m + a + 16)), Quiet(LoadRow(m + a + 32))};
+    const F4 unit = Quiet(LoadUnit(m + unitCanonical));
+    F4 s[3], r0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t d = dst + 48u * i;
+        if (!ConcatArrayMatrix<false>(dirty, rows, unit, m + src + 48u * i, m + d, d, s, r0)) [[unlikely]]
+            ConcatArrayMatrixExact(dirty, rows, unit, m + src + 48u * i, m + d, d, s, r0);
+    }
+    return true;
+#else
+    (void)aAddr; (void)srcAddr; (void)dstAddr; (void)count; (void)r13; (void)gqr0;
+    return false;
+#endif
+}
+
+extern "C" bool BrawlMtx_PoyoPSMTXInverse(uint32_t srcAddr, uint32_t invAddr, uint32_t gqr0, uint32_t* outR3)
+{
+#if MKW_LEAN_MEMORY
+    if (g_mode != 0 || gqr0 != 0) return false;
+    uint8_t* const m = Window();
+    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
+    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
+    const uint32_t src = Canonical(srcAddr);
+    const uint32_t dst = Canonical(invAddr);
+    if (!Fits(src, 48) || !Fits(dst, 48) || !PlainStores48(m, dst)) return false;
+    const uint8_t* const s = m + src;
+    double f0 = LoadSingleOne(s), f1 = LoadPair(s + 4), f2 = LoadSingleOne(s + 16);
+    double f6 = PPC_PsMerge10Inline(f1, f0);
+    double f3 = LoadPair(s + 20), f4 = LoadSingleOne(s + 32);
+    double f7 = PPC_PsMerge10Inline(f3, f2);
+    double f5 = LoadPair(s + 36);
+    double f11 = PairMul(f3, f6);
+    double f13 = PairMul(f5, f7);
+    double f8 = PPC_PsMerge10Inline(f5, f4);
+    f11 = PairMsub(f1, f7, f11);
+    double f12 = PairMul(f1, f8);
+    f13 = PairMsub(f3, f8, f13);
+    double f10 = PairMul(f3, f4);
+    f12 = PairMsub(f5, f6, f12);
+    double f9 = PairMul(f0, f5);
+    f8 = PairMul(f1, f2);
+    f6 = PairSub(f6, f6);
+    f10 = PairMsub(f2, f5, f10);
+    f7 = PairMul(f0, f13);
+    f9 = PairMsub(f1, f4, f9);
+    f7 = PairMadd(f2, f12, f7);
+    f8 = PairMsub(f0, f3, f8);
+    f7 = PairMadd(f4, f11, f7);
+    const bool singular = PpcCrvEq(PpcCrvCompareFloat(PpcGetPs0Inline(f7), PpcGetPs0Inline(f6)));
+    double stored0 = 0.0, stored1 = 0.0;
+    if (!singular) {
+        f0 = PPC_Fres(f7);
+        f6 = PairAdd(f0, f0);
+        f5 = PairMul(f0, f0);
+        f0 = PairNmsub(f7, f5, f6);
+        f1 = LoadFloat(s + 12);
+        f13 = PairMuls0(f13, f0);
+        f2 = LoadFloat(s + 28);
+        f12 = PairMuls0(f12, f0);
+        f3 = LoadFloat(s + 44);
+        f11 = PairMuls0(f11, f0);
+        stored0 = PPC_PsMerge00Inline(f13, f12);
+        f10 = PairMuls0(f10, f0);
+        stored1 = PPC_PsMerge11Inline(f13, f12);
+        f9 = PairMuls0(f9, f0);
+        f6 = PairMul(f13, PPC_PsFromScalarInline(f1));
+        f8 = PairMuls0(f8, f0);
+        f6 = PairMadd(f12, PPC_PsFromScalarInline(f2), f6);
+        f6 = PairNmadd(f11, PPC_PsFromScalarInline(f3), f6);
+        f7 = PairMul(f10, PPC_PsFromScalarInline(f1));
+        f5 = PPC_PsMerge00Inline(f11, f6);
+        f4 = PPC_PsMerge11Inline(f11, f6);
+        f7 = PairMadd(f9, PPC_PsFromScalarInline(f2), f7);
+        f7 = PairNmadd(f8, PPC_PsFromScalarInline(f3), f7);
+    }
+    if (AnyLane(NanIn(f0, f1) | NanIn(f2, f3) | NanIn(f4, f5) | NanIn(f6, f7) | NanIn(f8, f9) | NanIn(f10, f11) |
+                NanIn(f12, f13) | NanIn(stored0, stored1))) [[unlikely]]
+        return false;
+    if (!singular) {
+        uint8_t* const d = m + dst;
+        StorePair(d, stored0);
+        StorePair(d + 16, stored1);
+        StoreSingle(d + 32, f10);
+        StoreSingle(d + 36, f9);
+        StoreSingle(d + 40, f8);
+        StorePair(d + 8, f5);
+        StorePair(d + 24, f4);
+        StoreSingle(d + 44, f7);
+        MarkStores(dirty, dst, 44);
+    }
+    *outR3 = singular ? 0u : 1u;
+    return true;
+#else
+    (void)srcAddr; (void)invAddr; (void)gqr0; (void)outR3;
+    return false;
+#endif
+}
+
+extern "C" bool BrawlMtx_PoyoPSMTXIdentity(uint32_t dstAddr, uint32_t gqr0)
+{
+#if MKW_LEAN_MEMORY
+    if (gqr0 != 0) return false;
+    uint8_t* const m = Window();
+    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
+    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
+    const uint32_t dst = Canonical(dstAddr);
+    if (!Fits(dst, 48) || !PlainStores48(m, dst)) return false;
+    static constexpr uint32_t kIdBe[12] = {
+        0x0000803Fu, 0u, 0u, 0u,
+        0u, 0x0000803Fu, 0u, 0u,
+        0u, 0u, 0x0000803Fu, 0u,
+    };
+    std::memcpy(m + dst, kIdBe, 48);
+    MarkMatrixStores(dirty, dst);
+    return true;
+#else
+    (void)dstAddr; (void)gqr0;
+    return false;
+#endif
+}
+#endif

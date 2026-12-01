@@ -1,0 +1,1265 @@
+// MKW_POYOPC: the runtime on PoyoPC (poyo_bridge.h). The engine, the guest threads' States, the register copies
+// between a State and the natives' CpuContext, the natives as hooks, the main loop's mid-function hooks, the MMIO
+// store path, and the boot image.
+#include "poyo_bridge.h"
+
+#include "abi_bridge.h"
+#include "axfx_async.h"
+#include "brawl_dirty_memory.h"
+#include "brawl_online_core.h"
+#include "brawl_online_ipc.h"
+#include "brawl_rollback.h"
+#include "det_clock.h"
+#include "memory.h"
+#include "memory_access.h"
+#include "runtime_config.h"
+#include "runtime_log.h"
+#include "system_bridge.h"
+
+#include "isa/cr.h"
+#include "loader/loader.h"
+#include "mem/guest_memory.h"
+#include "mem/layout.h"
+#include "poyopc/engine.h"
+#include "poyopc/state.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+extern "C" void GX_HLE_FIFO_Write32(uint32_t val);
+extern "C" void GX_HLE_FIFO_Write16(uint16_t val);
+extern "C" void GX_HLE_FIFO_Write8(uint8_t val);
+extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
+extern "C" void BrawlGecko_CodeHandler(CpuContext* ctx);
+extern "C" bool BrawlMtx_PoyoPSMTXCopy(uint32_t srcAddr, uint32_t dstAddr, uint32_t gqr0);
+extern "C" bool BrawlMtx_PoyoPSMTXConcat(uint32_t aAddr, uint32_t bAddr, uint32_t abAddr, uint32_t gqr0);
+extern "C" bool BrawlMtx_PoyoPSMTXConcatArray(uint32_t aAddr, uint32_t srcAddr, uint32_t dstAddr, uint32_t count,
+                                              uint32_t r13, uint32_t gqr0);
+extern "C" bool BrawlMtx_PoyoPSMTXInverse(uint32_t srcAddr, uint32_t invAddr, uint32_t gqr0, uint32_t* outR3);
+extern "C" bool PoyoTryLockMutex(uint32_t mutexPtr);
+extern "C" bool PoyoTryUnlockMutex(uint32_t mutexPtr);
+extern "C" void G3dCalc_CalcSkinning(CpuContext* ctx);
+extern "C" void G3dCalc_CalcViewLC(CpuContext* ctx);
+extern "C" void G3dCalc_CameraMtx(CpuContext* ctx);
+extern "C" bool G3dCalc_PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1);
+extern "C" bool G3dCalc_PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1);
+extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx);
+extern "C" bool G3dCalc_TryLightSettingCopy(CpuContext* ctx);
+extern "C" bool G3dCalc_TryMemcpy(CpuContext* ctx);
+extern "C" bool G3dCalc_TryEnvTexMtx(CpuContext* ctx);
+extern "C" bool GameNat_TryQsFromMatrix(CpuContext* ctx);
+extern "C" bool GameNat_TryQsSetMul(CpuContext* ctx);
+extern "C" bool GameNat_TryQsToMatrix(CpuContext* ctx);
+extern "C" bool GameNat_TrySyncModelSpace(CpuContext* ctx);
+extern "C" bool GameNat_TryIeeeSqrt(CpuContext* ctx);
+extern "C" bool GameNat_TryQsSetInverse(CpuContext* ctx);
+extern "C" bool GameNat_TryQsMulInverseMul(CpuContext* ctx);
+extern "C" bool GameNat_TryMtScale(CpuContext* ctx);
+void BrawlModulesFixKnownModBugs(uint32_t header);  // hle/brawl_modules.cpp
+
+static_assert(MemoryInline::kLeanPolicyOffset == poyopc::layout::kPolicyOffset, "memory_access.h: PoyoPC's policy map");
+static_assert(MemoryInline::kLeanDirtyOffset == poyopc::layout::kDirtyOffset, "memory_access.h: PoyoPC's dirty map");
+static_assert(MemoryInline::kLeanPolicyShift == poyopc::layout::kPolicyShift);
+static_assert(PoyoBridge::kArchStateBytes == offsetof(poyopc::State, scratch));
+
+namespace PoyoBridge {
+namespace {
+
+using poyopc::State;
+
+std::unique_ptr<poyopc::Engine> g_engine;
+poyopc::GuestMemory* g_memory = nullptr;
+
+uint32_t EnvU32(const char* name, uint32_t fallback) {
+    const char* text = std::getenv(name);
+    return text != nullptr && *text != '\0' ? static_cast<uint32_t>(std::strtoul(text, nullptr, 0)) : fallback;
+}
+
+[[noreturn]] void Fatal(const std::string& what) {
+    std::fprintf(stderr, "[poyopc] fatal: %s\n", what.c_str());
+    std::fflush(stderr);
+    ShowRuntimeFatalPopup("PoyoPC", what);
+    MarkFatalErrorReported();
+    SetRuntimeExitCode(EXIT_FAILURE);
+    std::_Exit(EXIT_FAILURE);
+}
+
+// ---- States
+State* NewState() {
+    State* s = new State{};
+    s->msr = 0x0000B032u;  // what the boot leaves: FP, ME, IR/DR on (no guest code reads it before OSInit)
+    return s;
+}
+
+// The State the running guest thread's registers live in: its fiber's (fiber_manager.cpp), the innermost hook's
+// (a native's guest calls use the registers that hook handed over), or the host thread's own.
+thread_local State* t_current = nullptr;
+State* Current() {
+    if (t_current == nullptr) {
+        t_current = NewState();  // this host thread's (the main thread before any fiber, a callback thread)
+    }
+    return t_current;
+}
+
+// States for calls with a register file of their own (CallGuest with a context that is not the persistent one),
+// reused by depth.
+thread_local std::vector<State*> t_tempStates;
+thread_local size_t t_tempDepth = 0;
+
+// ---- registers
+void ToContext(const State& s, CpuContext& c) {
+    std::memcpy(c.gpr, s.gpr, sizeof c.gpr);
+    for (int i = 0; i < 8; ++i) c.crv[i] = PpcCrvFromNibble(poyopc::isa::CrvNibble(s.cr[i]));
+    c.lr = s.lr;
+    c.ctr = s.ctr;
+    c.xer = poyopc::GetXer(s);
+    c.fpscr = s.fpscr;
+    c.pc = s.pc;
+    for (int i = 0; i < 32; ++i) c.fpr[i].raw = s.fpr[i].ps0;
+    std::memcpy(c.gqr, s.gqr, sizeof c.gqr);
+    c.hid0 = s.spr[poyopc::spr::kHid0];
+    c.hid1 = s.spr[poyopc::spr::kHid1];
+    c.hid2 = s.spr[poyopc::spr::kHid2];
+    c.srr0 = s.srr0;
+    c.srr1 = s.srr1;
+    c.msr = s.msr;
+}
+
+// What the context changed goes to the State; what it could not hold (ps1, the exact CR value of an unchanged field)
+// stays. `Fresh`: a State with nothing of its own yet (ps1 = ps0, as a single-precision load leaves it).
+template <bool Fresh>
+void FromContextT(const CpuContext& c, State& s) {
+    std::memcpy(s.gpr, c.gpr, sizeof s.gpr);
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t nibble = PpcCrvNibble(c.crv[i]);
+        if constexpr (Fresh) {
+            s.cr[i] = poyopc::isa::CrvFromNibble(nibble);
+        } else {
+            if (nibble != poyopc::isa::CrvNibble(s.cr[i])) s.cr[i] = poyopc::isa::CrvFromNibble(nibble);
+        }
+    }
+    s.lr = c.lr;
+    s.ctr = c.ctr;
+    if constexpr (Fresh) {
+        poyopc::SetXer(s, c.xer);
+    } else if (c.xer != poyopc::GetXer(s)) {
+        poyopc::SetXer(s, c.xer);
+    }
+    s.fpscr = c.fpscr;
+    for (int i = 0; i < 32; ++i) {
+        if constexpr (Fresh) {
+            s.fpr[i].ps0 = s.fpr[i].ps1 = c.fpr[i].raw;
+        } else {
+            s.fpr[i].ps0 = c.fpr[i].raw;
+        }
+    }
+    std::memcpy(s.gqr, c.gqr, sizeof s.gqr);
+    s.spr[poyopc::spr::kHid0] = c.hid0;
+    s.spr[poyopc::spr::kHid1] = c.hid1;
+    s.spr[poyopc::spr::kHid2] = c.hid2;
+    s.srr0 = c.srr0;
+    s.srr1 = c.srr1;
+    s.msr = c.msr;
+}
+inline void FromContext(const CpuContext& c, State& s, bool fresh) {
+    if (fresh) FromContextT<true>(c, s);
+    else FromContextT<false>(c, s);
+}
+
+const char* ExitName(poyopc::ExitKind kind) {
+    switch (kind) {
+    case poyopc::ExitKind::Returned: return "returned";
+    case poyopc::ExitKind::Syscall: return "sc";
+    case poyopc::ExitKind::Rfi: return "rfi";
+    case poyopc::ExitKind::Trap: return "trap";
+    case poyopc::ExitKind::Invalid: return "invalid instruction";
+    case poyopc::ExitKind::HookExit: return "hook exit";
+    case poyopc::ExitKind::Stopped: return "stopped";
+    }
+    return "?";
+}
+
+// Runs from `pc` until the activation ends; `call`: as a function call (lr = the engine's sentinel). An `sc` (the
+// SDK's PPCHalt/OSSystemCall paths) goes on after the instruction, as the runtime's OSSystemCall helper did.
+poyopc::RunResult Drive(State& s, uint32_t pc, bool call) {
+    poyopc::RunResult r = call ? g_engine->Call(s, pc) : g_engine->Run(s, pc);
+    while (r.kind == poyopc::ExitKind::Syscall) {
+        s.gpr[3] = 0;
+        r = g_engine->Run(s, s.pc);
+    }
+    return r;
+}
+
+[[noreturn]] void GuestExitFatal(const State& s, uint32_t entry, poyopc::ExitKind kind) {
+    char text[256];
+    std::snprintf(text, sizeof text,
+                  "guest code entered at 0x%08X stopped (%s) at pc 0x%08X (lr 0x%08X, r1 0x%08X, r3 0x%08X)", entry,
+                  ExitName(kind), s.pc, s.lr, s.gpr[1], s.gpr[3]);
+    Fatal(text);
+}
+
+// ---- natives
+// The flags the interpreter's main-loop hooks read (ppc_interpreter.cpp RunFlagsOnce).
+struct LoopFlags {
+    bool coreEnabled = false, rollbackEnabled = false;
+};
+const LoopFlags& Flags() {
+    static const LoopFlags flags = [] {
+        LoopFlags f;
+        f.coreEnabled = BrawlOnlineCore::Enabled();
+        f.rollbackEnabled = std::getenv("BRAWL_ROLLBACK_INPUT") != nullptr ||
+                            std::getenv("BRAWL_ONLINE_IPC") != nullptr || f.coreEnabled;
+        return f;
+    }();
+    return flags;
+}
+
+// Mirror guest FPSCR[NI] into the runtime's thread-local mirror (ppc_isa_fpenv.h) without disturbing host MXCSR's
+// DAZ bit (PoyoPC already keeps host MXCSR FTZ/RN synced to State::fpscr on x86-64).
+inline void SyncHostNiMirror(uint32_t fpscr) noexcept {
+    const bool ni = (fpscr & 0x4u) != 0;
+    if (g_mkwHostNiActive != ni) {
+        g_mkwHostNiActive = ni;
+        g_mkwNiFlushThreshold = ni ? kMkwNiFlushThreshold : 0.0;
+    }
+}
+
+// The hook's registers in the persistent context (where every native runs), the native, and what it changed back.
+// The innermost hook's State is the one a native's own guest calls run on (CallGuest).
+// Only nested hooks (t_hookDepth > 0) save/restore the 1,200-byte persistent CpuContext; outermost hooks skip it.
+thread_local uint32_t t_hookDepth = 0;
+struct HookScope {
+    State& s;
+    State* previous;
+    CpuContext* prevCtx;
+    bool nested;
+    CpuContext saved;
+    explicit HookScope(State& state)
+        : s(state), previous(t_current), prevCtx(g_currentCpuContext), nested(t_hookDepth++ > 0) {
+        if (nested) [[unlikely]] saved = GetPersistentCpuContext();
+        t_current = &s;
+        g_currentCpuContext = &GetPersistentCpuContext();
+        ToContext(s, GetPersistentCpuContext());
+        SyncHostNiMirror(s.fpscr);
+    }
+    ~HookScope() {
+        FromContextT<false>(GetPersistentCpuContext(), s);
+        if (nested) [[unlikely]] GetPersistentCpuContext() = saved;
+        --t_hookDepth;
+        g_currentCpuContext = prevCtx;
+        t_current = previous;
+        if (previous) SyncHostNiMirror(previous->fpscr);
+    }
+};
+
+// Pristine main.dol code guard table for hooked native bodies and their inlined callees: captures exact pristine
+// function spans at LoadBootImage(), then refreshes cached `intact` flags after GeckoHandlerHook / WriteCode /
+// main.dol HostWrote so hot leaf hooks pay a single byte load while any mod/Gecko patch falls back to guest code.
+struct PristineSection {
+    uint32_t address = 0;
+    uint32_t size = 0;
+    std::vector<uint8_t> bytes;
+};
+struct CodeGuard {
+    uint32_t address = 0;
+    uint32_t size = 0;
+    std::vector<uint8_t> pristine;
+    std::atomic<uint8_t> intact{1};
+    bool loggedPatch = false;
+};
+std::vector<PristineSection> g_pristineText;
+std::vector<uint32_t> g_dolEntries;
+std::vector<std::unique_ptr<CodeGuard>> g_codeGuards;
+std::atomic<uint64_t> g_codeGuardGen{1};
+std::atomic<uint64_t> g_codeGuardCheckedGen{0};
+std::mutex g_codeGuardMu;
+uint32_t g_textMin = UINT32_MAX;
+uint32_t g_textMax = 0;
+
+bool g_mtxBodiesOn = false;
+bool g_g3dCalcBodiesOn = false;
+bool g_gameNativeBodiesOn = false;
+bool g_axfxAsyncOn = false;
+
+CodeGuard* RegisterCodeGuard(uint32_t address) {
+    for (auto& g : g_codeGuards) {
+        if (g->address == address) return g.get();
+    }
+    auto g = std::make_unique<CodeGuard>();
+    g->address = address;
+    for (const auto& sec : g_pristineText) {
+        if (address >= sec.address && address < sec.address + sec.size) {
+            const uint32_t off = address - sec.address;
+            uint32_t end = sec.address + sec.size;
+            auto it = std::upper_bound(g_dolEntries.begin(), g_dolEntries.end(), address);
+            if (it != g_dolEntries.end() && *it < end) end = *it;
+            uint32_t len = end - address;
+            if (len < 4) len = std::min<uint32_t>(4, sec.size - off);
+            if (len > 4096) len = 4096;
+            g->size = len;
+            g->pristine.assign(sec.bytes.begin() + off, sec.bytes.begin() + off + len);
+            break;
+        }
+    }
+    CodeGuard* ptr = g.get();
+    g_codeGuards.push_back(std::move(g));
+    return ptr;
+}
+
+void RefreshCodeGuardsNow() {
+    if (!g_memory || g_codeGuards.empty()) return;
+    std::lock_guard<std::mutex> lock(g_codeGuardMu);
+    const uint64_t gen = g_codeGuardGen.load(std::memory_order_acquire);
+    if (g_codeGuardCheckedGen.load(std::memory_order_relaxed) == gen) return;
+    const uint8_t* const base = g_memory->base();
+    for (auto& g : g_codeGuards) {
+        if (g->size == 0) continue;
+        const uint32_t canon = g->address & MemoryInline::kLeanMask;
+        const bool same = std::memcmp(base + canon, g->pristine.data(), g->size) == 0;
+        g->intact.store(same ? 1 : 0, std::memory_order_release);
+        if (!same && !g->loggedPatch) {
+            g->loggedPatch = true;
+            uint32_t firstDiff = 0;
+            while (firstDiff < g->size && base[canon + firstDiff] == g->pristine[firstDiff]) ++firstDiff;
+            RT_LOGF(RT_TAG_RUNTIME,
+                    "[poyopc] native body 0x%08X patched in guest RAM (%u bytes, first diff +0x%X), using guest code\n",
+                    g->address, g->size, firstDiff);
+        }
+    }
+    g_codeGuardCheckedGen.store(gen, std::memory_order_release);
+}
+
+inline void EnsureCodeGuardsFresh() {
+    if (g_codeGuardCheckedGen.load(std::memory_order_acquire) != g_codeGuardGen.load(std::memory_order_acquire))
+        [[unlikely]] {
+        RefreshCodeGuardsNow();
+    }
+}
+
+void NotePossibleCodePatch(uint32_t address, uint32_t size) {
+    if (size == 0 || g_textMin >= g_textMax) return;
+    const uint32_t end = address + size;
+    if (end > g_textMin && address < g_textMax) {
+        g_codeGuardGen.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
+// CallGuestOriginal's target: the hook there lets the next call through to the guest code, once.
+thread_local uint32_t t_bypass = 0;
+
+// Optional hook call counter (BRAWL_POYO_HOOK_STATS=1): prints top 30 native hooks at process exit.
+struct HookStats {
+    bool enabled = false;
+    std::atomic<uint64_t> total{0};
+    std::mutex mu;
+    struct Entry {
+        const TranslatedFunctionInfo* info = nullptr;
+        uint64_t calls = 0;
+    };
+    std::vector<Entry> entries;
+    HookStats() { enabled = EnvU32("BRAWL_POYO_HOOK_STATS", 0) != 0; }
+    static HookStats& Instance() {
+        static HookStats s;
+        return s;
+    }
+    static void Dump() {
+        auto& self = Instance();
+        std::lock_guard<std::mutex> lock(self.mu);
+        std::vector<Entry> sorted = self.entries;
+        std::sort(sorted.begin(), sorted.end(), [](const Entry& a, const Entry& b) { return a.calls > b.calls; });
+        uint64_t sum = 0;
+        for (const auto& e : sorted) sum += e.calls;
+        if (FILE* f = std::fopen("/tmp/poyo_hooks.txt", "w")) {
+            std::fprintf(f, "[poyopc] hook stats: %llu total NativeHook calls\n", (unsigned long long)sum);
+            for (size_t i = 0; i < sorted.size() && i < 35; ++i) {
+                if (sorted[i].calls == 0) break;
+                std::fprintf(f, "  %6.2f%%  %10llu  0x%08X  %s\n",
+                             sum ? 100.0 * sorted[i].calls / sum : 0.0,
+                             (unsigned long long)sorted[i].calls, sorted[i].info->address, sorted[i].info->name);
+            }
+            std::fclose(f);
+        }
+    }
+};
+
+struct NativeHookBinding {
+    const TranslatedFunctionInfo* info = nullptr;
+    uint64_t* counter = nullptr;
+};
+std::vector<std::unique_ptr<NativeHookBinding>> g_nativeBindings;
+
+poyopc::HookResult FastDisableInterrupts(State& s, void*) noexcept {
+    s.gpr[3] = static_cast<uint32_t>(OS__DisableInterrupts_HLE());
+    return poyopc::HookResult::Return;
+}
+poyopc::HookResult FastEnableInterrupts(State& s, void*) noexcept {
+    s.gpr[3] = static_cast<uint32_t>(OS__EnableInterrupts_HLE());
+    return poyopc::HookResult::Return;
+}
+poyopc::HookResult FastRestoreInterrupts(State& s, void*) noexcept {
+    s.gpr[3] = static_cast<uint32_t>(OS__RestoreInterrupts_HLE(static_cast<int32_t>(s.gpr[3])));
+    return poyopc::HookResult::Return;
+}
+
+poyopc::HookResult FastLeafLockMutex(State& s, void*) noexcept {
+    if (PoyoTryLockMutex(s.gpr[3])) [[likely]] return poyopc::HookResult::Return;
+    s.pc = 0x801DEBB8u;  // rare contended slow path -> non-leaf FastLockMutex
+    return poyopc::HookResult::ContinueAt;
+}
+poyopc::HookResult FastLeafUnlockMutex(State& s, void*) noexcept {
+    if (PoyoTryUnlockMutex(s.gpr[3])) [[likely]] return poyopc::HookResult::Return;
+    s.pc = 0x801DEC94u;  // rare waiter slow path -> non-leaf FastUnlockMutex
+    return poyopc::HookResult::ContinueAt;
+}
+
+// Fast mutex hooks (contended/waiter fallback only): OSLockMutex_HLE / OSUnlockMutex_HLE (and OSSleepThread_HLE /
+// OSWakeupThread_HLE on contention) only read/write cpu->gpr[3] and switch fibers via FiberManager.
+poyopc::HookResult FastLockMutex(State& s, void*) noexcept {
+    State* const prev = t_current;
+    t_current = &s;
+    CpuContext cpu{};
+    cpu.gpr[3] = s.gpr[3];
+    try {
+        OSLockMutex_HLE(&cpu);
+    } catch (const std::exception& e) {
+        Fatal(std::string("OSLockMutex_HLE threw: ") + e.what());
+    } catch (...) {
+        Fatal("OSLockMutex_HLE threw");
+    }
+    s.gpr[3] = cpu.gpr[3];
+    t_current = prev;
+    return poyopc::HookResult::Return;
+}
+poyopc::HookResult FastUnlockMutex(State& s, void*) noexcept {
+    State* const prev = t_current;
+    t_current = &s;
+    CpuContext cpu{};
+    cpu.gpr[3] = s.gpr[3];
+    try {
+        OSUnlockMutex_HLE(&cpu);
+    } catch (const std::exception& e) {
+        Fatal(std::string("OSUnlockMutex_HLE threw: ") + e.what());
+    } catch (...) {
+        Fatal("OSUnlockMutex_HLE threw");
+    }
+    s.gpr[3] = cpu.gpr[3];
+    t_current = prev;
+    return poyopc::HookResult::Return;
+}
+
+// Fast leaf hook for pure typed C HLE functions (GX state/draw/DL, DC cache ops, OSGetTime): copies only volatile
+// argument registers (r1 for >8 stack args, r3..r10, f1..f8) and writes back r3:r4 / f1. Never touches
+// GetPersistentCpuContext(), CR/XER/GQR/SPRs or non-volatile registers.
+poyopc::HookResult FastLeafTypedHook(State& s, void* user) noexcept {
+    const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
+    CpuContext cpu;
+    cpu.gpr[1] = s.gpr[1];
+    std::memcpy(&cpu.gpr[3], &s.gpr[3], 8 * sizeof(uint32_t));
+    for (int i = 1; i <= 8; ++i) cpu.fpr[i].raw = s.fpr[i].ps0;
+    try {
+        info->rawCpuInvoker(&cpu);
+    } catch (const std::exception& e) {
+        Fatal(std::string("native ") + info->name + " threw: " + e.what());
+    } catch (...) {
+        Fatal(std::string("native ") + info->name + " threw");
+    }
+    s.gpr[3] = cpu.gpr[3];
+    s.gpr[4] = cpu.gpr[4];
+    if (s.fpr[1].ps0 != cpu.fpr[1].raw) s.fpr[1].ps0 = cpu.fpr[1].raw;
+    return poyopc::HookResult::Return;
+}
+
+poyopc::HookResult GeckoHandlerHook(State& s, void*) noexcept {
+    if (t_bypass == 0x800018A8u) {
+        t_bypass = 0;
+        return poyopc::HookResult::RunOriginal;
+    }
+    try {
+        HookScope scope(s);
+        BrawlGecko_CodeHandler(&GetPersistentCpuContext());
+    } catch (const std::exception& e) {
+        Fatal(std::string("BrawlGecko_CodeHandler threw: ") + e.what());
+    } catch (...) {
+        Fatal("BrawlGecko_CodeHandler threw");
+    }
+    g_codeGuardGen.fetch_add(1, std::memory_order_acq_rel);
+    RefreshCodeGuardsNow();
+    return poyopc::HookResult::Return;
+}
+
+poyopc::HookResult G3dNativeHook(State& s, void* user) noexcept {
+    if (t_bypass == 0x801A64B0u) {
+        t_bypass = 0;
+        return poyopc::HookResult::RunOriginal;
+    }
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    EnsureCodeGuardsFresh();
+    if ((guard && guard->intact.load(std::memory_order_acquire) == 0) || g_mkwNativeHook[0] == nullptr)
+        return poyopc::HookResult::RunOriginal;
+    try {
+        HookScope scope(s);
+        if (g_mkwNativeHook[0](&GetPersistentCpuContext())) return poyopc::HookResult::Return;
+    } catch (const std::exception& e) {
+        Fatal(std::string("DrawResMdlDirectlyHook threw: ") + e.what());
+    } catch (...) {
+        Fatal("DrawResMdlDirectlyHook threw");
+    }
+    return poyopc::HookResult::RunOriginal;
+}
+
+// Syringe/PPOnline (local_aspect.cpp) wraps 0x801A64B0, runs the displaced `stwu r1, -0x50(r1)` in its trampoline,
+// and jumps to 0x801A64B4. Hooking 0x801A64B4 (guarded against patches in 0x801A64B4..end) preserves PPOnline's
+// projection hook while still running DrawResMdlDirectlyHook natively.
+poyopc::HookResult G3dNativeAfterPrologueHook(State& s, void* user) noexcept {
+    if (t_bypass == 0x801A64B4u) {
+        t_bypass = 0;
+        return poyopc::HookResult::RunOriginal;
+    }
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    EnsureCodeGuardsFresh();
+    if ((guard && guard->intact.load(std::memory_order_acquire) == 0) || g_mkwNativeHook[0] == nullptr)
+        return poyopc::HookResult::RunOriginal;
+    const uint32_t spAfterStwu = s.gpr[1];
+    s.gpr[1] = spAfterStwu + 0x50u;
+    bool handled = false;
+    try {
+        HookScope scope(s);
+        handled = g_mkwNativeHook[0](&GetPersistentCpuContext());
+    } catch (const std::exception& e) {
+        Fatal(std::string("DrawResMdlDirectlyHook threw: ") + e.what());
+    } catch (...) {
+        Fatal("DrawResMdlDirectlyHook threw");
+    }
+    if (handled) return poyopc::HookResult::Return;
+    s.gpr[1] = spAfterStwu;
+    return poyopc::HookResult::RunOriginal;
+}
+
+struct BodyHookBinding {
+    uint32_t address = 0;
+    const CodeGuard* guard = nullptr;
+    void (*fn)(CpuContext*) = nullptr;
+    bool (*tryFn)(CpuContext*) = nullptr;
+    bool returnsR3 = false;
+    bool returnsF1 = false;
+    bool returnsCr0 = false;
+};
+std::vector<std::unique_ptr<BodyHookBinding>> g_bodyBindings;
+
+poyopc::HookResult GuardedNativeBodyHook(State& s, void* user) noexcept {
+    const auto* b = static_cast<const BodyHookBinding*>(user);
+    if (t_bypass == b->address) {
+        t_bypass = 0;
+        return poyopc::HookResult::RunOriginal;
+    }
+    EnsureCodeGuardsFresh();
+    if (b->guard && b->guard->intact.load(std::memory_order_acquire) == 0) return poyopc::HookResult::RunOriginal;
+    try {
+        HookScope scope(s);
+        b->fn(&GetPersistentCpuContext());
+    } catch (const std::exception& e) {
+        Fatal(std::string("native body threw: ") + e.what());
+    } catch (...) {
+        Fatal("native body threw");
+    }
+    return poyopc::HookResult::Return;
+}
+
+// Direct State-only leaf hooks for the hottest pure math bodies (no CpuContext on stack, no TLS t_bypass check).
+poyopc::HookResult DirectMtxCopyHook(State& s, void* user) noexcept {
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    if (guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]] return poyopc::HookResult::RunOriginal;
+    return BrawlMtx_PoyoPSMTXCopy(s.gpr[3], s.gpr[4], s.gqr[0]) ? poyopc::HookResult::Return
+                                                                : poyopc::HookResult::RunOriginal;
+}
+poyopc::HookResult DirectMtxConcatHook(State& s, void* user) noexcept {
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    if (guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]] return poyopc::HookResult::RunOriginal;
+    return BrawlMtx_PoyoPSMTXConcat(s.gpr[3], s.gpr[4], s.gpr[5], s.gqr[0]) ? poyopc::HookResult::Return
+                                                                            : poyopc::HookResult::RunOriginal;
+}
+poyopc::HookResult DirectMtxConcatArrayHook(State& s, void* user) noexcept {
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    if (guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]] return poyopc::HookResult::RunOriginal;
+    return BrawlMtx_PoyoPSMTXConcatArray(s.gpr[3], s.gpr[4], s.gpr[5], s.gpr[6], s.gpr[13], s.gqr[0])
+               ? poyopc::HookResult::Return
+               : poyopc::HookResult::RunOriginal;
+}
+poyopc::HookResult DirectMtxInverseHook(State& s, void* user) noexcept {
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    if (guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]] return poyopc::HookResult::RunOriginal;
+    uint32_t r3 = 0;
+    if (!BrawlMtx_PoyoPSMTXInverse(s.gpr[3], s.gpr[4], s.gqr[0], &r3)) return poyopc::HookResult::RunOriginal;
+    s.gpr[3] = r3;
+    return poyopc::HookResult::Return;
+}
+
+poyopc::HookResult DirectKeyFVS32Hook(State& s, void* user) noexcept {
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    if (guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]] return poyopc::HookResult::RunOriginal;
+    SyncHostNiMirror(s.fpscr);
+    double outF1 = 0.0;
+    double frame;
+    std::memcpy(&frame, &s.fpr[1].ps0, sizeof frame);
+    if (!G3dCalc_PoyoKeyFVS32(s.gpr[2], s.gpr[3], frame, s.gqr, &outF1)) return poyopc::HookResult::RunOriginal;
+    uint64_t bits;
+    std::memcpy(&bits, &outF1, sizeof bits);
+    s.fpr[1].ps0 = s.fpr[1].ps1 = bits;
+    return poyopc::HookResult::Return;
+}
+poyopc::HookResult DirectKeyFVS48Hook(State& s, void* user) noexcept {
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    if (guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]] return poyopc::HookResult::RunOriginal;
+    SyncHostNiMirror(s.fpscr);
+    double outF1 = 0.0;
+    double frame;
+    std::memcpy(&frame, &s.fpr[1].ps0, sizeof frame);
+    if (!G3dCalc_PoyoKeyFVS48(s.gpr[2], s.gpr[3], frame, s.gqr, &outF1)) return poyopc::HookResult::RunOriginal;
+    uint64_t bits;
+    std::memcpy(&bits, &outF1, sizeof bits);
+    s.fpr[1].ps0 = s.fpr[1].ps1 = bits;
+    return poyopc::HookResult::Return;
+}
+
+poyopc::HookResult LeafG3dHook(State& s, void* user) noexcept {
+    const auto* b = static_cast<const BodyHookBinding*>(user);
+    if (t_bypass == b->address) {
+        t_bypass = 0;
+        return poyopc::HookResult::RunOriginal;
+    }
+    EnsureCodeGuardsFresh();
+    if (b->guard && b->guard->intact.load(std::memory_order_acquire) == 0) return poyopc::HookResult::RunOriginal;
+    SyncHostNiMirror(s.fpscr);
+    CpuContext cpu;
+    cpu.gpr[1] = s.gpr[1];
+    cpu.gpr[2] = s.gpr[2];
+    cpu.gpr[3] = s.gpr[3];
+    cpu.gpr[4] = s.gpr[4];
+    cpu.gpr[5] = s.gpr[5];
+    cpu.gpr[6] = s.gpr[6];
+    std::memcpy(&cpu.gpr[27], &s.gpr[27], 5 * sizeof(uint32_t));
+    cpu.lr = s.lr;
+    cpu.xer = poyopc::GetXer(s);
+    cpu.gqr[0] = s.gqr[0];
+    if (!b->tryFn(&cpu)) return poyopc::HookResult::RunOriginal;
+    s.gpr[3] = cpu.gpr[3];
+    s.gpr[4] = cpu.gpr[4];
+    if (b->returnsCr0) {
+        s.gpr[0] = cpu.gpr[0];
+        s.gpr[5] = cpu.gpr[5];
+        s.gpr[6] = cpu.gpr[6];
+        s.cr[0] = poyopc::isa::CrvFromNibble(PpcCrvNibble(cpu.crv[0]));
+        poyopc::SetXer(s, cpu.xer);
+    }
+    return poyopc::HookResult::Return;
+}
+
+poyopc::HookResult LeafGameMathHook(State& s, void* user) noexcept {
+    const auto* b = static_cast<const BodyHookBinding*>(user);
+    if (b->guard && b->guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]]
+        return poyopc::HookResult::RunOriginal;
+    SyncHostNiMirror(s.fpscr);
+    CpuContext cpu;
+    cpu.gpr[1] = s.gpr[1];
+    cpu.gpr[2] = s.gpr[2];
+    cpu.gpr[3] = s.gpr[3];
+    cpu.gpr[4] = s.gpr[4];
+    cpu.gpr[5] = s.gpr[5];
+    cpu.fpr[1].raw = s.fpr[1].ps0;
+    cpu.fpr[2].raw = s.fpr[2].ps0;
+    cpu.fpscr = s.fpscr;
+    cpu.xer = poyopc::GetXer(s);
+    cpu.gqr[0] = s.gqr[0];
+    if (!b->tryFn(&cpu)) return poyopc::HookResult::RunOriginal;
+    if (b->returnsR3) s.gpr[3] = cpu.gpr[3];
+    if (b->returnsF1) s.fpr[1].ps0 = cpu.fpr[1].raw;
+    if (b->returnsCr0) {
+        s.cr[0] = poyopc::isa::CrvFromNibble(PpcCrvNibble(cpu.crv[0]));
+        poyopc::SetXer(s, cpu.xer);
+    }
+    return poyopc::HookResult::Return;
+}
+
+poyopc::HookResult LeafAxfxJoinHook(State&, void*) noexcept {
+    AxfxAsync::EffectsChanged();
+    return poyopc::HookResult::RunOriginal;
+}
+
+bool IsPureLeafTypedNative(const TranslatedFunctionInfo* info) {
+    const uint32_t a = info->address;
+    // Excluded GX functions that can call guest callbacks, wake threads, or initialize GX/PE.
+    if (a == 0x801F0D2Cu || a == 0x801F0A30u || a == 0x801ED908u || a == 0x801F0DACu) return false;
+    // Pure GX state / draw / display-list HLE functions.
+    if (std::strncmp(info->name, "GX__", 4) == 0 || std::strncmp(info->name, "__GX__", 6) == 0) return true;
+    // Pure cache-maintenance and time helpers.
+    if (a == 0x801D76BCu || a == 0x801D76E8u || a == 0x801D7718u || a == 0x801D7748u || a == 0x801E1B34u) return true;
+    return false;
+}
+
+poyopc::HookResult NativeHook(State& s, void* user) noexcept {
+    const auto* bind = static_cast<const NativeHookBinding*>(user);
+    const TranslatedFunctionInfo* info = bind->info;
+    if (bind->counter) {
+        ++(*bind->counter);
+        const uint64_t n = HookStats::Instance().total.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & 0xFFFFFu) == 0) HookStats::Dump();
+    }
+    if (t_bypass != 0 && t_bypass == info->address) {
+        t_bypass = 0;
+        return poyopc::HookResult::RunOriginal;
+    }
+    static const uint32_t trace = EnvU32("BRAWL_POYO_TRACE_HOOKS", 0);
+    static std::atomic<uint32_t> traced{0};
+    if (trace != 0 && traced.fetch_add(1, std::memory_order_relaxed) < trace)
+        std::fprintf(stderr, "[poyopc] native %s (0x%08X) lr 0x%08X r1 0x%08X r3 0x%08X state %p\n", info->name,
+                     info->address, s.lr, s.gpr[1], s.gpr[3], static_cast<void*>(&s));
+    const uint32_t lrBefore = s.lr;
+    try {
+        HookScope scope(s);
+        CpuContext* const cpu = &GetPersistentCpuContext();
+        TryDispatchResolvedCpuTarget(info, cpu);
+    } catch (const std::exception& e) {
+        char text[512];
+        std::snprintf(text, sizeof text, "native %s (0x%08X) threw: %s", info->name, info->address, e.what());
+        Fatal(text);
+    } catch (...) {
+        Fatal(std::string("native ") + info->name + " threw");
+    }
+    if (trace != 0 && s.lr != lrBefore)
+        std::fprintf(stderr, "[poyopc] native %s returned with lr 0x%08X (called with 0x%08X) state %p\n", info->name,
+                     s.lr, lrBefore, static_cast<void*>(&s));
+    return poyopc::HookResult::Return;
+}
+
+// The main loop's mid-function hooks (ppc_interpreter.cpp RunLoop, where the interpreter runs them for the
+// translation): the rollback loop's top and end, the core's frame end, its pacing writes, its sound hooks. Each
+// thread's depth of loop passes (only the game thread runs them).
+thread_local unsigned t_loopDepth = 0;
+
+// One pass of the loop body (0x800171B4 to the loop end hook, which leaves the activation) on the hook's State.
+void LoopPass(CpuContext* ctx) {
+    State& s = *Current();
+    FromContext(*ctx, s, false);
+    ++t_loopDepth;
+    const poyopc::RunResult r = Drive(s, 0x800171B4u, false);
+    --t_loopDepth;
+    if (r.kind != poyopc::ExitKind::HookExit) GuestExitFatal(s, 0x800171B4u, r.kind);
+    ToContext(s, *ctx);
+}
+
+poyopc::HookResult LoopHook(State& s, void* user) noexcept {
+    const uint32_t pc = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(user));
+    const LoopFlags& flags = Flags();
+    try {
+        switch (pc) {
+        case 0x80949BC0u:
+            {
+                HookScope scope(s);
+                BrawlOnline::Stage();
+            }
+            return poyopc::HookResult::RunOriginal;
+        case 0x809435F0u:
+            {
+                HookScope scope(s);
+                BrawlRollback::SeedCrossplayStage();
+            }
+            return poyopc::HookResult::RunOriginal;
+        case 0x800171B4u:
+            if (!flags.rollbackEnabled || t_loopDepth != 0) return poyopc::HookResult::RunOriginal;
+            {
+                HookScope scope(s);
+                BrawlRollback::RunLoop(&GetPersistentCpuContext(), &LoopPass);
+            }
+            s.pc = 0x800171B4u;  // the loop top again: the next frame (the interpreter's `continue`)
+            return poyopc::HookResult::ContinueAt;
+        case 0x80017504u:
+            if (!flags.coreEnabled || t_loopDepth == 0) return poyopc::HookResult::RunOriginal;
+            {
+                bool done = false;
+                {
+                    HookScope scope(s);
+                    done = BrawlOnlineCore::FrameEnd(&GetPersistentCpuContext());
+                }
+                if (!done) return poyopc::HookResult::RunOriginal;
+                s.pc = 0x80017508u;
+                return poyopc::HookResult::ContinueAt;
+            }
+        case 0x80017508u:
+            if (t_loopDepth == 0) return poyopc::HookResult::RunOriginal;
+            if (flags.coreEnabled) {
+                HookScope scope(s);
+                BrawlOnlineCore::LoopEnd(&GetPersistentCpuContext());
+            }
+            return poyopc::HookResult::Exit;  // the pass is done (LoopPass)
+        case 0x800172D0u:
+            if (t_loopDepth != 0 && BrawlRollback::DrivesLoop()) s.gpr[20] = 1;
+            return poyopc::HookResult::RunOriginal;
+        case 0x8001730Cu:
+            if (t_loopDepth != 0 && BrawlRollback::DrivesLoop()) {
+                s.gpr[20] = 1;
+                Memory::Write32(s.gpr[23] + 0xFC, Memory::Read16(s.gpr[23] + 0xF8));
+            }
+            return poyopc::HookResult::RunOriginal;
+        case 0x801C9AACu:
+        case 0x801C9B54u:
+        case 0x801C9BFCu:
+        case 0x801C9C70u:
+        case 0x801BC684u: {
+            if (!flags.coreEnabled) return poyopc::HookResult::RunOriginal;
+            uint32_t to = pc;
+            {
+                HookScope scope(s);
+                to = BrawlOnlineCore::SoundHook(&GetPersistentCpuContext(), pc);
+            }
+            if (to == pc) return poyopc::HookResult::RunOriginal;
+            s.pc = to;  // a pc in the function, or BasicSound::Stop's return address (its caller)
+            return poyopc::HookResult::ContinueAt;
+        }
+        default:
+            return poyopc::HookResult::RunOriginal;
+        }
+    } catch (const std::exception& e) {
+        char text[256];
+        std::snprintf(text, sizeof text, "main-loop hook at 0x%08X threw: %s", pc, e.what());
+        Fatal(text);
+    }
+}
+
+void PrecompileLinkedModule(uint32_t header) {
+    if (EnvU32("BRAWL_POYO_PRECOMPILE", 1) == 0) return;
+    poyopc::loader::RelModule rel;
+    std::string error;
+    if (!poyopc::loader::ReadLinkedRel(*g_memory, header, rel, &error)) {
+        RT_LOGF(RT_TAG_OS, "[poyopc] ReadLinkedRel(0x%08X) failed: %s\n", header, error.c_str());
+        return;
+    }
+    const std::vector<uint32_t> entries = poyopc::loader::RelFunctionEntries(*g_memory, rel);
+    if (!entries.empty()) {
+        g_engine->Precompile(entries.data(), entries.size());
+    }
+    RT_LOGF(RT_TAG_OS, "[poyopc] REL module %u linked in place at 0x%08X: %zu function entries queued\n",
+            rel.id, header, entries.size());
+}
+
+// Calls the main loop body makes that the interpreter wraps (ppc_interpreter.cpp Call): the pad thread's update
+// (0x80029438: then BrawlRollback::AnchorPads), plus OSLink/OSLinkFixed (0x801DDC44/0x801DDC4C) so the game's own
+// linker links .rel modules in place and we apply known mod fixes and queue AOT compilation for the module.
+// The hook runs the original function in a nested call (the hook fires again there and lets it through) and acts
+// after it returns.
+thread_local uint32_t t_wrapping = 0;
+poyopc::HookResult WrapHook(State& s, void* user) noexcept {
+    const uint32_t pc = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(user));
+    if (t_wrapping == pc) return poyopc::HookResult::RunOriginal;
+    const uint32_t lr = s.lr;
+    const uint32_t arg3 = s.gpr[3];
+    const uint32_t outer = t_wrapping;
+    t_wrapping = pc;
+    const poyopc::RunResult r = Drive(s, pc, true);
+    t_wrapping = outer;
+    if (r.kind != poyopc::ExitKind::Returned) GuestExitFatal(s, pc, r.kind);
+    s.lr = lr;
+    try {
+        if (pc == 0x80029438u) {
+            HookScope scope(s);
+            BrawlRollback::AnchorPads();
+        } else if ((pc == 0x801DDC44u || pc == 0x801DDC4Cu) && s.gpr[3] != 0) {
+            BrawlModulesFixKnownModBugs(arg3);
+            PrecompileLinkedModule(arg3);
+        }
+    } catch (const std::exception& e) {
+        Fatal(std::string("wrap hook threw: ") + e.what());
+    }
+    return poyopc::HookResult::Return;
+}
+
+// ---- memory
+// The write-gather pipe (EngineOptions::gatherPipeAddress, BRAWL_POYO_PIPE=0 turns it off): PoyoPC hands every run of
+// pipe stores over at once, at the pipe's own address; the FIFO parser takes any run as the bytes one by one.
+constexpr uint32_t kGatherPipe = 0xCC008000u;
+bool g_pipe = false;
+
+void MmioStore(void*, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept {
+    if (g_pipe && address == kGatherPipe) {
+        try {
+            GX_HLE_FIFO_WriteBurst(bytes, size);
+        } catch (const std::exception& e) {
+            Fatal(std::string("GX FIFO write threw: ") + e.what());
+        }
+        return;
+    }
+    if (MemoryInline::IsGpuFifoAddress(address)) {
+        try {
+            switch (size) {
+            case 1: GX_HLE_FIFO_Write8(bytes[0]); return;
+            case 2: GX_HLE_FIFO_Write16(static_cast<uint16_t>(bytes[0] << 8 | bytes[1])); return;
+            case 4:
+                GX_HLE_FIFO_Write32(uint32_t{bytes[0]} << 24 | uint32_t{bytes[1]} << 16 | uint32_t{bytes[2]} << 8 |
+                                    bytes[3]);
+                return;
+            default: GX_HLE_FIFO_WriteBurst(bytes, size); return;
+            }
+        } catch (const std::exception& e) {
+            Fatal(std::string("GX FIFO write threw: ") + e.what());
+        }
+    }
+    // Every device but the gather pipe is an HLE function: a store anywhere else in the window is a guest bug or a
+    // missing hook. Dropped, reported once per 4 KiB page.
+    static std::mutex mutex;
+    static std::vector<uint32_t> reported;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (std::find(reported.begin(), reported.end(), address >> 12) == reported.end() && reported.size() < 64) {
+        reported.push_back(address >> 12);
+        RT_LOGF(RT_TAG_MEMORY, "[poyopc] MMIO store of %u byte(s) at 0x%08X dropped (no device model)\n", size, address);
+    }
+}
+
+// mftb / mftbu (the engine does not say which): the deterministic clock's guest read, which steps it, as the
+// runtime's PPC_Mftb does; the steady clock outside deterministic mode.
+uint64_t Timebase(void*) noexcept {
+    return DetClock::Enabled() ? DetClock::ReadForGuest() : (uint64_t{PPC_Mftbu()} << 32 | PPC_Mftb());
+}
+
+std::vector<uint8_t> ReadFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {});
+}
+
+}  // namespace
+
+void Initialize() {
+    if (g_engine) return;
+    poyopc::EngineOptions options;
+    options.jit = EnvU32("BRAWL_POYO_JIT", 1) != 0;
+    options.compileThreads = EnvU32("BRAWL_POYO_COMPILE_THREADS", 0);
+    g_pipe = EnvU32("BRAWL_POYO_PIPE", 1) != 0;
+    options.gatherPipeAddress = g_pipe ? kGatherPipe : 0;
+    if (EnvU32("BRAWL_POYO_DISK_CACHE", 1) != 0) {
+        std::error_code error;
+        const auto dir = RuntimeConfigFile::ApplicationDataDirectory() / "Cache" / "poyopc";
+        std::filesystem::create_directories(dir, error);
+        if (!error) options.diskCacheDir = RuntimeConfigFile::PathToUtf8(dir);
+    }
+    std::string error;
+    g_engine = poyopc::Engine::Create(options, &error);
+    if (!g_engine) Fatal("could not create the engine: " + error);
+    g_memory = &g_engine->memory();
+    g_engine->SetStoreHandler(&MmioStore, nullptr);
+    g_engine->SetTimebase(&Timebase, nullptr);
+    // PoyoPC manages code invalidation directly (no interpreter block cache): keep rollback mark saves/restores from
+    // bumping markEpoch on every frame, which otherwise forces GeckoPlan::Classify + sort on every rollback update.
+    BrawlDirtyMemory::consumingMarks = [](uint32_t) {};
+    BrawlDirtyMemory::restoredMarks = [](uint32_t) {};
+    RT_LOGF(RT_TAG_RUNTIME, "[poyopc] engine up: %s, disk cache %s\n", options.jit ? "native code" : "IR interpreter",
+            options.diskCacheDir.empty() ? "off" : options.diskCacheDir.c_str());
+}
+
+bool Initialized() { return g_engine != nullptr; }
+
+uint8_t* Base() {
+    if (!g_engine) Initialize();
+    return g_memory->base();
+}
+
+uint32_t LoadBootImage() {
+    const auto dolPath = RuntimeConfigFile::ResolvedDvdRoot() / "sys" / "main.dol";
+    const std::vector<uint8_t> dol = ReadFile(dolPath);
+    poyopc::loader::DolImage image;
+    std::string error;
+    if (dol.empty() || !poyopc::loader::ParseDol(dol.data(), dol.size(), image, &error))
+        Fatal("could not read " + RuntimeConfigFile::PathToUtf8(dolPath) + (error.empty() ? "" : ": " + error));
+    poyopc::loader::LoadDol(*g_engine, dol.data(), image);
+    BrawlDirtyMemory::Mark(0x80000000u, 0x01800000u);  // whatever rollback later compares, the image is new
+    std::vector<uint32_t> entries = poyopc::loader::DolFunctionEntries(*g_memory, image);
+
+    // Snapshot pristine main.dol text sections + sorted function entries for NativeCodeIntact() guards.
+    g_pristineText.clear();
+    g_textMin = UINT32_MAX;
+    g_textMax = 0;
+    for (const auto& sec : image.sections) {
+        if (!sec.text || sec.size == 0) continue;
+        PristineSection ps;
+        ps.address = sec.address;
+        ps.size = sec.size;
+        ps.bytes.assign(dol.data() + sec.fileOffset, dol.data() + sec.fileOffset + sec.size);
+        g_textMin = std::min(g_textMin, sec.address);
+        g_textMax = std::max(g_textMax, sec.address + sec.size);
+        g_pristineText.push_back(std::move(ps));
+    }
+    g_dolEntries = entries;
+    std::sort(g_dolEntries.begin(), g_dolEntries.end());
+    g_dolEntries.erase(std::unique(g_dolEntries.begin(), g_dolEntries.end()), g_dolEntries.end());
+
+    // The Gecko code handler Project+'s loader installs (projects/brawl/gecko/README.md), always present as the
+    // translation had it: its entry is 0x800018A8.
+    const auto exeDir = RuntimeConfigFile::ExecutableDirectory();
+    const auto handlerPath = (exeDir ? *exeDir : std::filesystem::path()) / "Sys" / "Gecko" / "codehandler.bin";
+    const std::vector<uint8_t> handler = ReadFile(handlerPath);
+    if (handler.empty() || handler.size() > 0x2000)
+        Fatal("could not read the Gecko code handler " + RuntimeConfigFile::PathToUtf8(handlerPath));
+    g_engine->Write(0x80001800u, handler.data(), static_cast<uint32_t>(handler.size()));
+    entries.push_back(0x800018A8u);
+
+    if (EnvU32("BRAWL_POYO_PRECOMPILE", 1) != 0) g_engine->Precompile(entries.data(), entries.size());
+    RT_LOGF(RT_TAG_RUNTIME, "[poyopc] main.dol: %zu sections, entry 0x%08X, %zu function entries queued\n",
+            image.sections.size(), image.entry, entries.size());
+    return image.entry;
+}
+
+void InstallHooks() {
+    // The game links its own modules (OSLink/OSLinkFixed as on the console): the translation's pre-linked homes
+    // (hle/brawl_modules.cpp) do not exist here. PPCSync (0x801D50A0) is a 2-word `sync; blr` leaf that PoyoPC
+    // inlines directly into callers when left unhooked.
+    static constexpr uint32_t kGuestOwned[] = {0x801DDC44u, 0x801DDC4Cu, 0x801D50A0u};
+    size_t natives = 0;
+    auto& hstats = HookStats::Instance();
+    g_nativeBindings.clear();
+    hstats.entries.reserve(400);
+    for (const TranslatedFunctionInfo* info : TranslatedFunctionRegistry::PublishedWinners()) {
+        if (info->kind != FunctionKind::Native || info->rawCpuInvoker == nullptr) continue;
+        if (std::find(std::begin(kGuestOwned), std::end(kGuestOwned), info->address) != std::end(kGuestOwned)) continue;
+        if (info->address == 0x801DCF10u) {
+            g_engine->SetLeafHook(info->address, &FastDisableInterrupts, nullptr);
+            ++natives;
+            continue;
+        }
+        if (info->address == 0x801DCF24u) {
+            g_engine->SetLeafHook(info->address, &FastEnableInterrupts, nullptr);
+            ++natives;
+            continue;
+        }
+        if (info->address == 0x801DCF38u) {
+            g_engine->SetLeafHook(info->address, &FastRestoreInterrupts, nullptr);
+            ++natives;
+            continue;
+        }
+        if (info->address == 0x801DEBB4u) {
+            g_engine->SetLeafHook(0x801DEBB4u, &FastLeafLockMutex, nullptr);
+            g_engine->SetHook(0x801DEBB8u, &FastLockMutex, nullptr);
+            ++natives;
+            continue;
+        }
+        if (info->address == 0x801DEC90u) {
+            g_engine->SetLeafHook(0x801DEC90u, &FastLeafUnlockMutex, nullptr);
+            g_engine->SetHook(0x801DEC94u, &FastUnlockMutex, nullptr);
+            ++natives;
+            continue;
+        }
+        if (IsPureLeafTypedNative(info)) {
+            g_engine->SetLeafHook(info->address, &FastLeafTypedHook, const_cast<TranslatedFunctionInfo*>(info));
+            ++natives;
+            continue;
+        }
+        auto bind = std::make_unique<NativeHookBinding>();
+        bind->info = info;
+        if (hstats.enabled) {
+            hstats.entries.push_back({info, 0});
+            bind->counter = &hstats.entries.back().calls;
+        }
+        void* userPtr = bind.get();
+        g_nativeBindings.push_back(std::move(bind));
+        g_engine->SetHook(info->address, &NativeHook, userPtr);
+        ++natives;
+    }
+    static constexpr uint32_t kLoopPcs[] = {0x80949BC0u, 0x809435F0u, 0x800171B4u, 0x80017508u, 0x800172D0u,
+                                            0x8001730Cu, 0x80017504u, 0x801C9AACu, 0x801C9B54u, 0x801C9BFCu,
+                                            0x801C9C70u, 0x801BC684u};
+    for (const uint32_t pc : kLoopPcs) {
+        g_engine->SetHook(pc, &LoopHook, reinterpret_cast<void*>(static_cast<uintptr_t>(pc)));
+    }
+    static constexpr uint32_t kWrapPcs[] = {0x80029438u, 0x801DDC44u, 0x801DDC4Cu};
+    for (const uint32_t pc : kWrapPcs) {
+        g_engine->SetHook(pc, &WrapHook, reinterpret_cast<void*>(static_cast<uintptr_t>(pc)));
+    }
+    size_t bodyHooks = 0;
+    g_bodyBindings.clear();
+    g_codeGuards.clear();
+    g_mtxBodiesOn = false;
+    g_g3dCalcBodiesOn = false;
+    g_gameNativeBodiesOn = false;
+    g_axfxAsyncOn = false;
+    if (EnvU32("BRAWL_POYO_NATIVE_BODIES", 1) != 0) {
+        // Register guards for inlined callees checked by g3d_calc.cpp (CalleeUnpatched) and C++ direct wrappers.
+        for (const uint32_t addr :
+             {0x8018EDF8u, 0x80162798u, 0x801EC184u, 0x801EC158u, 0x8019DFACu, 0x8015D8BCu, 0x801D7AE4u}) {
+            RegisterCodeGuard(addr);
+        }
+        const bool hookSmall = EnvU32("BRAWL_POYO_HOOK_SMALL", 1) != 0;
+        auto addBody = [&](uint32_t addr, void (*fn)(CpuContext*)) {
+            auto b = std::make_unique<BodyHookBinding>();
+            b->address = addr;
+            b->guard = RegisterCodeGuard(addr);
+            b->fn = fn;
+            void* ptr = b.get();
+            g_bodyBindings.push_back(std::move(b));
+            g_engine->SetHook(addr, &GuardedNativeBodyHook, ptr);
+            ++bodyHooks;
+        };
+        auto addLeaf = [&](uint32_t addr, poyopc::HookFn hookFn, bool (*tryFn)(CpuContext*), bool r3 = false,
+                           bool f1 = false, bool cr0 = false) {
+            auto b = std::make_unique<BodyHookBinding>();
+            b->address = addr;
+            b->guard = RegisterCodeGuard(addr);
+            b->tryFn = tryFn;
+            b->returnsR3 = r3;
+            b->returnsF1 = f1;
+            b->returnsCr0 = cr0;
+            void* ptr = b.get();
+            g_bodyBindings.push_back(std::move(b));
+            g_engine->SetLeafHook(addr, hookFn, ptr);
+            ++bodyHooks;
+        };
+        if (EnvU32("BRAWL_POYO_GECKO_NATIVE", 1) != 0) {
+            g_engine->SetHook(0x800018A8u, &GeckoHandlerHook, nullptr);
+            ++bodyHooks;
+        }
+        if (EnvU32("BRAWL_POYO_G3D_NATIVE", 1) != 0) {
+            g_engine->SetHook(0x801A64B0u, &G3dNativeHook, RegisterCodeGuard(0x801A64B0u));
+            g_engine->SetHook(0x801A64B4u, &G3dNativeAfterPrologueHook, RegisterCodeGuard(0x801A64B4u));
+            bodyHooks += 2;
+        }
+        if (EnvU32("BRAWL_POYO_MTX_NATIVE", 1) != 0) {
+            g_mtxBodiesOn = true;
+            if (hookSmall) {
+                g_engine->SetLeafHook(0x801EC184u, &DirectMtxCopyHook, RegisterCodeGuard(0x801EC184u));
+                ++bodyHooks;
+            }
+            g_engine->SetLeafHook(0x801EC1B8u, &DirectMtxConcatHook, RegisterCodeGuard(0x801EC1B8u));
+            g_engine->SetLeafHook(0x801EC284u, &DirectMtxConcatArrayHook, RegisterCodeGuard(0x801EC284u));
+            g_engine->SetLeafHook(0x801EC41Cu, &DirectMtxInverseHook, RegisterCodeGuard(0x801EC41Cu));
+            bodyHooks += 3;
+        }
+        if (EnvU32("BRAWL_POYO_G3D_CALC", 1) != 0) {
+            g_g3dCalcBodiesOn = true;
+            addBody(0x801A5414u, &G3dCalc_CalcSkinning);
+            addBody(0x801A3D68u, &G3dCalc_CalcViewLC);
+            if (hookSmall) addBody(0x801A7DBCu, &G3dCalc_CameraMtx);
+            g_engine->SetLeafHook(0x801943DCu, &DirectKeyFVS32Hook, RegisterCodeGuard(0x801943DCu));
+            g_engine->SetLeafHook(0x8019426Cu, &DirectKeyFVS48Hook, RegisterCodeGuard(0x8019426Cu));
+            bodyHooks += 2;
+            if (hookSmall) addLeaf(0x80162C04u, &LeafG3dHook, &G3dCalc_TryMtx44Copy);
+            addLeaf(0x801B6708u, &LeafG3dHook, &G3dCalc_TryLightSettingCopy);
+            if (hookSmall) addLeaf(0x80004338u, &LeafG3dHook, &G3dCalc_TryMemcpy, false, false, /*cr0=*/true);
+            if (hookSmall) addLeaf(0x801A7FC8u, &LeafG3dHook, &G3dCalc_TryEnvTexMtx);
+        }
+        if (EnvU32("BRAWL_POYO_GAME_NATIVES", 1) != 0) {
+            g_gameNativeBodiesOn = true;
+            addLeaf(0x80284F2Cu, &LeafGameMathHook, &GameNat_TryQsFromMatrix, /*r3=*/true, false, /*cr0=*/true);
+            addLeaf(0x8028526Cu, &LeafGameMathHook, &GameNat_TryQsSetMul);
+            addLeaf(0x80284DB0u, &LeafGameMathHook, &GameNat_TryQsToMatrix);
+            addLeaf(0x8032EB5Cu, &LeafGameMathHook, &GameNat_TrySyncModelSpace);
+            if (hookSmall) addLeaf(0x80400B48u, &LeafGameMathHook, &GameNat_TryIeeeSqrt, false, /*f1=*/true);
+            addLeaf(0x80284FECu, &LeafGameMathHook, &GameNat_TryQsSetInverse);
+            addLeaf(0x802855F0u, &LeafGameMathHook, &GameNat_TryQsMulInverseMul);
+            addLeaf(0x8003E6DCu, &LeafGameMathHook, &GameNat_TryMtScale);
+        }
+        if (EnvU32("BRAWL_POYO_AXFX_ASYNC", 1) != 0) {
+            g_axfxAsyncOn = true;
+            static constexpr uint32_t kAxfxJoinPcs[] = {
+                0x80202620u, 0x80202684u, 0x802026A8u, 0x80202798u, 0x80202934u, 0x80202A04u, 0x8020365Cu,
+                0x8020385Cu, 0x80203980u, 0x801FFE28u, 0x801FFE8Cu, 0x801FFEF0u, 0x801FF764u,
+            };
+            for (const uint32_t pc : kAxfxJoinPcs) {
+                g_engine->SetLeafHook(pc, &LeafAxfxJoinHook, nullptr);
+                ++bodyHooks;
+            }
+        }
+        g_codeGuardGen.fetch_add(1, std::memory_order_acq_rel);
+        RefreshCodeGuardsNow();
+    }
+    RT_LOGF(RT_TAG_RUNTIME, "[poyopc] %zu natives, %zu native bodies, and %zu main-loop/wrap hooks set\n", natives,
+            bodyHooks, std::size(kLoopPcs) + std::size(kWrapPcs));
+}
+
+void CallGuest(uint32_t target, CpuContext* ctx) {
+    State* s = nullptr;
+    const bool own = ctx != &GetPersistentCpuContext();
+    if (own) {
+        if (t_tempDepth == t_tempStates.size()) t_tempStates.push_back(NewState());
+        s = t_tempStates[t_tempDepth++];
+    } else {
+        s = Current();
+    }
+    FromContext(*ctx, *s, own);
+    const uint32_t lr = ctx->lr;
+    const poyopc::RunResult r = Drive(*s, target, true);
+    if (r.kind != poyopc::ExitKind::Returned) GuestExitFatal(*s, target, r.kind);
+    s->lr = lr;  // as the guest function's blr leaves it: the caller's link register
+    ToContext(*s, *ctx);
+    if (own) --t_tempDepth;
+}
+
+void CallGuestOriginal(uint32_t target, CpuContext* ctx) {
+    const uint32_t outer = t_bypass;
+    t_bypass = target;
+    CallGuest(target, ctx);
+    t_bypass = outer;
+}
+
+void HostWrote(uint32_t address, uint32_t size) {
+    NotePossibleCodePatch(address, size);
+    if (g_engine && size != 0 && g_memory->AnyPolicy(address, size, poyopc::layout::kPolicyCode))
+        g_engine->InvalidateRange(address, size);
+}
+
+void WriteCode(uint32_t address, const void* data, uint32_t size) {
+    g_engine->Write(address, data, size);
+    NotePossibleCodePatch(address, size);
+    BrawlDirtyMemory::Mark(address, size);
+}
+
+bool NativeCodeIntact(uint32_t address) {
+    EnsureCodeGuardsFresh();
+    for (const auto& g : g_codeGuards) {
+        if (g->address == address) return g->intact.load(std::memory_order_acquire) != 0;
+    }
+    return false;
+}
+
+bool NativeBodyEnabled(uint32_t address) {
+    switch (address) {
+    case 0x801EC184u:
+    case 0x801EC1B8u:
+    case 0x801EC284u:
+    case 0x801EC41Cu: return g_mtxBodiesOn;
+    case 0x8015D8BCu: return g_g3dCalcBodiesOn;
+    default: return false;
+    }
+}
+
+void* NewFiberState() { return NewState(); }
+void FreeFiberState(void* state) { delete static_cast<State*>(state); }
+void* CurrentState() { return t_current; }
+void SetCurrentState(void* state) { t_current = static_cast<State*>(state); }
+
+void SaveArchState(void* out) { std::memcpy(out, Current(), kArchStateBytes); }
+void LoadArchState(const void* in) { std::memcpy(static_cast<void*>(Current()), in, kArchStateBytes); }
+
+void LogStats(const char* when) {
+    if (!g_engine) return;
+    const poyopc::CompileStats st = g_engine->GetCompileStats();
+    RT_LOGF(RT_TAG_RUNTIME,
+            "[poyopc] %s: %llu regions compiled (%llu ahead of time), %llu from the disk cache (%llu rejected, %llu "
+            "stored, %llu known), %llu unportable\n",
+            when, (unsigned long long)st.compiled, (unsigned long long)st.precompiled,
+            (unsigned long long)st.diskLoaded, (unsigned long long)st.diskRejected, (unsigned long long)st.diskStored,
+            (unsigned long long)st.diskEntries, (unsigned long long)st.unportable);
+}
+
+}  // namespace PoyoBridge
+
+namespace BrawlDirtyMemory {
+void PoyoCodeWritten(uint32_t canonical, size_t size) {
+    PoyoBridge::HostWrote(canonical, static_cast<uint32_t>(size));
+}
+}  // namespace BrawlDirtyMemory

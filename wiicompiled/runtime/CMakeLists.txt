@@ -100,6 +100,23 @@ if(MKW_LEAN_MEMORY AND MKW_FLAT_MEMORY)
     message(FATAL_ERROR "MKW_LEAN_MEMORY replaces MKW_FLAT_MEMORY: configure with -DMKW_FLAT_MEMORY=OFF")
 endif()
 
+# MKW_POYOPC (src/poyo, poyo_bridge.h): every guest function runs on PoyoPC (a separate PowerPC AOT + JIT engine, read
+# from POYOPC_DIR) instead of the translator's generated C++: nothing is translated, main.dol and the Gecko code handler
+# are loaded from files at start-up, the HLE natives are PoyoPC hooks. x86-64 Linux with lean memory only. It replaces
+# the run-time compiler below (MKW_JIT), the guest code guards and the code variants.
+option(MKW_POYOPC "Run guest code on PoyoPC instead of translated shards" OFF)
+set(POYOPC_DIR "/home/sanji/Documents/Projects/EmissaryRecomp/poyopc" CACHE PATH "The PoyoPC source tree (MKW_POYOPC)")
+if(MKW_POYOPC)
+    if(NOT MKW_LEAN_MEMORY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
+            OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+        message(FATAL_ERROR "MKW_POYOPC needs an x86-64 Linux host with MKW_LEAN_MEMORY=ON")
+    endif()
+    if(NOT EXISTS "${POYOPC_DIR}/include/poyopc/engine.h")
+        message(FATAL_ERROR "MKW_POYOPC: no PoyoPC at POYOPC_DIR=${POYOPC_DIR}")
+    endif()
+    set(MKW_JIT OFF CACHE BOOL "Compile untranslated guest code to host code at run time" FORCE)
+endif()
+
 # MKW_JIT (src/jit, docs/jit-design.md): guest code with no translation (Gecko code, plugins, patched functions) is
 # compiled to host code at run time instead of interpreted. x86-64 on Linux and Windows, with lean memory (the compiled
 # code addresses guest memory through the window base). BRAWL_JIT=0 turns it off at run time, -DMKW_JIT=OFF at build
@@ -180,6 +197,9 @@ if(MKW_FAST_FLOAT)
 endif()
 if(MKW_ACCURATE_NANS)
     list(APPEND MKW_PROJECT_COMPILE_DEFINITIONS MKW_ACCURATE_NANS=1)
+endif()
+if(MKW_POYOPC)
+    list(APPEND MKW_PROJECT_COMPILE_DEFINITIONS MKW_POYOPC=1)
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -450,6 +470,13 @@ else()
     endif()
 endif()
 
+# PoyoPC's libraries (poyo_runtime, poyo_loader and what they pull in), with its own flags and before the project's
+# definitions, like aurora-main.
+if(MKW_POYOPC)
+    set(POYO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${POYOPC_DIR}" "${CMAKE_BINARY_DIR}/poyopc" EXCLUDE_FROM_ALL)
+endif()
+
 # Everything from here down is this project's own code, so this is where the
 # project definitions enter the directory scope. A directory-scoped definition
 # seeds the COMPILE_DEFINITIONS of targets as they are created, which means:
@@ -484,6 +511,10 @@ endif()
 if(NOT MKW_FLAT_MEMORY)
     list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/guest_flat_memory.cpp")
 endif()
+# The PoyoPC bridge (src/poyo) includes PoyoPC's headers, which share directory names with the runtime's (isa/): its own
+# object library (cmake/PublicProducts.cmake), never part of mkw_runtime_common.
+file(GLOB MKW_POYOPC_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/src/poyo/*.cpp")
+list(REMOVE_ITEM SOURCES ${MKW_POYOPC_SOURCES})
 if(MKW_TARGET_ARM64)
     enable_language(ASM)
     set(MKW_CONTEXT_ASM "${CMAKE_CURRENT_LIST_DIR}/src/platform/aarch64/co_switch.S")
@@ -1004,7 +1035,16 @@ endif()
 # The translator emits the complete, content-addressed source graph. Consuming
 # this one manifest keeps configure independent of the 28k generated function
 # files and of per-function source files.
-if(MKW_BUILD_PRODUCTS)
+if(MKW_BUILD_PRODUCTS AND MKW_POYOPC)
+    # Nothing translated: the game's small-data bases (generated/RuntimeConfig.h, the translator's otherwise) come from
+    # main.dol's linker (the values the translator reads from projects/brawl/recomp.yml).
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/poyopc-config/generated/RuntimeConfig.h" CONTENT
+"#pragma once\n#include <cstdint>\nnamespace RuntimeConfig {\ninline constexpr uint32_t SDA1_BASE = 0x805A4420u;\ninline constexpr uint32_t SDA2_BASE = 0x805A9320u;\n}\n")
+    set(MKW_BASE_COMMON_SHARDS)
+    set(MKW_BASE_REGISTRATION_SOURCES)
+    set(MKW_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/PublicProducts.cmake")
+elseif(MKW_BUILD_PRODUCTS)
     set(MKW_TRANSLATED_SHARD_MANIFEST
         "${CMAKE_CURRENT_LIST_DIR}/../generated/build_shards/shards.cmake"
         CACHE FILEPATH "Translator-owned aggregate shard manifest")

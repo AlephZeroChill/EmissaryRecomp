@@ -39,6 +39,9 @@
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
+#if MKW_POYOPC
+#include "poyo_bridge.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1081,6 +1084,10 @@ constexpr uint32_t kLcBase = 0xE0000000u;          // ut::LC::GetBase (MtxCacheM
 constexpr uint32_t kBbTemporary = 0x804A9A80u;     // previous ones at +10/12/14 KiB); GetBillboardMtxTemporary
 constexpr uint32_t kBbFuncTable = 0x8040AAB8u;     // bbFunc[] (lis r30, 0x8041; addi r30, r30, -0x5548)
 
+#if MKW_POYOPC
+int32_t GuardIndex(uint32_t address) { return static_cast<int32_t>(address); }
+inline bool CalleeUnpatched(int32_t guard) { return PoyoBridge::NativeCodeIntact(static_cast<uint32_t>(guard)); }
+#else
 int32_t GuardIndex(uint32_t address) {
     const uint32_t* const begin = g_mkwGuardedFunctionStarts;
     const uint32_t* const end = begin + g_mkwGuardedFunctionCount;
@@ -1089,6 +1096,7 @@ int32_t GuardIndex(uint32_t address) {
 }
 // A callee the native evaluates or copies itself: translated, and its code not patched.
 inline bool CalleeUnpatched(int32_t guard) { return guard >= 0 && g_mkwGuestCodePatched[guard] == 0; }
+#endif
 
 struct CalcViewCounters {
     std::atomic<uint64_t> full{0}, fullDeclined{0}, matrices{0}, uniform{0}, invXpose{0}, invTranspose{0},
@@ -2441,6 +2449,244 @@ extern "C" void G3dCalc_EnvTexMtx(CpuContext* ctx) {
     func_801A7FC8_body(ctx);
 #endif
 }
+
+#if MKW_POYOPC && MKW_LEAN_MEMORY
+namespace g3dcalc {
+template <Fn kFn, typename FnPtr>
+inline bool TryLeaf(CpuContext* ctx, FnPtr native) {
+    const Settings& s = Config();
+    return s.mode == kNative && !s.off[kFn] && native(ctx);
+}
+
+// Register-only dequantization of an in-register u16/s16 (skips FVS32/48's dead-stack FrameStore16 + dirty marks).
+inline double DequantU16(const PsqLoader& loader, uint16_t raw) {
+    return static_cast<double>(
+        (loader.type == 5u ? static_cast<float>(raw) : static_cast<float>(static_cast<int16_t>(raw))) * loader.mul);
+}
+inline uint16_t QuantToU16(const PsqFrameStorer& storer, double scalar) {
+    const double packed = PPC_PsFromScalarInline(scalar);
+    PPC_FPR fpr{};
+    fpr.d = packed;
+    const float scaled = fpr.paired.ps0 * storer.mul;
+    return storer.type == 5u ? PsqFrameStorer::Clamp<uint16_t>(scaled)
+                             : static_cast<uint16_t>(PsqFrameStorer::Clamp<int16_t>(scaled));
+}
+inline uint8_t QuantToU8(const PsqFrameStorer& storer, double scalar) {
+    const double packed = PPC_PsFromScalarInline(scalar);
+    PPC_FPR fpr{};
+    fpr.d = packed;
+    const float scaled = fpr.paired.ps0 * storer.mul;
+    return storer.type == 4u ? PsqFrameStorer::Clamp<uint8_t>(scaled)
+                             : static_cast<uint8_t>(PsqFrameStorer::Clamp<int8_t>(scaled));
+}
+
+// Host-float Hermite fast path for PoyoPC (same exactness guard as game_natives.cpp's Ops: normal/zero inputs,
+// FPSCR[NI] active, host FP exception flags clear, and no x86 +-2^-126 pre-round tininess gap; falls back to exact
+// Hermite on any edge case).
+inline bool PlainSingleBits(uint32_t bits) {
+    const uint32_t mag = bits & 0x7FFFFFFFu;
+    return mag == 0 || mag - 0x00800000u < 0x7F000000u;
+}
+inline double PoyoHermite(uint32_t r2, double dD, double spanD, double v0D, double v1D, double s0D, double s1D) {
+#if defined(__x86_64__)
+    if (MkwHostNiActiveInline()) [[likely]] {
+        const float d = static_cast<float>(dD), span = static_cast<float>(spanD);
+        const float v0 = static_cast<float>(v0D), v1 = static_cast<float>(v1D);
+        const float s0 = static_cast<float>(s0D), s1 = static_cast<float>(s1D);
+        const uint32_t oneB = GuestLoad32(r2 - 24876u), twoB = GuestLoad32(r2 - 24872u),
+                       threeB = GuestLoad32(r2 - 24868u);
+        if (PlainSingleBits(__builtin_bit_cast(uint32_t, d)) && PlainSingleBits(__builtin_bit_cast(uint32_t, span)) &&
+            PlainSingleBits(__builtin_bit_cast(uint32_t, v0)) && PlainSingleBits(__builtin_bit_cast(uint32_t, v1)) &&
+            PlainSingleBits(__builtin_bit_cast(uint32_t, s0)) && PlainSingleBits(__builtin_bit_cast(uint32_t, s1)) &&
+            PlainSingleBits(oneB) && PlainSingleBits(twoB) && PlainSingleBits(threeB)) [[likely]] {
+            const float one = __builtin_bit_cast(float, oneB);
+            const float two = __builtin_bit_cast(float, twoB);
+            const float three = __builtin_bit_cast(float, threeB);
+            uint32_t band = UINT32_MAX;
+            const auto track = [&](float r) { band = std::min(band, (__builtin_bit_cast(uint32_t, r) << 1) - 1u); };
+            const auto mul = [&](float a, float b) { const float r = a * b; track(r); return r; };
+            const auto madd = [&](float a, float b, float c) { const float r = __builtin_fmaf(a, b, c); track(r); return r; };
+            const auto msub = [&](float a, float b, float c) { const float r = __builtin_fmaf(a, b, -c); track(r); return r; };
+            const float dv = v0 - v1;
+            const float est = PpcGetPs0Inline(PPC_Fres(PPC_PsFromScalarInline(spanD)));
+            const float twice = est + est;
+            const float sq = mul(est, est);
+            const float recip = -__builtin_fmaf(span, sq, -twice);
+            track(recip);
+            const float t = mul(d, recip);
+            const float tm1 = msub(d, recip, one);
+            const float a = msub(two, t, three);
+            const float f2 = mul(t, s1);
+            const float f4 = mul(d, tm1);
+            float f0 = mul(a, dv);
+            const float f1 = madd(tm1, s0, f2);
+            f0 = mul(t, f0);
+            f0 = madd(t, f0, v0);
+            const float res = madd(f4, f1, f0);
+            const uint32_t allExp = (__builtin_bit_cast(uint32_t, recip) & 0x7F800000u) == 0x7F800000u ||
+                                    (__builtin_bit_cast(uint32_t, f1) & 0x7F800000u) == 0x7F800000u ||
+                                    (__builtin_bit_cast(uint32_t, f0) & 0x7F800000u) == 0x7F800000u ||
+                                    (__builtin_bit_cast(uint32_t, res) & 0x7F800000u) == 0x7F800000u;
+            if (!allExp && band > 0x00FFFFFFu) [[likely]] {
+                return static_cast<double>(res);
+            }
+        }
+    }
+#endif
+    return Hermite(r2, dD, spanD, v0D, v1D, s0D, s1D).f1;
+}
+
+bool PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    const Settings& s = Config();
+    if (s.mode != kNative || s.off[kKeyFVS32]) return false;
+    const uint32_t gqr2 = gqr[2], gqr3 = gqr[3], gqr6 = gqr[6];
+    const uint32_t t2l = (gqr2 >> 16) & 7u, t2s = gqr2 & 7u;
+    const uint32_t t3l = (gqr3 >> 16) & 7u, t3s = gqr3 & 7u;
+    const uint32_t t6l = (gqr6 >> 16) & 7u;
+    // Standard nw4r FVS32 GQR types: gqr2 = u8/s8 frame, gqr3 = u16/s16 value & index, gqr6 = u16/s16 slope.
+    if (!LeanReady() || !TrackHeaderOk(track) || (t2l != 4u && t2l != 6u) || (t2s != 4u && t2s != 6u) ||
+        (t3l != 5u && t3l != 7u) || (t3s != 5u && t3s != 7u) || (t6l != 5u && t6l != 7u))
+        return false;
+    const uint32_t numKeys = GuestLoad16(track);
+    const uint32_t first = track + 16u;
+    const uint32_t last = track + ((numKeys - 1u) << 2) + 16u;
+    const PsqLoader keyFrame(gqr2), keyValue(gqr3), keySlope(gqr6);
+    const PsqFrameStorer storeIndex(gqr3), storeFrame(gqr2);
+    const auto value = [&](uint32_t key) {
+        const uint16_t q = static_cast<uint16_t>((GuestLoad32(key) >> 12) & 0xFFFu);
+        return ScaledScalar(track, DequantU16(keyValue, q));
+    };
+    double f1;
+    const double first0 = keyFrame.Scalar(first);
+    if (frame <= first0) {
+        f1 = value(first);
+    } else if (keyFrame.Scalar(last) <= frame) {
+        f1 = value(last);
+    } else {
+        const double f3 = SubSingle(frame, first0);
+        const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
+        const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
+        uint32_t key = track + (static_cast<uint32_t>(idx) << 2) + 16u;
+        const uint32_t r4 = QuantToU8(storeFrame, frame);
+        uint32_t k = GuestLoad8(key);
+        if (r4 >= k) {
+            do {
+                key += 4u;
+                k = GuestLoad8(key);
+            } while (k <= r4);
+            key -= 4u;
+        } else {
+            do {
+                key -= 4u;
+                k = GuestLoad8(key);
+            } while (r4 < k);
+        }
+        const double k0 = keyFrame.Scalar(key);
+        if (frame == k0) {
+            f1 = value(key);
+        } else {
+            const uint32_t w0 = GuestLoad32(key);
+            const double v0 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w0 >> 12) & 0xFFFu)));
+            const double s0 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w0 << 20) >> 20));
+            const uint32_t w1 = GuestLoad32(key + 4u);
+            const double v1 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w1 >> 12) & 0xFFFu)));
+            const double s1 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w1 << 20) >> 20));
+            const double k1 = keyFrame.Scalar(key + 4u);
+            f1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(k1, k0), v0, v1, s0, s1);
+        }
+    }
+    *outF1 = f1;
+    return true;
+}
+
+bool PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    const Settings& s = Config();
+    if (s.mode != kNative || s.off[kKeyFVS48]) return false;
+    const uint32_t gqr3 = gqr[3], gqr6 = gqr[6], gqr7 = gqr[7];
+    const uint32_t t3l = (gqr3 >> 16) & 7u, t3s = gqr3 & 7u;
+    const uint32_t t6l = (gqr6 >> 16) & 7u, t6s = gqr6 & 7u;
+    const uint32_t t7l = (gqr7 >> 16) & 7u;
+    if (!LeanReady() || !TrackHeaderOk(track) || (t3l != 5u && t3l != 7u) || (t3s != 5u && t3s != 7u) ||
+        (t6l != 5u && t6l != 7u) || (t6s != 5u && t6s != 7u) || (t7l != 5u && t7l != 7u))
+        return false;
+    const uint32_t numKeys = GuestLoad16(track);
+    const uint32_t first = track + 16u;
+    const uint32_t last = track + (numKeys - 1u) * 6u + 16u;
+    const PsqLoader keyFrame(gqr6), keyValue(gqr3), keySlope(gqr7);
+    const PsqFrameStorer storeIndex(gqr3), storeFrame(gqr6);
+    double f1;
+    const double first0 = keyFrame.Scalar(first);
+    if (frame <= first0) {
+        f1 = ScaledScalar(track, keyValue.Scalar(first + 2u));
+    } else if (keyFrame.Scalar(last) <= frame) {
+        f1 = ScaledScalar(track, keyValue.Scalar(last + 2u));
+    } else {
+        const double f3 = SubSingle(frame, first0);
+        const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
+        const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
+        uint32_t key = track + static_cast<uint32_t>(idx) * 6u + 16u;
+        const int32_t quantized = static_cast<int16_t>(QuantToU16(storeFrame, frame));
+        int32_t k = static_cast<int16_t>(GuestLoad16(key));
+        if (quantized >= k) {
+            do {
+                key += 6u;
+                k = static_cast<int16_t>(GuestLoad16(key));
+            } while (k <= quantized);
+            key -= 6u;
+        } else {
+            do {
+                key -= 6u;
+                k = static_cast<int16_t>(GuestLoad16(key));
+            } while (quantized < k);
+        }
+        const double k0 = keyFrame.Scalar(key);
+        if (frame == k0) {
+            f1 = ScaledScalar(track, keyValue.Scalar(key + 2u));
+        } else {
+            const uint32_t next = key + 6u;
+            const double v0 = ScaledScalar(track, keyValue.Scalar(key + 2u));
+            const double s0 = keySlope.Scalar(key + 4u);
+            const double v1 = ScaledScalar(track, keyValue.Scalar(next + 2u));
+            const double s1 = keySlope.Scalar(next + 4u);
+            const double k1 = keyFrame.Scalar(next);
+            f1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(k1, k0), v0, v1, s0, s1);
+        }
+    }
+    *outF1 = f1;
+    return true;
+}
+}  // namespace g3dcalc
+extern "C" bool G3dCalc_PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    return g3dcalc::PoyoKeyFVS32(r2, track, frame, gqr, outF1);
+}
+extern "C" bool G3dCalc_PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    return g3dcalc::PoyoKeyFVS48(r2, track, frame, gqr, outF1);
+}
+extern "C" bool G3dCalc_PoyoToMtx33(uint32_t dst, uint32_t src, uint32_t gqr0) {
+    if (gqr0 != 0 || !g3dcalc::LeanReady() || !g3dcalc::OneView(src, 48u) || !g3dcalc::PlainRange(dst, 36u))
+        return false;
+    g3dcalc::ToMtx33(dst, src);
+    return true;
+}
+extern "C" bool G3dCalc_TryKeyFVS32(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kKeyFVS32>(ctx, g3dcalc::KeyFVS32Native);
+}
+extern "C" bool G3dCalc_TryKeyFVS48(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kKeyFVS48>(ctx, g3dcalc::KeyFVS48Native);
+}
+extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kMtx44Copy>(ctx, g3dcalc::Mtx44CopyNative);
+}
+extern "C" bool G3dCalc_TryLightSettingCopy(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kLightSettingCopy>(ctx, g3dcalc::LightSettingCopyNative);
+}
+extern "C" bool G3dCalc_TryMemcpy(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kMemcpy>(ctx, g3dcalc::MemcpyNative);
+}
+extern "C" bool G3dCalc_TryEnvTexMtx(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kEnvTexMtx>(ctx, g3dcalc::EnvTexMtxNative);
+}
+#endif
 
 // The fps log's window line (vi.cpp NSMBW_LOG_FPS, through G3dNativeLogStats): per native, calls per frame and how
 // they went.

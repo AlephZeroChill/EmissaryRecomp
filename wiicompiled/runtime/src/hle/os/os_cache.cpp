@@ -275,9 +275,23 @@ extern "C" void LCQueueWait_HLE_801a1988(CpuContext*)
     // Synchronous HLE copy completes immediately.
 }
 
+#if MKW_POYOPC
+#include "poyo_bridge.h"
+extern "C" void ICInvalidateRange_HLE(uint32_t addr, uint32_t length)
+{
+    if (length != 0) {
+        PoyoBridge::HostWrote(addr, length);
+    }
+}
+#endif
+
 PPC_NATIVE_OVERRIDE_VOID(801d76a8, Cache_Maintenance_Stub, (), ()); // DCEnable
 PPC_NATIVE_OVERRIDE_VOID(801d77a0, DCZeroRange_HLE, (CpuContext* ctx), (ctx)); // DCZeroRange
+#if MKW_POYOPC
+PPC_NATIVE_OVERRIDE_VOID(801d77cc, ICInvalidateRange_HLE, (uint32_t addr, uint32_t length), (addr, length)); // ICInvalidateRange
+#else
 PPC_NATIVE_OVERRIDE_VOID(801d77cc, Cache_Maintenance_Stub, (), ()); // ICInvalidateRange
+#endif
 PPC_NATIVE_OVERRIDE_VOID(801d7800, Cache_Maintenance_Stub, (), ()); // ICFlashInvalidate
 PPC_NATIVE_OVERRIDE_VOID(801d7810, Cache_Maintenance_Stub, (), ()); // ICEnable
 PPC_NATIVE_OVERRIDE_VOID(801d7928, Cache_Maintenance_Stub, (), ()); // LCDisable

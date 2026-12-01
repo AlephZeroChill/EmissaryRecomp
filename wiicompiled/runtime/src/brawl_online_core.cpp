@@ -25,6 +25,9 @@
 
 #include <aurora/gfx.h>
 #include "hle_stubs.h"
+#if MKW_POYOPC
+#include "poyo_bridge.h"
+#endif
 
 #include <cstdio>
 #include <exception>
@@ -64,7 +67,13 @@ namespace {
 
 thread_local CpuContext* t_ctx = nullptr;
 std::mutex s_regs_mutex;
-std::map<const void*, CpuContext> s_saved_regs;
+struct SavedRegs {
+    CpuContext cpu{};
+#if MKW_POYOPC
+    alignas(16) uint8_t poyoArch[PoyoBridge::kArchStateBytes]{};
+#endif
+};
+std::map<const void*, SavedRegs> s_saved_regs;
 
 struct CtxScope {
     CpuContext* previous;
@@ -101,8 +110,13 @@ struct Snapshots {
             const size_t n = std::min(count, at->end - offset);
             uint8_t* guest = at->data + (offset - at->offset);
             if constexpr (Write) {
+                const uint32_t addr = at->guest + uint32_t(offset - at->offset);
+#if MKW_POYOPC
+                BrawlDirtyMemory::RestoreBytes(guest, bytes, addr & 0x3FFFFFFFu, n);
+#else
                 std::memcpy(guest, bytes, n);
-                GxGuestWrite::NoteRestoredRange(at->guest + uint32_t(offset - at->offset), uint32_t(n));
+#endif
+                GxGuestWrite::NoteRestoredRange(addr, uint32_t(n));
             } else {
                 std::memcpy(bytes, guest, n);
             }
@@ -201,12 +215,21 @@ void SetGpr(int index, uint32_t value) { Ctx().gpr[index] = value; }
 void SetLr(uint32_t value) { Ctx().lr = value; }
 void SaveRegs(const void* key) {
     std::lock_guard lock(s_regs_mutex);
-    s_saved_regs[key] = Ctx();
+    SavedRegs& entry = s_saved_regs[key];
+    entry.cpu = Ctx();
+#if MKW_POYOPC
+    PoyoBridge::SaveArchState(entry.poyoArch);
+#endif
 }
 void RestoreRegs(const void* key) {
     std::lock_guard lock(s_regs_mutex);
     const auto it = s_saved_regs.find(key);
-    if (it != s_saved_regs.end()) Ctx() = it->second;
+    if (it != s_saved_regs.end()) {
+        Ctx() = it->second.cpu;
+#if MKW_POYOPC
+        PoyoBridge::LoadArchState(it->second.poyoArch);
+#endif
+    }
 }
 
 void DumpGuestCpu() {

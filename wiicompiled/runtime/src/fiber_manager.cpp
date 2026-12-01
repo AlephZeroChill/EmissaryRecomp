@@ -6,6 +6,7 @@
 #include "runtime_log.h"
 #include "system_bridge.h"
 #include "save_states.h"
+#include "poyo_bridge.h"
 
 // Defined in hle/os/os_sleep.cpp; the sleep-timer table is file-local there.
 
@@ -420,7 +421,13 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
 
     // Switch to the target fiber (the target fiber will load its own context). Through SaveStates, so this
     // thread can later be put back exactly as it is now.
+#if MKW_POYOPC
+    void* const poyoState = PoyoBridge::CurrentState();  // this fiber's registers on PoyoPC's side (poyo_bridge.h)
+#endif
     SaveStates::SwitchFiber(fiberHandle);
+#if MKW_POYOPC
+    PoyoBridge::SetCurrentState(poyoState);
+#endif
 
     // When we return here, the fiber that issued SwitchToThread has resumed.
     // That does not automatically mean the previous guest thread became runnable
@@ -643,10 +650,20 @@ void GuestFiberManager::FiberProc(void* param)
 
     
     // Call the translated thread entry function
+#if MKW_POYOPC
+    // Each guest thread runs on a PoyoPC State of its own (its compiled frames keep per-activation data there).
+    void* const poyoState = PoyoBridge::NewFiberState();
+    PoyoBridge::SetCurrentState(poyoState);
+    InvokeIndirectCpu(entryPoint, cpu);
+    PoyoBridge::SetCurrentState(nullptr);
+    PoyoBridge::FreeFiberState(poyoState);
+    if (false) {
+#else
     const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(entryPoint);
     if (info) {
         InvokeIndirectCpu(entryPoint, cpu);
     } else {
+#endif
         RT_LOG(RT_TAG_OS) << "Thread entry 0x" << std::hex << entryPoint
                   << " not found in registry!" << std::dec << std::endl;
     }

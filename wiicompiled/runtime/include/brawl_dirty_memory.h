@@ -128,7 +128,37 @@ BRAWL_DIRTY_MEMORY_SLOW inline void LeanMarkRange(uint32_t canonical,size_t size
             if(guardChunks[c]!=0) { GuardedLinesTest(canonical,size); break; }
 }
 #endif
+#if MKW_POYOPC
+// PoyoPC (poyo_bridge.h): a host write into a page PoyoPC compiled code from drops the code that decoded those bytes.
+// codePolicy is PoyoPC's store policy (one byte per 4 KiB of the window; kPolicyCode = 2), set by Memory::Init.
+inline uint8_t* codePolicy=nullptr;
+void PoyoCodeWritten(uint32_t canonical,size_t size);  // src/poyo/poyo_bridge.cpp
+inline void NoteCodeWrite(uint32_t canonical,size_t size) {
+    const uint8_t* const policy=codePolicy;
+    if(!policy || !size || canonical+uint64_t(size)>(uint64_t{1}<<30))return;
+    for(uint32_t page=canonical>>12;page<=uint32_t((uint64_t(canonical)+size-1)>>12);++page)
+        if(policy[page]&2u) {PoyoCodeWritten(canonical,size);return;}
+}
+inline void RestoreBytes(uint8_t* guest,const uint8_t* bytes,uint32_t canonical,size_t size) {
+    const uint8_t* const policy=codePolicy;
+    if(policy && size && canonical+uint64_t(size)<=(uint64_t{1}<<30)) {
+        bool anyCode=false;
+        for(uint32_t page=canonical>>12;page<=uint32_t((uint64_t(canonical)+size-1)>>12);++page)
+            if(policy[page]&2u) {anyCode=true;break;}
+        if(anyCode) {
+            if(std::memcmp(guest,bytes,size)==0)return;
+            std::memcpy(guest,bytes,size);
+            PoyoCodeWritten(canonical,size);
+            return;
+        }
+    }
+    std::memcpy(guest,bytes,size);
+}
+#endif
 inline void Mark(uint32_t address,size_t size) {
+#if MKW_POYOPC
+    NoteCodeWrite(address&0x3FFFFFFFu,size);
+#endif
 #if MKW_LEAN_MEMORY && !MKW_LEAN_DIRTY_MARKS
     (void)address;(void)size;
 #elif MKW_LEAN_MEMORY

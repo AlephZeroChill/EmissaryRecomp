@@ -2396,7 +2396,15 @@ namespace Async {
 Mode GetMode() {
     static const Mode mode = [] {
         const Config& config = GetConfig();
+#if MKW_POYOPC
+        const char* poyoBodies = std::getenv("BRAWL_POYO_NATIVE_BODIES");
+        const char* poyoAxfx = std::getenv("BRAWL_POYO_AXFX_ASYNC");
+        const bool poyoOn = (poyoBodies == nullptr || poyoBodies[0] != '0') &&
+                            (poyoAxfx == nullptr || poyoAxfx[0] != '0');
+        Mode m = poyoOn ? Mode::kOn : Mode::kOff;  // poyo_bridge.cpp wires all 13 AxfxJoin_* hooks
+#else
         Mode m = func_801D7AE4_eabi != nullptr ? Mode::kOn : Mode::kOff;  // vanilla's EABI translation: on; P+: off
+#endif
         const char* v = std::getenv("AXFX_ASYNC");
         if (v != nullptr && *v != '\0')
             m = std::strcmp(v, "0") == 0 ? Mode::kOff : (std::strcmp(v, "check") == 0 ? Mode::kCheck : Mode::kOn);
@@ -3074,10 +3082,6 @@ void AXFXDelayCallback_Native(CpuContext* ctx) {
 REGISTER_NATIVE_FUNCTION_AS(0x80202A58, AXFXReverbHiExpCallback_Native, "AXFXReverbHiExpCallback_Native");
 REGISTER_NATIVE_FUNCTION_AS(0x80203A10, AXFXDelayCallback_Native, "AXFXDelayCallback_Native");
 
-namespace AxfxAsync {
-void Join() { Async::Join(); }
-}  // namespace AxfxAsync
-
 namespace {
 // An effect function is about to run: no job may be pending (AXFX_ASYNC), and every reverb proof cached so far is for
 // a configuration it may change (AXFX_PROOF).
@@ -3086,6 +3090,11 @@ void EffectsChanged() {
     ++Reverb::g_configGeneration;
 }
 }  // namespace
+
+namespace AxfxAsync {
+void Join() { Async::Join(); }
+void EffectsChanged() { ::EffectsChanged(); }
+}  // namespace AxfxAsync
 
 // ---- AXFX_ASYNC's joins in the effects' owners ----
 // Every function outside the callbacks that reaches an effect's struct, its lines or the aux buffers (the inventory in
