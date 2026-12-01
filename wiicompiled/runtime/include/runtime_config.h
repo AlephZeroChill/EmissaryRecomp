@@ -82,7 +82,6 @@ struct RuntimeUserConfig {
     // Debugging aid: append every KPAD sample of the Bluetooth remote (raw and
     // corrected accelerometer, buttons) to wii_accel_trace.csv next to Config.toml.
     std::optional<bool> wiiAccelTrace;
-    std::optional<bool> networkEnabled;
     std::optional<std::string> sdCodes;       // [mods] sd_codes: the SD folder whose codes load; "vanilla" = no mods
     std::optional<int64_t> fastForwardSpeed;  // [gameplay] fast_forward_speed: 2-4, F8's speed
     std::optional<bool> fastMenus;            // [gameplay] fast_menus: menus, loading and saving run fast
@@ -292,8 +291,6 @@ inline void EnsureConfigFile() {
               "# guest can observe it. Set to false to mix inline on the guest\n"
               "# thread exactly as the runtime did before.\n"
               "mix_worker = true\n\n"
-              "[network]\n"
-              "enabled = true\n\n"
               "[discord]\n"
               "# Rich Presence talks only to a locally-running Discord client.\n"
               "enabled = true\n"
@@ -527,7 +524,6 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.wiiAccelOffsetY = FindConfigValue<double>(document, "controller", "wii_accel_offset_y");
     config.wiiAccelOffsetZ = FindConfigValue<double>(document, "controller", "wii_accel_offset_z");
     config.wiiAccelTrace = FindConfigValue<bool>(document, "controller", "wii_accel_trace");
-    config.networkEnabled = FindConfigValue<bool>(document, "network", "enabled");
     config.sdCodes = FindConfigValue<std::string>(document, "mods", "sd_codes");
     config.fastForwardSpeed = FindConfigValue<int64_t>(document, "gameplay", "fast_forward_speed");
     config.fastMenus = FindConfigValue<bool>(document, "gameplay", "fast_menus");
@@ -1186,10 +1182,6 @@ inline bool ModsVanilla() {
     return ModsSdCodes() == "vanilla" || std::getenv("HZS_VANILLA") != nullptr;  // hzs: ZR at launch
 }
 
-inline bool NetworkEnabled(bool fallback = true) {
-    return Get().networkEnabled.value_or(fallback);
-}
-
 inline std::string NandRoot(std::string fallback = "") {
     return Get().nandRoot.value_or(std::move(fallback));
 }
@@ -1300,9 +1292,6 @@ inline void LogLoadedConfig() {
             }
             if (config.audioMuted) {
                 std::cout << " audio_muted=" << (*config.audioMuted ? "true" : "false");
-            }
-            if (config.networkEnabled) {
-                std::cout << " network_enabled=" << (*config.networkEnabled ? "true" : "false");
             }
             if (config.discordPresenceEnabled) {
                 std::cout << " discord_enabled=" << (*config.discordPresenceEnabled ? "true" : "false");

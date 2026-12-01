@@ -194,11 +194,11 @@ def stage_linux(stage: Path, native: Path, info: dict, system: str = 'Linux') ->
         shutil.rmtree(stage)
     top.mkdir(parents=True)
     program = 'Emissary.app/Contents/MacOS/Emissary' if system == 'macOS' else 'WiiCompiled'
-    for need in (program, 'dsp_coef.bin', 'cacert.pem', 'wii_bootstrap', 'Sys/Rollback'):
+    for need in (program, 'dsp_coef.bin', 'wii_bootstrap', 'Sys/Rollback'):
         if not (native / need).exists():
             raise RuntimeError(f'missing {native / need}: the {system} build did not finish')
     for f in sorted(native.iterdir()):
-        if f.is_file():  # WiiCompiled, any library it bundles, dsp_coef.bin, cacert.pem
+        if f.is_file():  # WiiCompiled, any library it bundles, dsp_coef.bin
             shutil.copyfile(f, top / f.name)
     if system == 'macOS':
         copy_tree(native / 'Emissary.app', top / 'Emissary.app')

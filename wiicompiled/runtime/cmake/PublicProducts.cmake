@@ -407,21 +407,6 @@ function(mkw_configure_product target)
     endif()
     add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${MKW_DSP_COEFFICIENT_ROM}" "$<TARGET_FILE_DIR:${target}>/dsp_coef.bin")
-
-    # Non-Windows TLS (runtime/src/hle/net/network_ssl.cpp's mbed TLS path) needs a trusted root
-    # CA bundle to verify server certificates against - Windows gets this for free from the OS via
-    # Schannel, mbed TLS does not ship one itself. Not SHA256-pinned like the DSP ROM above: unlike
-    # a fixed hardware ROM, this bundle is expected to be refreshed periodically as CAs rotate.
-    # Windows gets its trust store from Schannel, so only the platforms that actually build the
-    # mbed TLS path need the bundle beside the executable.
-    if(NOT MKW_PLATFORM_WINDOWS)
-        set(MKW_CA_CERTIFICATE_BUNDLE "${MKW_RUNTIME_SOURCE_DIR}/assets/certs/cacert.pem")
-        if(NOT EXISTS "${MKW_CA_CERTIFICATE_BUNDLE}")
-            message(FATAL_ERROR "Missing TLS root CA bundle: ${MKW_CA_CERTIFICATE_BUNDLE}")
-        endif()
-        add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${MKW_CA_CERTIFICATE_BUNDLE}" "$<TARGET_FILE_DIR:${target}>/cacert.pem")
-    endif()
 endfunction()
 
 # MKW_ENGINE_MODULE (Windows): the engine is a DLL named MKW_ENGINE_MODULE_NAME exporting SDL_main, like the Android

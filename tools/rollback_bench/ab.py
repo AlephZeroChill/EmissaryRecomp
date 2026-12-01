@@ -198,7 +198,7 @@ def snapshot(setup: Setup, native: Path, key: str, source: dict) -> Path:
     for name in ("Sys", "wii_bootstrap"):
         if (native / name).is_dir():
             shutil.copytree(native / name, partial / name, symlinks=True)
-    for name in ("cacert.pem", "dsp_coef.bin", "CMakeCache.txt", "portable.txt"):
+    for name in ("dsp_coef.bin", "CMakeCache.txt", "portable.txt"):
         if (native / name).exists():
             shutil.copyfile(native / name, partial / name)
     os.symlink(setup.path("userdata"), partial / "UserData")
