@@ -50,17 +50,17 @@ namespace MemoryInline {
 inline constexpr uint32_t kLeanMask = 0x3FFFFFFFu;
 inline constexpr uint64_t kLeanWindowSize = 1ull << 30;
 // The store policy's granularity: one byte per 4 KiB page, the granularity at which code pages are guarded
-// (RecompMod::kExecutableWriteGuardPageShift) and PoyoPC's policy map is indexed.
+// (RecompMod::kExecutableWriteGuardPageShift) and Poyo's policy map is indexed.
 inline constexpr uint32_t kLeanPolicyShift = 12;
 // The window's backing granularity (memory.cpp, BackLeanWindow; the aliased view's views): 64 KiB.
 inline constexpr uint32_t kLeanChunkShift = 16;
 // The store policy (one byte per 4 KiB, rebuilt by RefreshFastPathTables) and rollback's dirty marks (one byte per
 // 64 bytes, brawl_dirty_memory.h) live at fixed offsets from the window base so a store needs one base register for
-// its policy test, its mark and itself. Under MKW_POYOPC, PoyoPC's GuestMemory owns the window and places its policy
-// and dirty maps past the window guard (poyopc src/mem/layout.h kPolicyOffset / kDirtyOffset).
-#if MKW_POYOPC
-inline constexpr uint32_t kLeanDirtyOffset = 0x40050000u;   // past the window: PoyoPC's dirty map
-inline constexpr uint32_t kLeanPolicyOffset = 0x40010000u;  // past the window: PoyoPC's store policy
+// its policy test, its mark and itself. Under MKW_POYO, Poyo's GuestMemory owns the window and places its policy
+// and dirty maps past the window guard (poyo src/mem/layout.h kPolicyOffset / kDirtyOffset).
+#if MKW_POYO
+inline constexpr uint32_t kLeanDirtyOffset = 0x40050000u;   // past the window: Poyo's dirty map
+inline constexpr uint32_t kLeanPolicyOffset = 0x40010000u;  // past the window: Poyo's store policy
 #else
 inline constexpr uint32_t kLeanDirtyOffset = 0x3E000000u;   // kLeanWindowSize / 64 + 1 bytes
 inline constexpr uint32_t kLeanPolicyOffset = 0x3F800000u;  // kLeanWindowSize >> kLeanPolicyShift bytes (256 KiB)
@@ -88,7 +88,7 @@ template <typename T>
 MKW_MEMORY_FORCE_INLINE bool LeanTryStore(uint32_t address, T swapped) {
     uint8_t* const base = g_leanBase;
     const uint32_t canonical = address & kLeanMask;
-#if MKW_POYOPC
+#if MKW_POYO
     if constexpr (sizeof(T) > 1) {
         const uint32_t last = canonical + static_cast<uint32_t>(sizeof(T)) - 1u;
         if (last > kLeanMask ||
@@ -109,7 +109,7 @@ MKW_MEMORY_FORCE_INLINE bool LeanTryStore(uint32_t address, T swapped) {
     std::memcpy(base + canonical, &swapped, sizeof(T));
     return true;
 }
-#if !MKW_POYOPC
+#if !MKW_POYO
 // Segment ranges (ResolveSegmentRange below): the range policy, one byte per 4 KiB page, set where the page or the next
 // one needs the checked path itself (outside the regions, MMIO, guarded code: RefreshLeanStorePolicy's `own`), and the
 // reserved, never backed guard after the window.
@@ -802,7 +802,7 @@ MKW_MEMORY_FORCE_INLINE uint8_t* ResolveSegmentRange(uint32_t base, int32_t minO
 #if MKW_LEAN_MEMORY
     const uint32_t canonical = (base + static_cast<uint32_t>(minOffset)) & kLeanMask;
     if (needsWrite) {
-#if MKW_POYOPC  // no range policy: every 4 KiB page of the range
+#if MKW_POYO  // no range policy: every 4 KiB page of the range
         if (length == 0 || canonical + uint64_t{length} > kLeanWindowSize) return nullptr;
         for (uint32_t page = canonical >> kLeanPolicyShift; page <= (canonical + length - 1) >> kLeanPolicyShift; ++page)
             if (g_leanBase[kLeanPolicyOffset + page] != 0) [[unlikely]] return nullptr;

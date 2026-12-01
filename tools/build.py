@@ -111,11 +111,13 @@ def main():
         args.native_arg.append('-DMKW_LEAN_MEMORY=OFF')
     elif picked.get('LEAN') and 'FLAT' not in picked:
         args.native_arg.append('-DMKW_FLAT_MEMORY=OFF')
-    # MKW_POYOPC=1 in the environment, or -DMKW_POYOPC=ON: guest code runs on PoyoPC (wiicompiled/runtime/src/poyo),
+    # MKW_POYO=1 in the environment, or -DMKW_POYO=ON: guest code runs on Poyo (wiicompiled/runtime/src/poyo),
     # so nothing is translated (no .NET, no decompilation checkout, no generated sources).
-    if os.environ.get('MKW_POYOPC') == '1' and not any(a.startswith('-DMKW_POYOPC') for a in args.native_arg):
-        args.native_arg.append('-DMKW_POYOPC=ON')
-    args.poyopc = any(re.fullmatch(r'-DMKW_POYOPC(?::BOOL)?=(ON|1|TRUE|YES)', a, re.I) for a in args.native_arg)
+    if os.environ.get('MKW_POYO') == '1' and not any(a.startswith('-DMKW_POYO') for a in args.native_arg):
+        args.native_arg.append('-DMKW_POYO=ON')
+    args.poyo = any(re.fullmatch(r'-DMKW_POYO(?::BOOL)?=(ON|1|TRUE|YES)', a, re.I) for a in args.native_arg)
+    if args.poyo and not any(a.startswith('-DPOYO_DIR=') for a in args.native_arg):
+        args.native_arg.append(f'-DPOYO_DIR={(ROOT / "poyo").as_posix()}')
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     if args.release_version and not re.fullmatch(r'v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?', args.release_version):
@@ -200,7 +202,7 @@ def build_game(args, game, build):
     rid = f'{"win" if os.name == "nt" else "osx" if sys.platform == "darwin" else "linux"}-{arch}'
     dotnet_dir = build / 'dotnet'
     sdk_stamp = dotnet_dir / '.sdk-ready'
-    if not sdk_stamp.exists() and not (args.poyopc and not args.extract):
+    if not sdk_stamp.exists() and not (args.poyo and not args.extract):
         name = f'dotnet-sdk-{SDK}-{rid}.{"zip" if os.name == "nt" else "tar.gz"}'
         archive = downloads / name
         download(f'https://builds.dotnet.microsoft.com/dotnet/Sdk/{SDK}/{name}', archive, SDK_HASHES[rid], 'sha512')
@@ -243,7 +245,7 @@ def build_game(args, game, build):
     source_stamp.write_text(json.dumps(current, sort_keys=True))
     fingerprint = translation_fingerprint(current)
     wc = work / 'wiicompiled'
-    if args.poyopc and not args.extract:
+    if args.poyo and not args.extract:
         play = args.disc if args.disc else game
         if not args.disc and not (game / 'sys/main.dol').is_file():
             raise RuntimeError(f'No extracted disc in {game}: run extract.cmake first, or pass -DGAME=<folder>')

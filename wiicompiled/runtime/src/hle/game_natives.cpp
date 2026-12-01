@@ -141,7 +141,7 @@ inline bool EabiTranslation() {
     return func_80283524_eabi != nullptr && func_80285A6C_eabi != nullptr && func_80282CD4_eabi != nullptr;
 }
 inline bool MathNativesAllowed() {
-#if MKW_POYOPC
+#if MKW_POYO
     return true;
 #else
     return EabiTranslation();
@@ -174,8 +174,8 @@ const Settings& Config() {
     static const Settings settings;
     return settings;
 }
-#if MKW_POYOPC
-// On PoyoPC, callers never inspect dead stack frames below r1: skip dead-stack writes and their dirty marks.
+#if MKW_POYO
+// On Poyo, callers never inspect dead stack frames below r1: skip dead-stack writes and their dirty marks.
 inline bool SkipDeadStack() { return Config().mode == kNative; }
 #else
 inline bool SkipDeadStack() { return false; }
@@ -2395,7 +2395,7 @@ extern "C" void GameNat_QsFromMatrix(CpuContext* ctx) {
 #endif
 }
 
-#if MKW_POYOPC && MKW_LEAN_MEMORY
+#if MKW_POYO && MKW_LEAN_MEMORY
 namespace gamenat {
 template <Fn kFn, typename FnPtr>
 inline bool TryLeaf(CpuContext* ctx, FnPtr native) {

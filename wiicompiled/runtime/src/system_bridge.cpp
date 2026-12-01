@@ -304,7 +304,7 @@ void DumpGuestCrashHints(std::ostream& os, const CpuContext* cpu) {
 void BrawlModulesSnapshotImages();  // hle/brawl_modules.cpp
 
 void SystemBridge::Initialize() {
-#if MKW_POYOPC
+#if MKW_POYO
     PoyoBridge::Initialize();  // its guest memory is the window Memory::Init adopts
 #endif
     const auto memoryConfig = Memory::Config::WiiDefaults();
@@ -312,7 +312,7 @@ void SystemBridge::Initialize() {
 
     SeedLowMemDefaults(memoryConfig);
 
-#if MKW_POYOPC
+#if MKW_POYO
     // No translation and nothing embedded: main.dol from the disc, the Gecko code handler from its file.
     PoyoBridge::LoadBootImage();
 #else

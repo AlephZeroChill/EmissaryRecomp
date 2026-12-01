@@ -316,8 +316,8 @@ void LinkModule(CpuContext* ctx, bool fixed) {
 // Once the embedded pre-linked images are in guest memory and before the game runs (a resident module's home is about
 // to receive the game's own load of the file): every module's pristine image.
 void BrawlModulesSnapshotImages() {
-#if MKW_POYOPC
-    return;  // PoyoPC runs the game's own OSLink in place; there are no pre-linked module homes.
+#if MKW_POYO
+    return;  // Poyo runs the game's own OSLink in place; there are no pre-linked module homes.
 #endif
     std::lock_guard<std::mutex> lock(g_modulesMutex);
     // The homes end below the FST's reservation at the top of the MEM2 mapping (system_bridge.cpp), else the data
@@ -356,8 +356,8 @@ void BrawlModulesSnapshotImages() {
 // After the code handler's boot pass (Gecko::Install): what it wrote into the resident modules' pre-linked images,
 // which no write trap covers yet. Each link at home starts from the pristine image and puts these back.
 void BrawlModulesRecordBootPatches() {
-#if MKW_POYOPC
-    return;  // PoyoPC runs the game's own OSLink in place; there are no pre-linked module homes.
+#if MKW_POYO
+    return;  // Poyo runs the game's own OSLink in place; there are no pre-linked module homes.
 #endif
     std::lock_guard<std::mutex> lock(g_modulesMutex);
     for (size_t i = 0; i < sizeof(kModules) / sizeof(kModules[0]); ++i) {

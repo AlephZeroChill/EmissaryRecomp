@@ -1046,7 +1046,7 @@ void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
 }
 
 const TranslatedFunctionInfo* ResolveEntry() {
-#if MKW_POYOPC
+#if MKW_POYO
     static TranslatedFunctionInfo start{.address = kDefaultEntryAddress, .name = "__start"};  // main.dol's entry
     return &start;
 #endif
@@ -1493,8 +1493,9 @@ int RuntimeMain(int argc, char** argv) {
         }
         SystemBridge::Initialize();
         TranslatedFunctionRegistry::Finalize();
-#if MKW_POYOPC
-        PoyoBridge::InstallHooks();  // the natives as PoyoPC hooks
+#if MKW_POYO
+        PoyoBridge::InstallHooks();     // the natives as Poyo hooks
+        PoyoBridge::StartPrecompile();  // queue boot AOT compiles after the hook table is complete
 #endif
 
         // Initialize Aurora (graphics backend)

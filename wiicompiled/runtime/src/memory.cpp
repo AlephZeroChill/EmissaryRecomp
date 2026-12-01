@@ -159,7 +159,7 @@ void MemoryInline::WriteResolvedFallback(uint32_t addr, T value) {
                 std::memory_order_relaxed) == 0 &&
             RecompMod::g_executableWriteGuardPages[last >> RecompMod::kExecutableWriteGuardPageShift].load(
                 std::memory_order_relaxed) == 0) {
-#if MKW_POYOPC
+#if MKW_POYO
             const uint8_t* const cp = BrawlDirtyMemory::codePolicy;
             if (cp && ((cp[(addr & MemoryInline::kLeanMask) >> 12] | cp[(last & MemoryInline::kLeanMask) >> 12]) & 2u)) {
                 const T swapped = MaybeByteSwap(value);
@@ -304,8 +304,8 @@ void StoreViewSync(const uint8_t* policy);
 // regions or in MMIO, as before), except a store starting in the page before a head-open page that ends in that page's
 // first bytes; elsewhere that is when WriteResolvedFallback's fast exit did the same marks and bytes.
 void RefreshLeanStorePolicy() {
-#if MKW_POYOPC
-    return;  // PoyoPC's GuestMemory owns the store policy (memory_access.h)
+#if MKW_POYO
+    return;  // Poyo's GuestMemory owns the store policy (memory_access.h)
 #else
     constexpr uint64_t kChunks = MemoryInline::kLeanWindowSize >> MemoryInline::kLeanPolicyShift;
     constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;
@@ -831,7 +831,7 @@ void WriteScalar(uint32_t address, T value) {
         backtrace_symbols_fd(frames, count, 2);
     }
 #endif
-#if MKW_POYOPC
+#if MKW_POYO
     const uint32_t canon = address & MemoryInline::kLeanMask;
     const bool isMmio = canon >= 0x0C000000u && canon < 0x0E000000u;
     if (!isMmio) {
@@ -926,8 +926,8 @@ void Memory::Init(const Config& config) {
     // Linux and Windows reserve the aliased view around it (lean_window.h, g_aliased): 64 KiB below, the window and its
     // four aliases, the tail, 64 KiB after (BRAWL_LEAN_ALIAS=0: the window alone), and make the store view of it
     // (g_storeView; BRAWL_LEAN_STORE_VIEW=0: none, every alias read-write).
-#if MKW_POYOPC
-    // PoyoPC's GuestMemory is the window (poyo_bridge.h): it backs the banks (MEM1's copies as one shared memory, with
+#if MKW_POYO
+    // Poyo's GuestMemory is the window (poyo_bridge.h): it backs the banks (MEM1's copies as one shared memory, with
     // one set of dirty marks), the MMIO window and its tables. Adopt it.
     uint8_t* const window = PoyoBridge::Base();
     MemoryInline::SetLeanBase(window);
@@ -989,7 +989,7 @@ void Memory::Init(const Config& config) {
                        uint64_t{1} << MemoryInline::kLeanChunkShift);
         BackLeanWindow(MemoryInline::kLeanDirtyOffset, BrawlDirtyMemory::kLeanDirtyBlocks + 1);
     }
-#endif  // MKW_POYOPC
+#endif  // MKW_POYO
 #else
     // Cached, uncached and physical guest aliases share one allocation per RAM
     // bank. Other configured regions own their storage independently.

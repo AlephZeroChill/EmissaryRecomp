@@ -1491,13 +1491,8 @@ extern "C" void BrawlMtx_C_MTXLightPerspective(CpuContext* ctx)
     [[clang::musttail]] return func_801ECBF0_body(ctx);
 }
 
-#if MKW_POYOPC
-extern "C" bool BrawlMtx_TryPSMTXCopy(CpuContext* ctx) { return g_mode == 0 && CopyNative(ctx); }
-extern "C" bool BrawlMtx_TryPSMTXConcat(CpuContext* ctx) { return g_mode == 0 && ConcatNative(ctx); }
-extern "C" bool BrawlMtx_TryPSMTXConcatArray(CpuContext* ctx) { return g_mode == 0 && ConcatArrayNative(ctx); }
-extern "C" bool BrawlMtx_TryPSMTXInverse(CpuContext* ctx) { return g_mode == 0 && InverseNative(ctx); }
-
-// Direct PoyoPC leaf-hook entry points: operate straight on State::gpr without CpuContext copies,
+#if MKW_POYO
+// Direct Poyo leaf-hook entry points: operate straight on State::gpr without CpuContext copies,
 // dead-stack stwu writes, or unused volatile FPR SetPairs shuffles.
 extern "C" bool BrawlMtx_PoyoPSMTXCopy(uint32_t srcAddr, uint32_t dstAddr, uint32_t gqr0)
 {

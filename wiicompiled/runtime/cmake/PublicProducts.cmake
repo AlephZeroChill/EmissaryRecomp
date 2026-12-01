@@ -1,23 +1,21 @@
 # Brawl runtime and translated-code build targets.
 
 set(DATA_INIT_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init.cpp")
-if(MKW_POYOPC)  # no translation: main.dol is read from the disc at run time (src/poyo/poyo_boot.cpp)
-    set(DATA_INIT_FILE "${MKW_RUNTIME_SOURCE_DIR}/missing/data_sections_init.cpp")
-endif()
 set(DATA_INIT_BLOB_ASM "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init_blobs.S")
-if(EXISTS "${DATA_INIT_FILE}")
+# MKW_POYO: no translation; main.dol is read from the disc at run time (src/poyo/poyo_bridge.cpp).
+if(EXISTS "${DATA_INIT_FILE}" AND NOT MKW_POYO)
     list(APPEND SOURCES "${DATA_INIT_FILE}")
 endif()
 # Crash-report symbolization table emitted by generate-data-init. The stub
 # (deliberately outside the globbed src/ tree so it is never picked up twice)
 # keeps link succeeding when the generated table has not been produced yet.
 set(GUEST_SYMBOL_TABLE_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/guest_symbol_table.cpp")
-if(EXISTS "${GUEST_SYMBOL_TABLE_FILE}" AND NOT MKW_POYOPC)
+if(EXISTS "${GUEST_SYMBOL_TABLE_FILE}" AND NOT MKW_POYO)
     list(APPEND SOURCES "${GUEST_SYMBOL_TABLE_FILE}")
 else()
     list(APPEND SOURCES "${MKW_RUNTIME_SOURCE_DIR}/cmake/guest_symbol_table_stub.cpp")
 endif()
-if(EXISTS "${DATA_INIT_BLOB_ASM}" AND NOT MKW_POYOPC)
+if(EXISTS "${DATA_INIT_BLOB_ASM}" AND NOT MKW_POYO)
     enable_language(ASM)
     set_source_files_properties("${DATA_INIT_BLOB_ASM}" PROPERTIES LANGUAGE ASM SKIP_UNITY_BUILD_INCLUSION ON)
     list(APPEND SOURCES "${DATA_INIT_BLOB_ASM}")
@@ -41,8 +39,8 @@ function(mkw_apply_translated_compile_options target)
 endfunction()
 
 function(mkw_configure_object_target target)
-    if(MKW_POYOPC)  # generated/RuntimeConfig.h (CMakeLists.txt), before the workspace root
-        target_include_directories(${target} PRIVATE "${CMAKE_BINARY_DIR}/poyopc-config")
+    if(MKW_POYO)  # generated/RuntimeConfig.h (CMakeLists.txt), before the workspace root
+        target_include_directories(${target} PRIVATE "${CMAKE_BINARY_DIR}/poyo-config")
     endif()
     target_include_directories(${target} PRIVATE
         "${MKW_RUNTIME_SOURCE_DIR}/include"
@@ -225,10 +223,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     endif()
 endif()
 
-if(MKW_POYOPC)
-    # The bridge to PoyoPC (src/poyo): the runtime's headers and PoyoPC's (whose src/ is on its include path), no
+if(MKW_POYO)
+    # The bridge to Poyo (src/poyo): the runtime's headers and Poyo's (whose src/ is on its include path), no
     # unity batch, no precompiled header.
-    add_library(mkw_poyo_bridge OBJECT ${MKW_POYOPC_SOURCES})
+    add_library(mkw_poyo_bridge OBJECT ${MKW_POYO_SOURCES})
     mkw_configure_object_target(mkw_poyo_bridge)
     target_compile_features(mkw_poyo_bridge PRIVATE cxx_std_20)
     set_target_properties(mkw_poyo_bridge PROPERTIES UNITY_BUILD OFF CXX_STANDARD 20)
@@ -276,8 +274,8 @@ function(mkw_configure_product target)
         set(mkw_gate_objdump "objdump")
     endif()
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    if(MKW_POYOPC)
-        # Nothing translated, no expansion gate. The bridge, PoyoPC, and the Gecko code handler PoyoPC runs (data
+    if(MKW_POYO)
+        # Nothing translated, no expansion gate. The bridge, Poyo, and the Gecko code handler Poyo runs (data
         # read at start-up: Sys/Gecko/codehandler.bin beside the executable).
         target_sources(${target} PRIVATE $<TARGET_OBJECTS:mkw_poyo_bridge>)
         target_link_libraries(${target} PRIVATE poyo_runtime poyo_loader)
@@ -510,7 +508,7 @@ add_custom_target(mkw_release DEPENDS WiiCompiled)
 
 set(MKW_ALL_BUILD_TARGETS
     mkw_runtime_common WiiCompiled)
-if(MKW_POYOPC)
+if(MKW_POYO)
     list(APPEND MKW_ALL_BUILD_TARGETS mkw_poyo_bridge)
 else()
     list(APPEND MKW_ALL_BUILD_TARGETS mkw_base_shared)

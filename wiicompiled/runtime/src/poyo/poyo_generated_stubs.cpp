@@ -1,10 +1,10 @@
-// MKW_POYOPC: what the runtime links from the translation, without one (poyo_bridge.h).
+// MKW_POYO: what the runtime links from the translation, without one (poyo_bridge.h).
 //
 // The translator's tables (the guest code guards, the inlined-leaf list, the code variants, the float ABI table) are
-// empty: PoyoPC compiles what guest memory holds, so nothing is guarded, varied or specialized at build time.
+// empty: Poyo compiles what guest memory holds, so nothing is guarded, varied or specialized at build time.
 //
 // The translated functions the runtime calls by name (a native's fallback to the original code, func_X_body; the
-// guest functions some natives call directly) run the guest code at that address on PoyoPC. A name with a native
+// guest functions some natives call directly) run the guest code at that address on Poyo. A name with a native
 // registered at its address still runs the guest code: the hook lets that one call through (CallGuestOriginal).
 #include "abi_bridge.h"
 #include "guest_code_patch.h"
@@ -54,7 +54,9 @@ MKW_POYO_GUEST_FUNCTION(func_8015D8BC_body, 0x8015D8BCu)
 extern "C" bool G3dCalc_PoyoToMtx33(uint32_t dst, uint32_t src, uint32_t gqr0);
 extern "C" void func_80162798(CpuContext* ctx) {
     CpuContext* const c = ctx ? ctx : &GetPersistentCpuContext();
-    if (PoyoBridge::NativeCodeIntact(0x80162798u) && G3dCalc_PoyoToMtx33(c->gpr[3], c->gpr[4], c->gqr[0])) return;
+    if (PoyoBridge::NativeBodyEnabled(0x80162798u) && PoyoBridge::NativeCodeIntact(0x80162798u) &&
+        G3dCalc_PoyoToMtx33(c->gpr[3], c->gpr[4], c->gqr[0]))
+        return;
     PoyoBridge::CallGuestOriginal(0x80162798u, c);
 }
 MKW_POYO_GUEST_FUNCTION(func_801627CC, 0x801627CCu)
@@ -78,10 +80,10 @@ MKW_POYO_GUEST_FUNCTION(func_801A7FC8_body, 0x801A7FC8u)
 MKW_POYO_GUEST_FUNCTION(func_801A81D4, 0x801A81D4u)
 MKW_POYO_GUEST_FUNCTION(func_801B6708_body, 0x801B6708u)
 MKW_POYO_GUEST_FUNCTION(func_801D66A8, 0x801D66A8u)
-// LCQueueWait (0x801D7AE4): locked-cache DMA is synchronous on PoyoPC, so the queue length is always 0.
+// LCQueueWait (0x801D7AE4): locked-cache DMA is synchronous on Poyo, so the queue length is always 0.
 extern "C" void func_801D7AE4(CpuContext* ctx) {
     CpuContext* const c = ctx ? ctx : &GetPersistentCpuContext();
-    if (PoyoBridge::NativeCodeIntact(0x801D7AE4u)) {
+    if (PoyoBridge::NativeBodyEnabled(0x801D7AE4u) && PoyoBridge::NativeCodeIntact(0x801D7AE4u)) {
         c->gpr[3] = 0;
         return;
     }
@@ -95,7 +97,9 @@ MKW_POYO_GUEST_FUNCTION(func_801E1BB8, 0x801E1BB8u)
 extern "C" bool BrawlMtx_PoyoPSMTXIdentity(uint32_t dstAddr, uint32_t gqr0);
 extern "C" void func_801EC158(CpuContext* ctx) {
     CpuContext* const c = ctx ? ctx : &GetPersistentCpuContext();
-    if (PoyoBridge::NativeCodeIntact(0x801EC158u) && BrawlMtx_PoyoPSMTXIdentity(c->gpr[3], c->gqr[0])) return;
+    if (PoyoBridge::NativeBodyEnabled(0x801EC158u) && PoyoBridge::NativeCodeIntact(0x801EC158u) &&
+        BrawlMtx_PoyoPSMTXIdentity(c->gpr[3], c->gqr[0]))
+        return;
     PoyoBridge::CallGuestOriginal(0x801EC158u, c);
 }
 extern "C" bool BrawlMtx_PoyoPSMTXCopy(uint32_t srcAddr, uint32_t dstAddr, uint32_t gqr0);

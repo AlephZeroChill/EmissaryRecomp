@@ -275,7 +275,7 @@ extern "C" void LCQueueWait_HLE_801a1988(CpuContext*)
     // Synchronous HLE copy completes immediately.
 }
 
-#if MKW_POYOPC
+#if MKW_POYO
 #include "poyo_bridge.h"
 extern "C" void ICInvalidateRange_HLE(uint32_t addr, uint32_t length)
 {
@@ -287,7 +287,7 @@ extern "C" void ICInvalidateRange_HLE(uint32_t addr, uint32_t length)
 
 PPC_NATIVE_OVERRIDE_VOID(801d76a8, Cache_Maintenance_Stub, (), ()); // DCEnable
 PPC_NATIVE_OVERRIDE_VOID(801d77a0, DCZeroRange_HLE, (CpuContext* ctx), (ctx)); // DCZeroRange
-#if MKW_POYOPC
+#if MKW_POYO
 PPC_NATIVE_OVERRIDE_VOID(801d77cc, ICInvalidateRange_HLE, (uint32_t addr, uint32_t length), (addr, length)); // ICInvalidateRange
 #else
 PPC_NATIVE_OVERRIDE_VOID(801d77cc, Cache_Maintenance_Stub, (), ()); // ICInvalidateRange

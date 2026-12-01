@@ -54,6 +54,10 @@
 #include <thread>
 #include <vector>
 
+#if MKW_POYO
+#include "poyo_bridge.h"
+#endif
+
 #if defined(__AVX2__)
 #include <immintrin.h>  // the vector loops' masked loads and stores
 #endif
@@ -2396,12 +2400,8 @@ namespace Async {
 Mode GetMode() {
     static const Mode mode = [] {
         const Config& config = GetConfig();
-#if MKW_POYOPC
-        const char* poyoBodies = std::getenv("BRAWL_POYO_NATIVE_BODIES");
-        const char* poyoAxfx = std::getenv("BRAWL_POYO_AXFX_ASYNC");
-        const bool poyoOn = (poyoBodies == nullptr || poyoBodies[0] != '0') &&
-                            (poyoAxfx == nullptr || poyoAxfx[0] != '0');
-        Mode m = poyoOn ? Mode::kOn : Mode::kOff;  // poyo_bridge.cpp wires all 13 AxfxJoin_* hooks
+#if MKW_POYO
+        Mode m = PoyoBridge::AxfxAsyncEnabled() ? Mode::kOn : Mode::kOff;  // poyo_bridge.cpp wires all 13 AxfxJoin_* hooks
 #else
         Mode m = func_801D7AE4_eabi != nullptr ? Mode::kOn : Mode::kOff;  // vanilla's EABI translation: on; P+: off
 #endif

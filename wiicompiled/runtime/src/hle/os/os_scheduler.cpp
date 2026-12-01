@@ -610,8 +610,8 @@ extern "C" void OSUnlockMutex_HLE(CpuContext* ctx)
 }
 PPC_NATIVE_OVERRIDE_VOID(801DEC90, OSUnlockMutex_HLE, (CpuContext* ctx), (ctx));
 
-#if MKW_POYOPC
-// Uncontended PoyoPC leaf-hook fast paths for OSLockMutex / OSUnlockMutex (~600 pairs/frame):
+#if MKW_POYO
+// Uncontended Poyo leaf-hook fast paths for OSLockMutex / OSUnlockMutex (~600 pairs/frame):
 // No fiber switch, no guest code call, and no redundant disable+restore interrupt mode-bit flip.
 // Returns false on the rare contended/waiter path so poyo_bridge.cpp delegates to the full non-leaf HLE.
 extern "C" bool PoyoTryLockMutex(uint32_t mutexPtr)

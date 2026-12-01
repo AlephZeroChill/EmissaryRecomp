@@ -4,8 +4,8 @@
 
 #include "guest_code_patch.h"
 
-#if MKW_POYOPC
-// PoyoPC compiles what guest memory holds and drops code a store changes (its write tracking): no write traps, no
+#if MKW_POYO
+// Poyo compiles what guest memory holds and drops code a store changes (its write tracking): no write traps, no
 // pristine copies, no interpreter routing, no code variants. Every entry point is a no-op.
 #include "abi_bridge.h"
 #include "poyo_bridge.h"
@@ -1404,4 +1404,4 @@ void RunPatchedGeneral(CpuContext* ctx, uint32_t address) {
 }  // namespace
 
 } // namespace GuestCodePatch
-#endif  // MKW_POYOPC
+#endif  // MKW_POYO

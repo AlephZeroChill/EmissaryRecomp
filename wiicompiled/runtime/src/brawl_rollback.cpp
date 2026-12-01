@@ -18,7 +18,7 @@
 #include "gekkonet.h"
 #include "hle_stubs.h"
 #include "g3d_native.h"
-#if MKW_POYOPC
+#if MKW_POYO
 #include "poyo_bridge.h"
 #endif
 #include <algorithm>
@@ -52,7 +52,7 @@ using Pads = std::array<uint8_t, 256>;
 struct Snapshot {
     int frame = -999;
     CpuContext cpu{};
-#if MKW_POYOPC
+#if MKW_POYO
     alignas(16) uint8_t poyoArch[PoyoBridge::kArchStateBytes]{};
 #endif
     std::vector<uint8_t> bytes;
@@ -333,7 +333,7 @@ template<bool Write> MKW_PPC_FORCE_INLINE void TransferPacked(size_t& cursor,siz
         auto* guest=current.data+offset-current.offset;
         if constexpr(Write) {
             const uint32_t addr=current.guest+uint32_t(offset-current.offset);
-#if MKW_POYOPC
+#if MKW_POYO
             BrawlDirtyMemory::RestoreBytes(guest,bytes,addr&0x3FFFFFFFu,64);
 #else
             std::memcpy(guest,bytes,64);
@@ -353,7 +353,7 @@ template<bool Write> MKW_PPC_FORCE_INLINE void TransferPacked(size_t& cursor,siz
         const uint32_t addr=at->guest+static_cast<uint32_t>(offset-at->offset);
         if(n==64) {
             if constexpr(Write) {
-#if MKW_POYOPC
+#if MKW_POYO
                 BrawlDirtyMemory::RestoreBytes(guest,bytes,addr&0x3FFFFFFFu,64);
 #else
                 std::memcpy(guest,bytes,64);
@@ -361,7 +361,7 @@ template<bool Write> MKW_PPC_FORCE_INLINE void TransferPacked(size_t& cursor,siz
             } else std::memcpy(bytes,guest,64);
         } else {
             if constexpr(Write) {
-#if MKW_POYOPC
+#if MKW_POYO
                 BrawlDirtyMemory::RestoreBytes(guest,bytes,addr&0x3FFFFFFFu,n);
 #else
                 std::memcpy(guest,bytes,n);
@@ -389,7 +389,7 @@ void Save(int frame,CpuContext* ctx) {
         if(differences)++session.regionDifferences;
     }
     s.frame=frame;s.cpu=*ctx;
-#if MKW_POYOPC
+#if MKW_POYO
     PoyoBridge::SaveArchState(s.poyoArch);
 #endif
     if(session.fullSnapshots || session.verifySnapshots) {
@@ -466,7 +466,7 @@ void Load(int frame,CpuContext* ctx) {
         const auto& bytes=session.fullSnapshots?s.bytes:session.incremental.View(frame);
         size_t pos=0;
         for(auto r:session.ranges){
-#if MKW_POYOPC
+#if MKW_POYO
             BrawlDirtyMemory::RestoreBytes(Memory::GetPointer(r.addr,r.size),bytes.data()+pos,r.addr&0x3FFFFFFFu,r.size);
 #else
             std::memcpy(Memory::GetPointer(r.addr,r.size),bytes.data()+pos,r.size);
@@ -485,7 +485,7 @@ void Load(int frame,CpuContext* ctx) {
         }
     }
     *ctx=s.cpu;
-#if MKW_POYOPC
+#if MKW_POYO
     PoyoBridge::LoadArchState(s.poyoArch);
 #endif
     ++session.loads;

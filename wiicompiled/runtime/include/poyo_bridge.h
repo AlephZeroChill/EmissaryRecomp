@@ -1,16 +1,16 @@
 #pragma once
-// MKW_POYOPC (CMakeLists.txt): guest code runs on PoyoPC (src/poyo/poyo_bridge.cpp) instead of translated C++. This
-// header is the runtime's side of the bridge and includes nothing of PoyoPC's, so any runtime file may use it.
+// MKW_POYO (CMakeLists.txt): guest code runs on Poyo (src/poyo/poyo_bridge.cpp) instead of translated C++. This
+// header is the runtime's side of the bridge and includes nothing of Poyo's, so any runtime file may use it.
 //
-// Registers. PoyoPC keeps each guest thread's registers in its own poyopc::State (one per guest fiber, one per host
+// Registers. Poyo keeps each guest thread's registers in its own poyo::State (one per guest fiber, one per host
 // thread outside the fibers); the runtime's natives keep running on CpuContext. The bridge copies between the two at
-// the edges: a native PoyoPC reaches (a hook) gets the persistent CpuContext filled from the State it was called on,
+// the edges: a native Poyo reaches (a hook) gets the persistent CpuContext filled from the State it was called on,
 // and what the native changed goes back; a native calling guest code (InvokeIndirectCpu) hands its CpuContext's
 // registers to the State and takes the State's back after. Fields the CpuContext cannot hold (ps1 of every FPR, the
 // time-base and other SPRs) stay in the State: a value the native did not change keeps them.
 //
-// Memory. PoyoPC's GuestMemory owns the 1 GiB window: Memory::Init adopts its base (memory_access.h's lean window), and
-// the runtime's dirty marks and store-policy reads use PoyoPC's tables (memory_access.h, MKW_POYOPC).
+// Memory. Poyo's GuestMemory owns the 1 GiB window: Memory::Init adopts its base (memory_access.h's lean window), and
+// the runtime's dirty marks and store-policy reads use Poyo's tables (memory_access.h, MKW_POYO).
 
 #include <cstddef>
 #include <cstdint>
@@ -23,19 +23,23 @@ namespace PoyoBridge {
 void Initialize();
 bool Initialized();
 
-// The window: guest address a at Base() + (a & 0x3FFFFFFF). PoyoPC's dirty map (one byte per 64 bytes of the window,
+// The window: guest address a at Base() + (a & 0x3FFFFFFF). Poyo's dirty map (one byte per 64 bytes of the window,
 // the runtime's BrawlDirtyMemory format) and store-policy map (one byte per 4 KiB page; nonzero: the store must take
 // the checked path) are at fixed offsets from it (memory_access.h).
 uint8_t* Base();
 
 // main.dol from the disc (dvd_root/sys/main.dol) and the Gecko code handler (Sys/Gecko/codehandler.bin beside the
-// executable, at 0x80001800) into guest memory, and their functions queued for ahead-of-time compilation. Replaces
-// the translation's embedded data sections. Returns the DOL's entry point.
+// executable, at 0x80001800) into guest memory. Replaces the translation's embedded data sections. Returns the DOL's
+// entry point. Call StartPrecompile() after InstallHooks() to queue ahead-of-time compilation.
 uint32_t LoadBootImage();
 
-// After TranslatedFunctionRegistry::Finalize: every native in the registry becomes a PoyoPC hook at its address, and
+// After TranslatedFunctionRegistry::Finalize: every native in the registry becomes a Poyo hook at its address, and
 // the runtime's mid-function hooks (rollback loop, sound) are set.
 void InstallHooks();
+
+// Starts background ahead-of-time compilation of boot entries queued by LoadBootImage(). Must be called after
+// InstallHooks() so worker threads see the complete hook table and never inline hooked functions.
+void StartPrecompile();
 
 // Runs the guest function at `target` with `ctx`'s registers and returns its registers in `ctx` (lr as it was).
 // ctx is the persistent context (natives, the main thread, the fibers): the calling guest thread's State; any other
@@ -74,5 +78,7 @@ void LogStats(const char* when);
 // Pristine-code check for main.dol functions guarded by native bodies (false if Gecko/mods patched the bytes).
 bool NativeCodeIntact(uint32_t address);
 bool NativeBodyEnabled(uint32_t address);
+// True when Poyo's async AXFX join hooks are enabled (single source of truth for axfx_native.cpp).
+bool AxfxAsyncEnabled();
 
 }  // namespace PoyoBridge

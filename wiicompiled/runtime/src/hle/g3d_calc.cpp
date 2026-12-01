@@ -39,7 +39,7 @@
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
-#if MKW_POYOPC
+#if MKW_POYO
 #include "poyo_bridge.h"
 #endif
 
@@ -1100,7 +1100,7 @@ constexpr uint32_t kLcBase = 0xE0000000u;          // ut::LC::GetBase (MtxCacheM
 constexpr uint32_t kBbTemporary = 0x804A9A80u;     // previous ones at +10/12/14 KiB); GetBillboardMtxTemporary
 constexpr uint32_t kBbFuncTable = 0x8040AAB8u;     // bbFunc[] (lis r30, 0x8041; addi r30, r30, -0x5548)
 
-#if MKW_POYOPC
+#if MKW_POYO
 int32_t GuardIndex(uint32_t address) { return static_cast<int32_t>(address); }
 inline bool CalleeUnpatched(int32_t guard) { return PoyoBridge::NativeCodeIntact(static_cast<uint32_t>(guard)); }
 #else
@@ -2467,7 +2467,7 @@ extern "C" void G3dCalc_EnvTexMtx(CpuContext* ctx) {
 #endif
 }
 
-#if MKW_POYOPC && MKW_LEAN_MEMORY
+#if MKW_POYO && MKW_LEAN_MEMORY
 namespace g3dcalc {
 template <Fn kFn, typename FnPtr>
 inline bool TryLeaf(CpuContext* ctx, FnPtr native) {
@@ -2497,7 +2497,7 @@ inline uint8_t QuantToU8(const PsqFrameStorer& storer, double scalar) {
                              : static_cast<uint8_t>(PsqFrameStorer::Clamp<int8_t>(scaled));
 }
 
-// Host-float Hermite fast path for PoyoPC (same exactness guard as game_natives.cpp's Ops: normal/zero inputs,
+// Host-float Hermite fast path for Poyo (same exactness guard as game_natives.cpp's Ops: normal/zero inputs,
 // FPSCR[NI] active, host FP exception flags clear, and no x86 +-2^-126 pre-round tininess gap; falls back to exact
 // Hermite on any edge case).
 inline bool PlainSingleBits(uint32_t bits) {
@@ -2779,12 +2779,6 @@ extern "C" bool G3dCalc_PoyoToMtx33(uint32_t dst, uint32_t src, uint32_t gqr0) {
         return false;
     g3dcalc::ToMtx33(dst, src);
     return true;
-}
-extern "C" bool G3dCalc_TryKeyFVS32(CpuContext* ctx) {
-    return g3dcalc::TryLeaf<g3dcalc::kKeyFVS32>(ctx, g3dcalc::KeyFVS32Native);
-}
-extern "C" bool G3dCalc_TryKeyFVS48(CpuContext* ctx) {
-    return g3dcalc::TryLeaf<g3dcalc::kKeyFVS48>(ctx, g3dcalc::KeyFVS48Native);
 }
 extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx) {
     return g3dcalc::TryLeaf<g3dcalc::kMtx44Copy>(ctx, g3dcalc::Mtx44CopyNative);

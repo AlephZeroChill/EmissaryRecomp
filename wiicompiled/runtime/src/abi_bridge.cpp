@@ -377,7 +377,7 @@ void TranslatedFunctionRegistry::Finalize() {
     }
 }
 
-#if MKW_POYOPC
+#if MKW_POYO
 std::vector<const TranslatedFunctionInfo*> TranslatedFunctionRegistry::PublishedWinners() {
     std::vector<const TranslatedFunctionInfo*> out;
     if (!RegistryFrozen().load(std::memory_order_acquire)) return out;

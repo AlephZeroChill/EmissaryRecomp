@@ -25,7 +25,7 @@
 
 #include <aurora/gfx.h>
 #include "hle_stubs.h"
-#if MKW_POYOPC
+#if MKW_POYO
 #include "poyo_bridge.h"
 #endif
 
@@ -69,7 +69,7 @@ thread_local CpuContext* t_ctx = nullptr;
 std::mutex s_regs_mutex;
 struct SavedRegs {
     CpuContext cpu{};
-#if MKW_POYOPC
+#if MKW_POYO
     alignas(16) uint8_t poyoArch[PoyoBridge::kArchStateBytes]{};
 #endif
 };
@@ -111,7 +111,7 @@ struct Snapshots {
             uint8_t* guest = at->data + (offset - at->offset);
             if constexpr (Write) {
                 const uint32_t addr = at->guest + uint32_t(offset - at->offset);
-#if MKW_POYOPC
+#if MKW_POYO
                 BrawlDirtyMemory::RestoreBytes(guest, bytes, addr & 0x3FFFFFFFu, n);
 #else
                 std::memcpy(guest, bytes, n);
@@ -217,7 +217,7 @@ void SaveRegs(const void* key) {
     std::lock_guard lock(s_regs_mutex);
     SavedRegs& entry = s_saved_regs[key];
     entry.cpu = Ctx();
-#if MKW_POYOPC
+#if MKW_POYO
     PoyoBridge::SaveArchState(entry.poyoArch);
 #endif
 }
@@ -226,7 +226,7 @@ void RestoreRegs(const void* key) {
     const auto it = s_saved_regs.find(key);
     if (it != s_saved_regs.end()) {
         Ctx() = it->second.cpu;
-#if MKW_POYOPC
+#if MKW_POYO
         PoyoBridge::LoadArchState(it->second.poyoArch);
 #endif
     }
