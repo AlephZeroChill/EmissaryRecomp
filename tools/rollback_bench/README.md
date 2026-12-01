@@ -20,3 +20,25 @@ python3 tools/rollback_bench/bench.py report
 
 Distance 0 plays each frame once. Results go to `build/rollback-bench/` and name each replay by a hash of its
 contents, not by its file name.
+
+## Comparing two builds
+
+`ab.py` answers "is this change faster, and is the game still exact?" with one command:
+
+```sh
+python3 tools/rollback_bench/ab.py ab base=origin/master new=. --until 0.5
+python3 tools/rollback_bench/ab.py check my-branch
+```
+
+A config is a source tree (with its uncommitted changes), a git ref, a folder with a built `WiiCompiled`, or
+`dolphin`; `name=what:K=V` adds environment variables to its runs, so one binary can be compared with a switch on and
+off. Binaries are kept by a key of their sources, so the same sources are built once. Runs of all configs are
+interleaved and compared in pairs, and the answer is a difference with a 95 % interval and a verdict. Any run that
+does not match its replay's checksums fails the comparison. `check` is one run of one replay, for after a rebase.
+
+Run a config against itself (`ab a=X a2=X`) to see how small a difference a campaign can resolve. A rebuilt binary can
+also differ by a percent or more from code layout alone: where a change has a run-time switch, compare one binary
+with the switch on and off.
+
+The setup of the PC (game folder, core copy, replays, CPU sets, locks) is in `build/rollback-bench/ab.json`; the top of
+`ab.py` lists its fields. `ab.py log` shows earlier comparisons and `ab.py bins` the binaries kept.

@@ -53,7 +53,8 @@ DEFAULT_BRAWLONLINE = ROOT.parent / "brawlonline.net"
 BRAWL_ONLINE_NETPLAY = Path.home() / ".config/Brawl Online/netplay"  # a Brawl Online install's netplay folder
 RECOMP_TOML = (
     "video.resolution_multiplier=1.0;video.frame_interpolation_fps=0;video.vsync=false;video.msaa=1;"
-    "video.window_width=1280;video.window_height=720"
+    "video.window_width=1280;video.window_height=720;"
+    "controller.rumble=false"  # a replay's rumble must not reach a controller plugged into the PC
 )
 
 
@@ -456,6 +457,8 @@ def make(engine: str, name: str, args, G, InstanceConfig, RecompInstance):
         "Logger.Options.WriteToFile=False",
         "Logger.Options.WriteToConsole=False",
     ]
+    if engine == "dolphin" and os.environ.get("BENCH_DOLPHIN_EXTRA_CONFIG"):
+        config += os.environ["BENCH_DOLPHIN_EXTRA_CONFIG"].split(";")  # for profiling: more Dolphin settings
     if engine == "dolphin":
         inst = G.make_instance(name, cpu_thread=True, video=args.video, config=config, keep=True)
         inst.boot = "netplay"  # the netplay launcher: the card's NETPLAY.GCT, as Brawl Online's netplay Dolphin
@@ -576,11 +579,17 @@ def run_one(args, engine: str, replay: Replay, distance: int, round_number: int)
                 raise RuntimeError("the game never reached its main menu")
             B.tap(c, 0, ["A"], hold=8, release=60)
         c.call("replay_play", path=str(replay.path), play_anyway=False)
+        # For profilers: BENCH_WINDOW_MARKER names a file that gets the game's process id once the window is under way.
+        marker = os.environ.get("BENCH_WINDOW_MARKER")
         while not raw.exists():
             if time.monotonic() - begin > args.timeout:
                 raise RuntimeError("timed out before the measurement window completed")
             if not inst.is_running():
                 raise GameExited(f"the game exited before completing the window (code {inst.process.poll()})")
+            if marker and not Path(marker).exists():
+                with contextlib.suppress(Exception):
+                    if (c.call("gprb_status").get("current_frame") or 0) >= args.first + 60:
+                        Path(marker).write_text(str(inst.process.pid))
             time.sleep(0.25)
         status = c.call("gprb_status")
         checksums = c.call("gprb_checksums", since=0)
