@@ -7,6 +7,7 @@
 #include "lean_window.h"
 #include "memory.h"
 #include "recomp_mod_loader.h"
+#include "../src/ppc_interpreter_internal.h"
 
 #include <atomic>
 #include <cstdio>
@@ -240,7 +241,7 @@ void TestTail() {
 }
 
 #if MKW_LEAN_MEMORY
-// A store to code through a MEM1 mirror takes the checked path (the mirror's chunks carry MEM1's store policy) and is
+// A store to code through a MEM1 mirror takes the checked path (the mirror's pages carry MEM1's store policy) and is
 // reported at the code's own address.
 void TestCodeWriteThroughMirror() {
     constexpr uint32_t kCode = 0x80004000u;
@@ -258,12 +259,90 @@ void TestCodeWriteThroughMirror() {
     MemoryInline::FlatWrite32(0x86004000u, 0x60000000u);
     Check(RecompMod::g_testLastExecutableWrite.load() == kCode, "a code store through a mirror reaches the code check");
     Check(MemoryInline::FlatRead32(kCode) == 0x60000000u, "and lands in MEM1");
+    // The policy is per 4 KiB page: the code page and the page before it (a store starting there may end in the code)
+    // are flagged, their other neighbours are not; a store from the page before that ends in the code reaches the code
+    // check, one that stays below it does not.
+    Check(MemoryInline::LeanStoreNeedsPolicy(kCode - 1u) && !MemoryInline::LeanStoreNeedsPolicy(kCode - 0x1001u) &&
+              !MemoryInline::LeanStoreNeedsPolicy(kCode + 0x1000u) && !MemoryInline::LeanStoreNeedsPolicy(0x86000000u + 0x5000u),
+          "only the code page and the page before it are flagged");
+    RecompMod::g_testLastExecutableWrite.store(0);
+    MemoryInline::FlatWrite32(kCode - 8u, 0x11223344u);
+    Check(RecompMod::g_testLastExecutableWrite.load() == 0, "a store below the code page is not a code store");
+    MemoryInline::FlatWrite32(kCode - 2u, 0x55667788u);
+    Check(RecompMod::g_testLastExecutableWrite.load() == kCode - 2u, "a store ending in the code page reaches the code check");
+    Check(MemoryInline::FlatRead32(kCode - 2u) == 0x55667788u, "and lands in MEM1");
     RecompMod::g_executableWriteGuardPages[kCode >> RecompMod::kExecutableWriteGuardPageShift].store(0);
     RecompMod::g_executableWriteGuardMidPages[kCode >> RecompMod::kExecutableWriteGuardMidPageShift].store(0);
     RecompMod::g_executableWriteGuardCoarsePages[kCode >> RecompMod::kExecutableWriteGuardCoarsePageShift].store(0);
     RecompMod::g_executableWriteGuardEnabled.store(false);
     Memory::RefreshWritableFastPathsForExecutableRanges();
     std::printf("code store through a mirror: ok\n");
+}
+
+// Head-open pages (recomp_mod_loader.h, RefreshLeanStorePolicy): a guarded page that is head-open leaves the page before
+// it clear (a store starting there may write its first bytes inline), in every view and mirror; a guarded page that is not
+// still flags the page before. JitGuardedLine keeps a page's first line untested unless the page before is flagged too.
+void TestHeadOpenPage() {
+    using namespace RecompMod;
+    constexpr uint32_t kOpen = 0x8105E000u, kClosed = 0x80F20000u;
+    const auto guard = [](uint32_t page, uint8_t on) {
+        g_executableWriteGuardPages[page >> kExecutableWriteGuardPageShift].store(on);
+        g_executableWriteGuardMidPages[page >> kExecutableWriteGuardMidPageShift].store(on);
+        g_executableWriteGuardCoarsePages[page >> kExecutableWriteGuardCoarsePageShift].store(on);
+        // the uncached view, as RegisterExecutableRange registers it
+        const uint32_t uncached = page + 0x40000000u;
+        g_executableWriteGuardPages[uncached >> kExecutableWriteGuardPageShift].store(on);
+        g_executableWriteGuardMidPages[uncached >> kExecutableWriteGuardMidPageShift].store(on);
+        g_executableWriteGuardCoarsePages[uncached >> kExecutableWriteGuardCoarsePageShift].store(on);
+    };
+    g_executableWriteGuardEnabled.store(true);
+    guard(kOpen, 1);
+    guard(kClosed, 1);
+    g_headOpenPages[HeadOpenIndex(kOpen)].store(1);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    bool open = true, closed = true;
+    GuestMemoryMap::ForEachAlias(GuestMemoryMap::Bank::Mem1, kOpen - Memory::kMem1CachedBase, [&](uint32_t alias) {
+        open = open && MemoryInline::LeanStoreNeedsPolicy(alias) && !MemoryInline::LeanStoreNeedsPolicy(alias - 1u);
+    });
+    GuestMemoryMap::ForEachAlias(GuestMemoryMap::Bank::Mem1, kClosed - Memory::kMem1CachedBase, [&](uint32_t alias) {
+        closed = closed && MemoryInline::LeanStoreNeedsPolicy(alias) && MemoryInline::LeanStoreNeedsPolicy(alias - 1u);
+    });
+    Check(open, "a head-open guarded page is flagged, the page before it is not (every view)");
+    Check(closed, "a guarded page that is not head-open flags the page before it (every view)");
+    // A store from the page before that ends in the head-open page's first bytes is inline (no code check); one starting
+    // in the page is checked.
+    g_testLastExecutableWrite.store(0);
+    MemoryInline::FlatWrite32(kOpen - 2u, 0x55667788u);
+    Check(g_testLastExecutableWrite.load() == 0, "a store ending in a head-open page's first bytes is inline");
+    Check(MemoryInline::FlatRead32(kOpen - 2u) == 0x55667788u, "and lands in MEM1");
+    MemoryInline::FlatWrite32(kOpen + 4u, 0x01020304u);
+    Check(g_testLastExecutableWrite.load() == kOpen + 4u, "a store inside a head-open page reaches the code check");
+    g_testLastExecutableWrite.store(0);
+    MemoryInline::FlatWrite32(kClosed - 2u, 0x55667788u);
+    Check(g_testLastExecutableWrite.load() == kClosed - 2u, "a store ending in a closed code page reaches the code check");
+#if MKW_LEAN_DIRTY_MARKS
+    // JitGuardedLine: with the guard hook installed, every line of a guarded page is guarded except the head-open page's
+    // first line (its page before is clear); the closed page's first line is guarded.
+    auto* const hook = BrawlDirtyMemory::guardedWritten;
+    if (hook == nullptr) BrawlDirtyMemory::guardedWritten = [](uint32_t, size_t) {};
+    const auto line = [](uint32_t address) {
+        return PpcInterpreter::detail::JitGuardedLine(address & ~MemoryInline::kLeanMask, (address & MemoryInline::kLeanMask) >> 6);
+    };
+    Check(!line(kOpen) && line(kOpen + 64u) && line(kOpen + 0xFC0u), "a head-open page's first line is not guarded, the rest is");
+    Check(!line(kOpen + 0x40000000u) && line(kOpen + 0x40000040u), "in the uncached view too");
+    Check(line(kClosed) && line(kClosed + 64u), "a closed code page's first line is guarded");
+    Check(!line(kOpen - 64u), "the page before a code page holds no guarded line");
+    BrawlDirtyMemory::guardedWritten = hook;
+#endif
+    // Clearing head-open (a Protect range over the page) flags the page before again.
+    g_headOpenPages[HeadOpenIndex(kOpen)].store(0);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    Check(MemoryInline::LeanStoreNeedsPolicy(kOpen - 1u), "a page no longer head-open flags the page before again");
+    guard(kOpen, 0);
+    guard(kClosed, 0);
+    g_executableWriteGuardEnabled.store(false);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    std::printf("head-open pages: ok\n");
 }
 #endif
 
@@ -276,6 +355,7 @@ int main() {
     TestTail();
 #if MKW_LEAN_MEMORY
     TestCodeWriteThroughMirror();
+    TestHeadOpenPage();
 #endif
     if (g_failures == 0) std::printf("guest memory map tests passed\n");
     return g_failures == 0 ? 0 : 1;

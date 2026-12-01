@@ -3,7 +3,7 @@
 //
 // Every op does what its handler in ppc_interpreter.cpp (RunOp) does, in the same order of effects: a load reads, then
 // writes its register, then an update form writes rA; a store that leaves the lean window's fast path (the policy byte of
-// its 64 KiB chunk is set: MMIO, executable pages, anything outside the guest regions) calls the same routine the
+// its first byte's 4 KiB page is set: MMIO, guarded code in the page or the next (unless head-open), anything outside the guest regions) calls the same routine the
 // interpreter's FlatWriteN ends in for such a chunk, before rA is written, so an access violation it throws leaves rA as
 // it was. A guest access is [r12 + (ea & kLeanMask)] (memory_access.h): loads are and, load, byte swap; stores are the
 // policy test, the swapped bytes, then the dirty marks (LeanTryStore's 16-bit pair).
@@ -25,7 +25,7 @@
 //    write, plus the constants addi and the update forms add) with no call, Generic op or mtspr between them, and the
 //    bytes they write lie in at most kGroupSpanMax bytes. The leader tests the range policy of the chunk of the range's
 //    first byte (that chunk and the next: the range lies in them) and marks the range's blocks; a range that straddles a
-//    1 GiB view starts in chunk 0x3FFF, which is flagged, so a clear test also proves every member's canonical address
+//    1 GiB view starts in the window's last page, which is flagged, so a clear test also proves every member's canonical address
 //    lies in the range the leader computed.
 //  * A leader whose test fails for another reason than the next chunk does a precise test; if its own chunk is flagged
 //    or the range crosses into the flagged next chunk, it stores through the shim and then either finds the range plain
@@ -254,7 +254,8 @@ using CG = Xbyak::CodeGenerator;
 #if !MKW_LEAN_MEMORY
 #error "the x86-64 JIT is built for lean memory only"
 #endif
-static_assert(MemoryInline::kLeanPolicyShift == 16, "the policy byte index below shifts by 16");
+static_assert(MemoryInline::kLeanPolicyShift == 12, "the policy byte index below shifts by 12 (a 4 KiB page)");
+constexpr uint32_t kPolicyPage = 1u << MemoryInline::kLeanPolicyShift;
 
 constexpr int kPolicyDisp = static_cast<int>(MemoryInline::kLeanPolicyOffset);
 constexpr int kRangePolicyDisp = static_cast<int>(MemoryInline::kLeanRangePolicyOffset);
@@ -262,7 +263,7 @@ constexpr int kDirtyDisp = static_cast<int>(MemoryInline::kLeanDirtyOffset);
 constexpr uint32_t kMask = MemoryInline::kLeanMask;
 static_assert(kMask == 0x3FFFFFFFu, "the code below assumes the 1 GiB lean window");
 // A store group's bytes: at most three blocks from any start (the pair of marks from the first byte's block covers 65
-// bytes from any start, the mark of the last byte's block the third), far less than a policy chunk.
+// bytes from any start, the mark of the last byte's block the third), far less than a policy page.
 constexpr int kGroupSpanMax = 129;
 constexpr int kGroupOnePair = 65;
 enum : uint8_t { kRoleSingle = 0, kRoleLeader = 1, kRoleMember = 2 };
@@ -1055,10 +1056,12 @@ struct StoreDCold {
             Resolve(a, slow);
         }
         Patches real{};
-        if (leader && !fault) {  // rsi = the range's chunk, cx = the low half of its canonical first byte
+        if (leader && !fault) {  // rsi = the range's page, ecx = its canonical first byte
             a.cmp(a.byte[kLean + rsi + kPolicyDisp], 0);
             real.Add(EmitJcc(a, kNe));
-            a.cmp(cx, 0x10000 - span);
+            a.mov(edi, ecx);  // the first byte's offset in its page: the range reaches the next page past kPolicyPage - span
+            a.and_(edi, kPolicyPage - 1);
+            a.cmp(edi, static_cast<int>(kPolicyPage - span));
             real.Add(EmitJcc(a, kA));
             a.mov(rdi, reinterpret_cast<uintptr_t>(&g_groups.rangeBack));  // rdi: no op value lives in it
             a.inc(a.qword[rdi]);
@@ -1421,7 +1424,7 @@ uint32_t EmitLmw(BlockEmitter& e, const Op& o) {
 }
 
 // stmw: the interpreter does one FlatWrite32 per register. The words are 4 bytes apart and cover at most 128 bytes, so
-// they start in the chunk of the first word or the one of the last (a policy byte per 64 KiB: test those two) and
+// they start in the page of the first word or the one of the last (a policy byte per 4 KiB: test those two) and
 // the pairs of dirty marks they set are the union of the pair at the first word's block and the pair at the last word's
 // (at most 2 blocks apart). If either chunk is flagged, a shim runs the whole per-word loop as the interpreter does.
 struct StmwCold {
