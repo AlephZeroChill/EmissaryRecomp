@@ -2655,12 +2655,81 @@ bool PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr
     *outF1 = f1;
     return true;
 }
+bool PoyoKeyFVS96(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    const Settings& s = Config();
+    if (s.mode != kNative || s.off[kKeyFVS96]) return false;
+    const uint32_t gqr3 = gqr[3];
+    const uint32_t t3l = (gqr3 >> 16) & 7u, t3s = gqr3 & 7u;
+    if (!LeanReady() || !TrackHeaderOk(track) || (t3l != 5u && t3l != 7u) || (t3s != 5u && t3s != 7u)) return false;
+    const uint32_t numKeys = GuestLoad16(track);
+    const uint32_t first = track + 8u;
+    const uint32_t last = track + (numKeys - 1u) * 12u + 8u;
+    double f1;
+    if (frame <= GuestLoadFloat(first)) {
+        f1 = GuestLoadFloat(first + 4u);
+    } else if (GuestLoadFloat(last) <= frame) {
+        f1 = GuestLoadFloat(last + 4u);
+    } else {
+        const PsqLoader keyValue(gqr3);
+        const PsqFrameStorer storeIndex(gqr3);
+        const double f3 = SubSingle(frame, GuestLoadFloat(first));
+        const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
+        const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
+        uint32_t key = track + idx * 12u + 8u;
+        if (frame < GuestLoadFloat(key)) {
+            do key -= 12u;
+            while (frame < GuestLoadFloat(key));
+        } else {
+            do key += 12u;
+            while (GuestLoadFloat(key) <= frame);
+            key -= 12u;
+        }
+        const double k0 = GuestLoadFloat(key);
+        if (frame == k0) {
+            f1 = GuestLoadFloat(key + 4u);
+        } else {
+            f1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(GuestLoadFloat(key + 12u), k0), GuestLoadFloat(key + 4u),
+                             GuestLoadFloat(key + 16u), GuestLoadFloat(key + 8u), GuestLoadFloat(key + 20u));
+        }
+    }
+    *outF1 = f1;
+    return true;
+}
+
+bool PoyoCameraMtx(uint32_t handle, uint32_t out, uint32_t gqr0, uint32_t* outR3) {
+    const Settings& s = Config();
+    if (s.mode != kNative || s.off[kCameraMtx] || gqr0 != 0 || !LeanReady()) return false;
+    if (out == 0) {
+        *outR3 = handle;
+        return true;
+    }
+    const uint32_t cam = GuestLoad32(handle);
+    if (cam == 0) {
+        *outR3 = handle;
+        return true;
+    }
+    if ((GuestLoad32(cam + 0x70u) & 8u) == 0) return false;
+    if ((cam != out && Overlap(cam, 48u, out, 48u)) || !OneView(cam, 48u) || !PlainRange(out, 48u)) return false;
+    uint8_t* const m = Window();
+    const uint32_t c = Canonical(out);
+    CopyPsqRows(m + c, m + Canonical(cam), 3);
+    MarkPair(c);
+    MarkPair(c + 40u);
+    *outR3 = cam;
+    return true;
+}
 }  // namespace g3dcalc
 extern "C" bool G3dCalc_PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
     return g3dcalc::PoyoKeyFVS32(r2, track, frame, gqr, outF1);
 }
 extern "C" bool G3dCalc_PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
     return g3dcalc::PoyoKeyFVS48(r2, track, frame, gqr, outF1);
+}
+extern "C" bool G3dCalc_PoyoKeyFVS96(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    return g3dcalc::PoyoKeyFVS96(r2, track, frame, gqr, outF1);
+}
+extern "C" bool G3dCalc_PoyoCameraMtx(uint32_t handle, uint32_t out, uint32_t gqr0, uint32_t* outR3) {
+    return g3dcalc::PoyoCameraMtx(handle, out, gqr0, outR3);
 }
 extern "C" bool G3dCalc_PoyoToMtx33(uint32_t dst, uint32_t src, uint32_t gqr0) {
     if (gqr0 != 0 || !g3dcalc::LeanReady() || !g3dcalc::OneView(src, 48u) || !g3dcalc::PlainRange(dst, 36u))

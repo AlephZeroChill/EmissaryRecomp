@@ -1291,7 +1291,12 @@ bool s_compiled = true;  // G3D_NATIVE_COMPILED (default on)
 // makes the same calls in the same order. 1: replayed at once on the game thread (checks that the recording is
 // complete: frames must be identical to G3D_NATIVE_ASYNC=0).
 // ---------------------------------------------------------------------------------------------------------------
+#if MKW_POYOPC
+// Under PoyoPC with early present, inline native draws avoid DrawWorker spin + end_frame GX-sync stalls (-0.13 ms/update).
+int s_async = 0;
+#else
 int s_async = 2;  // G3D_NATIVE_ASYNC (default 2 = draw worker + vertex-state carry, the verified/timed mode; 0 = inline)
+#endif
 bool s_carry = true;  // G3D_NATIVE_CARRY (async 2): the worker carries the vertex state (0: the game thread mirrors it)
 bool s_takeBackMirror = true;  // G3D_NATIVE_TAKEBACK: mirror (default) or wait (MaterializeVertexState)
 uint64_t s_pendingFirst = 0;   // game thread: the first deferred job since it last took the vertex state back

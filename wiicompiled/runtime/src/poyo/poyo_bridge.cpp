@@ -53,6 +53,8 @@ extern "C" void G3dCalc_CalcViewLC(CpuContext* ctx);
 extern "C" void G3dCalc_CameraMtx(CpuContext* ctx);
 extern "C" bool G3dCalc_PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1);
 extern "C" bool G3dCalc_PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1);
+extern "C" bool G3dCalc_PoyoKeyFVS96(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1);
+extern "C" bool G3dCalc_PoyoCameraMtx(uint32_t handle, uint32_t out, uint32_t gqr0, uint32_t* outR3);
 extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx);
 extern "C" bool G3dCalc_TryLightSettingCopy(CpuContext* ctx);
 extern "C" bool G3dCalc_TryMemcpy(CpuContext* ctx);
@@ -631,6 +633,31 @@ poyopc::HookResult DirectKeyFVS48Hook(State& s, void* user) noexcept {
     return poyopc::HookResult::Return;
 }
 
+poyopc::HookResult DirectKeyFVS96Hook(State& s, void* user) noexcept {
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    if (guard && guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]]
+        return poyopc::HookResult::RunOriginal;
+    SyncHostNiMirror(s.fpscr);
+    double outF1 = 0.0;
+    double frame;
+    std::memcpy(&frame, &s.fpr[1].ps0, sizeof frame);
+    if (!G3dCalc_PoyoKeyFVS96(s.gpr[2], s.gpr[3], frame, s.gqr, &outF1)) return poyopc::HookResult::RunOriginal;
+    uint64_t bits;
+    std::memcpy(&bits, &outF1, sizeof bits);
+    s.fpr[1].ps0 = s.fpr[1].ps1 = bits;
+    return poyopc::HookResult::Return;
+}
+
+poyopc::HookResult DirectCameraMtxHook(State& s, void* user) noexcept {
+    const auto* guard = static_cast<const CodeGuard*>(user);
+    if (guard && guard->intact.load(std::memory_order_relaxed) == 0) [[unlikely]]
+        return poyopc::HookResult::RunOriginal;
+    uint32_t r3 = s.gpr[3];
+    if (!G3dCalc_PoyoCameraMtx(s.gpr[3], s.gpr[4], s.gqr[0], &r3)) return poyopc::HookResult::RunOriginal;
+    s.gpr[3] = r3;
+    return poyopc::HookResult::Return;
+}
+
 poyopc::HookResult LeafG3dHook(State& s, void* user) noexcept {
     const auto* b = static_cast<const BodyHookBinding*>(user);
     if (t_bypass == b->address) {
@@ -1145,10 +1172,14 @@ void InstallHooks() {
             g_g3dCalcBodiesOn = true;
             addBody(0x801A5414u, &G3dCalc_CalcSkinning);
             addBody(0x801A3D68u, &G3dCalc_CalcViewLC);
-            if (hookSmall) addBody(0x801A7DBCu, &G3dCalc_CameraMtx);
+            if (hookSmall) {
+                g_engine->SetLeafHook(0x801A7DBCu, &DirectCameraMtxHook, RegisterCodeGuard(0x801A7DBCu));
+                ++bodyHooks;
+            }
             g_engine->SetLeafHook(0x801943DCu, &DirectKeyFVS32Hook, RegisterCodeGuard(0x801943DCu));
             g_engine->SetLeafHook(0x8019426Cu, &DirectKeyFVS48Hook, RegisterCodeGuard(0x8019426Cu));
-            bodyHooks += 2;
+            g_engine->SetLeafHook(0x80194140u, &DirectKeyFVS96Hook, RegisterCodeGuard(0x80194140u));
+            bodyHooks += 3;
             if (hookSmall) addLeaf(0x80162C04u, &LeafG3dHook, &G3dCalc_TryMtx44Copy);
             addLeaf(0x801B6708u, &LeafG3dHook, &G3dCalc_TryLightSettingCopy);
             if (hookSmall) addLeaf(0x80004338u, &LeafG3dHook, &G3dCalc_TryMemcpy, false, false, /*cr0=*/true);
