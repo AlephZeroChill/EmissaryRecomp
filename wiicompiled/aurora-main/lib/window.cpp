@@ -713,6 +713,43 @@ SDL_DisplayID display_for_window_rect() {
   }
   return SDL_GetDisplayForRect(&rect);
 }
+
+// The refresh Exclusive takes for targetHz frames a second, of the display's modes at the desktop's size: the fastest
+// one, up to the desktop's own refresh, that is a whole multiple of the target (240 Hz for 120 or 60 on a 240 Hz
+// screen), so each frame stays an equal number of refreshes on a fixed-rate screen. Switching to exactly the target
+// put a G-Sync / FreeSync screen at its fastest refresh with the frames: there the screen goes in and out of following
+// them and flickers (bug report #419, 240 Hz G-Sync screen set to 120 Hz for 120 fps: "my monitor always gets weird
+// flickering issues bc of Adaptive-Sync"). False when no mode is a multiple (120 on a 144 Hz screen).
+bool multiple_refresh_mode(SDL_DisplayID display, const SDL_DisplayMode& desktop, float targetHz,
+                           SDL_DisplayMode& out) {
+  int count = 0;
+  SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &count);
+  if (modes == nullptr) {
+    return false;
+  }
+  const float highest = std::max(desktop.refresh_rate, targetHz) * 1.01f;
+  const SDL_DisplayMode* best = nullptr;
+  for (int i = 0; i < count; ++i) {
+    const SDL_DisplayMode* mode = modes[i];
+    if (mode->w != desktop.w || mode->h != desktop.h || mode->pixel_density != desktop.pixel_density ||
+        mode->refresh_rate < targetHz * 0.99f || mode->refresh_rate > highest) {
+      continue;
+    }
+    // 239.76 Hz counts as 2 x 120.
+    const float times = mode->refresh_rate / targetHz;
+    if (std::fabs(times - std::round(times)) > 0.01f * std::round(times)) {
+      continue;
+    }
+    if (best == nullptr || mode->refresh_rate > best->refresh_rate) {
+      best = mode;
+    }
+  }
+  if (best != nullptr) {
+    out = *best;
+  }
+  SDL_free(modes);
+  return best != nullptr;
+}
 } // namespace
 
 void set_display_mode(AuroraDisplayMode mode) {
@@ -772,8 +809,9 @@ void set_display_mode(AuroraDisplayMode mode) {
     const uint32_t interpolationFps = aurora_get_frame_interpolation_fps();
     const float targetHz = interpolationFps > 60 ? static_cast<float>(interpolationFps) : 60.0f;
     SDL_DisplayMode closest{};
-    if (desktop == nullptr ||
-        !SDL_GetClosestFullscreenDisplayMode(display, desktop->w, desktop->h, targetHz, true, &closest)) {
+    if (desktop == nullptr || (!multiple_refresh_mode(display, *desktop, targetHz, closest) &&
+                               !SDL_GetClosestFullscreenDisplayMode(display, desktop->w, desktop->h, targetHz, true,
+                                                                    &closest))) {
       Log.warn("No exclusive fullscreen mode near {:.0f} Hz is available: {}", targetHz, SDL_GetError());
       return;
     }
