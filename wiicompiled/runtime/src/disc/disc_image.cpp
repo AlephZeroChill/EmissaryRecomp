@@ -144,6 +144,7 @@ class IsoDisc final : public RawDisc {
 public:
     explicit IsoDisc(std::unique_ptr<HostFile> file) : m_file(std::move(file)) {}
     bool Read(uint64_t offset, size_t length, uint8_t* dst) override { return m_file->ReadAt(offset, length, dst); }
+    uint64_t Size() const override { return m_file->Size(); }
 
 private:
     std::unique_ptr<HostFile> m_file;
@@ -155,6 +156,8 @@ public:
     static constexpr uint64_t kAbsent = ~uint64_t{0};
     BlockMapDisc(std::unique_ptr<HostFile> file, uint64_t blockSize, std::vector<uint64_t> fileOffsets)
         : m_file(std::move(file)), m_blockSize(blockSize), m_fileOffsets(std::move(fileOffsets)) {}
+
+    uint64_t Size() const override { return m_fileOffsets.size() * m_blockSize; }
 
     bool Read(uint64_t offset, size_t length, uint8_t* dst) override {
         while (length > 0) {
@@ -202,6 +205,8 @@ public:
             std::vector<uint64_t> pointers)
         : m_file(std::move(file)), m_blockSize(blockSize), m_dataOffset(dataOffset), m_compressedSize(compressedSize),
           m_pointers(std::move(pointers)), m_block(blockSize), m_in(blockSize + 64) {}
+
+    uint64_t Size() const override { return m_pointers.size() * uint64_t{m_blockSize}; }
 
     bool Read(uint64_t offset, size_t length, uint8_t* dst) override {
         while (length > 0) {
@@ -364,6 +369,11 @@ std::unique_ptr<RawDisc> OpenGcz(std::unique_ptr<HostFile> file, OpenError& kind
         pointers[i] = ReadLe64(&raw[i * 8ull]);
     }
     const uint64_t dataOffset = sizeof(header) + uint64_t{blocks} * 12;
+    if (dataOffset + compressedSize > file->Size()) {
+        kind = OpenError::Damaged;
+        error = "the GCZ file is truncated (copy or download it again)";
+        return nullptr;
+    }
     return std::make_unique<GczDisc>(std::move(file), blockSize, dataOffset, compressedSize, std::move(pointers));
 #else
     (void)file;
@@ -499,6 +509,12 @@ OpenResult OpenWiiPartition(std::unique_ptr<RawDisc> disc, Format format) {
     const uint64_t clusters = (uint64_t{ReadBe32(ticket + 0x2BC)} << 2) / kClusterSize;
     if (clusters == 0) {
         return fail(OpenError::Damaged, "the game partition is empty");
+    }
+    // A cut-off copy (an interrupted download or copy) otherwise opens, and its later files fail only when the game
+    // reads them, mid-play.
+    if (dataBase + clusters * kClusterSize > disc->Size()) {
+        return fail(OpenError::Damaged, "the image is truncated: it ends before the game's data does (copy or "
+                                        "download it again)");
     }
     auto data = std::make_unique<WiiPartition>(std::move(disc), titleKey, dataBase, clusters);
     uint8_t boot[0x20];

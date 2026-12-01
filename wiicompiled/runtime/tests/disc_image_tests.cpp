@@ -670,6 +670,14 @@ int main() {
         Bytes truncatedRvz = MakeWia(game, iso, {true, Method::Zstd, 0x8000, true});
         truncatedRvz.resize(truncatedRvz.size() - 100);
         CheckFails("truncated rvz", dir / "short.rvz", truncatedRvz, E::Damaged);
+        Bytes truncatedIso(iso.begin(), iso.begin() + kDataStart + (kClusters / 2) * kCluster);
+        CheckFails("truncated iso", dir / "short.iso", truncatedIso, E::Damaged);
+        Check(DvdRoot::Probe(dir / "short.iso") == 3, "DvdRoot::Probe of a truncated image");
+#if defined(DISC_HAVE_ZLIB)
+        Bytes truncatedGcz = MakeGcz(iso, 0x4000);
+        truncatedGcz.resize(truncatedGcz.size() - 100);
+        CheckFails("truncated gcz", dir / "short.gcz", truncatedGcz, E::Damaged);
+#endif
         Bytes badKey = iso;
         badKey[kPartition + 0x1F1] = 1;
         CheckFails("korean common key", dir / "korean.iso", badKey, E::Unsupported);

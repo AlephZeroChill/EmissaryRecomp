@@ -825,6 +825,10 @@ add_test(NAME mkw_disc_image_tests COMMAND mkw_disc_image_tests)
 # Checks a real image against its extraction (needs a game, so not a test): mkw_disc_image_compare <DATA> <image>...
 add_executable(mkw_disc_image_compare EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/tests/disc_image_compare.cpp")
 target_link_libraries(mkw_disc_image_compare PRIVATE mkw::disc)
+if(MINGW)
+    # Its entry point is wmain (Unicode paths), which MinGW links only with -municode.
+    target_link_options(mkw_disc_image_compare PRIVATE -municode)
+endif()
 target_compile_features(mkw_disc_image_compare PRIVATE cxx_std_20)
 
 add_executable(mkw_runtime_config_tests "${CMAKE_CURRENT_LIST_DIR}/tests/runtime_config_tests.cpp")

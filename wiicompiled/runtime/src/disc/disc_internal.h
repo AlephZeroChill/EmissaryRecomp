@@ -33,6 +33,8 @@ class RawDisc {
 public:
     virtual ~RawDisc() = default;
     virtual bool Read(uint64_t offset, size_t length, uint8_t* dst) = 0;
+    // How far the disc's bytes reach: the file for a plain image, the block map for the others.
+    virtual uint64_t Size() const = 0;
 };
 
 std::unique_ptr<RawDisc> OpenIso(std::unique_ptr<HostFile> file);
