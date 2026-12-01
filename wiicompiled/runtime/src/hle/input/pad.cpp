@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include <SDL3/SDL_keyboard.h>
 #include <aurora/aurora.h>
 #include <dolphin/pad.h>
+#include <dolphin/pad_b0xx.h>
 
 extern "C" int g_gxFrameCount;  // gx_utils.cpp: display copies made
 
@@ -138,6 +140,20 @@ void ApplyKeyboardConfig() {
     } catch (const std::exception&) {
         return;  // the game's own config reader reports a broken Config.toml
     }
+    // The layout ("stock" or "b0xx") and the B0XX keys ([gc_keyboard_b0xx], an absent key keeps its default, ""
+    // unbinds it) whether or not `enabled` is set: the in-game menu's switch can turn the keyboard on.
+    if (const auto layout = RuntimeConfigFile::FindConfigValue<std::string>(table, "gc_keyboard", "layout")) {
+        std::string lower = *layout;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        PADSetKeyboardLayout(lower == "b0xx" ? PAD_KEYBOARD_LAYOUT_B0XX : PAD_KEYBOARD_LAYOUT_STOCK);
+    }
+    for (int input = 0; input < PAD_B0XX_INPUT_COUNT; ++input) {
+        const auto b0xxInput = static_cast<PADB0xxInput>(input);
+        if (const auto name = RuntimeConfigFile::FindConfigValue<std::string>(table, "gc_keyboard_b0xx",
+                                                                              PADB0xxInputConfigKey(b0xxInput)))
+            PADSetB0xxKeyBinding(b0xxInput, name->empty() ? PAD_KEY_INVALID : KeyFromName(*name));
+    }
     const auto enabled = RuntimeConfigFile::FindConfigValue<bool>(table, "gc_keyboard", "enabled");
     if (!enabled) return;  // no launcher setting: the in-game menu's own choice stands
     u32 loaded = 0;
@@ -228,6 +244,15 @@ void PAD_HLE_PumpHostEvents()
 bool PAD_HLE_PeekLocalPads(FrameInput::GcPad* pads)
 {
     if (WiiRemoteInput::ScriptActive() || std::getenv("BRAWL_PAD_SCRIPT") != nullptr) return false;
+    // SDL_UpdateJoysticks refreshes the controllers, but the keyboard and mouse change only when events are pumped.
+    // Without a pump, a look between frames (input suggestions, the core's read after a rollback) would see the
+    // keys as of the last present. Only when a port plays the keyboard: controller players skip the pump.
+    bool keyboardPort = false;
+    for (uint32_t port = 0; port < PAD_CHANMAX && !keyboardPort; ++port) {
+        u32 count = 0;
+        keyboardPort = PADGetKeyButtonBindings(port, &count) != nullptr;
+    }
+    if (keyboardPort) PAD_HLE_PumpHostEvents();
     SDL_UpdateJoysticks();
     PADStatus statuses[PAD_CHANMAX]{};
     PADPeek(statuses);

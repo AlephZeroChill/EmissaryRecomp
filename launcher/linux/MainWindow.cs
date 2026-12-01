@@ -873,7 +873,8 @@ sealed class MainWindow : Window
             FillPadTable();
         }, Card)));
 
-        // Keyboard: player 1's GameCube controller (Config.toml [gc_keyboard], applied by the runtime's pad start).
+        // Keyboard: player 1's GameCube controller (Config.toml [gc_keyboard], applied by the runtime's pad start). Two
+        // layouts ([gc_keyboard] layout): stock, a key per button and stick direction, and B0XX ([gc_keyboard_b0xx]).
         var useKeyboard = new CheckBox
         {
             Content = "Use the keyboard and mouse as player 1's controller", FontWeight = FontWeight.Bold, Margin = new Thickness(0, 4, 0, 4),
@@ -882,48 +883,83 @@ sealed class MainWindow : Window
         keyboard.Children.Add(useKeyboard);
         keyboard.Children.Add(Note("Click a control, then press the key for it, or click the control again with the mouse button you want " +
                                    "(Escape cancels, Delete clears). It replaces the gamepad on port 1; the game's F10 menu has the same settings."));
-        var keyTable = new Grid
+        Grid KeyTable(string section, (string key, string label, string defaults)[] controls, int rows, List<PaperButton> keyButtons)
         {
-            ColumnDefinitions = new ColumnDefinitions("Auto,Auto,Auto,Auto"), RowDefinitions = new RowDefinitions(string.Join(",", Enumerable.Repeat("Auto", 10))),
-            Margin = new Thickness(0, 4, 0, 4), HorizontalAlignment = HorizontalAlignment.Left,
-        };
-        var keyButtons = new List<PaperButton>();
-        for (int i = 0; i < KeyboardControls.Length; i++)
-        {
-            var (key, label, defaults) = KeyboardControls[i];
-            Place(keyTable, new TextBlock { Text = label, FontWeight = FontWeight.Bold, Margin = new Thickness(0, 12, 12, 0) }, (i / 10) * 2, i % 10);
-            var b = Btn(config.Get("gc_keyboard", key) is { } bound ? KeyText(bound) : defaults, null, Card);
-            b.Width = 200;
-            b.Height = 38;
-            b.Margin = new Thickness(0, 3, 24, 3);
-            b.Tag = key;
-            b.Click += () => { if (capturingKey == null) BeginKeyCapture(b); };
-            // A mouse button pressed on the control being set binds that mouse button (the click that started it does not).
-            b.AddHandler(PointerPressedEvent, (_, e) =>
+            var keyTable = new Grid
             {
-                if (capturingKey != b || keyCaptureStarted.ElapsedMilliseconds < 300) return;
-                var props = e.GetCurrentPoint(b).Properties;
-                EndKeyCapture(props.IsLeftButtonPressed ? "Mouse Left" : props.IsRightButtonPressed ? "Mouse Right" : props.IsMiddleButtonPressed ? "Mouse Middle" : null);
-                e.Handled = true;
-            }, RoutingStrategies.Tunnel);
-            keyButtons.Add(b);
-            Place(keyTable, b, (i / 10) * 2 + 1, i % 10);
+                ColumnDefinitions = new ColumnDefinitions("Auto,Auto,Auto,Auto"), RowDefinitions = new RowDefinitions(string.Join(",", Enumerable.Repeat("Auto", rows))),
+                Margin = new Thickness(0, 4, 0, 4), HorizontalAlignment = HorizontalAlignment.Left,
+            };
+            for (int i = 0; i < controls.Length; i++)
+            {
+                var (key, label, defaults) = controls[i];
+                Place(keyTable, new TextBlock { Text = label, FontWeight = FontWeight.Bold, Margin = new Thickness(0, 12, 12, 0) }, (i / rows) * 2, i % rows);
+                var b = Btn(KeyText(config.Get(section, key) ?? defaults), null, Card);
+                b.Width = 200;
+                b.Height = 38;
+                b.Margin = new Thickness(0, 3, 24, 3);
+                b.Tag = (section, key);
+                b.Click += () => { if (capturingKey == null) BeginKeyCapture(b); };
+                // A mouse button pressed on the control being set binds that mouse button (the click that started it does not).
+                b.AddHandler(PointerPressedEvent, (_, e) =>
+                {
+                    if (capturingKey != b || keyCaptureStarted.ElapsedMilliseconds < 300) return;
+                    var props = e.GetCurrentPoint(b).Properties;
+                    EndKeyCapture(props.IsLeftButtonPressed ? "Mouse Left" : props.IsRightButtonPressed ? "Mouse Right" : props.IsMiddleButtonPressed ? "Mouse Middle" : null);
+                    e.Handled = true;
+                }, RoutingStrategies.Tunnel);
+                keyButtons.Add(b);
+                Place(keyTable, b, (i / rows) * 2 + 1, i % rows);
+            }
+            return keyTable;
         }
-        keyboard.Children.Add(keyTable);
+        var stockButtons = new List<PaperButton>();
+        var b0xxButtons = new List<PaperButton>();
+        var stockTable = KeyTable("gc_keyboard", KeyboardControls, 10, stockButtons);
+        var b0xxTable = KeyTable("gc_keyboard_b0xx", B0xxControls, 12, b0xxButtons);
+        bool IsB0xx() => config.Get("gc_keyboard", "layout") == "b0xx";
+        void SaveAllKeys()
+        {
+            // The whole layout goes to Config.toml once the keyboard is turned on, so the game applies exactly what is shown.
+            var (section, controls) = IsB0xx() ? ("gc_keyboard_b0xx", B0xxControls) : ("gc_keyboard", KeyboardControls);
+            foreach (var (key, _, defaults) in controls)
+                if (config.Get(section, key) == null) config.SetString(section, key, defaults);
+        }
+        void ResetKeys(string section, (string key, string label, string defaults)[] controls, List<PaperButton> keyButtons)
+        {
+            EndKeyCapture(null);
+            foreach (var (key, _, defaults) in controls) config.SetString(section, key, defaults);
+            config.Save();
+            for (int i = 0; i < controls.Length; i++) keyButtons[i].Text = KeyText(controls[i].defaults);
+        }
         useKeyboard.IsCheckedChanged += (_, _) =>
         {
             bool on = useKeyboard.IsChecked == true;
             config.Set("gc_keyboard", "enabled", on ? "true" : "false");
-            // The whole layout goes to Config.toml once the keyboard is turned on, so the game applies exactly what is shown.
-            if (on) foreach (var (key, _, defaults) in KeyboardControls) if (config.Get("gc_keyboard", key) == null) config.SetString("gc_keyboard", key, defaults);
+            if (on) SaveAllKeys();
             config.Save();
         };
-        keyboard.Children.Add(Row(Btn("Reset to the WASD + mouse layout", () =>
+        var b0xxNote = Note("B0XX: Mod X + Mod Y turns the C-buttons into the D-pad. Values follow HayBox's Project M mode.");
+        var stockReset = Row(Btn("Reset to the WASD + mouse layout", () => ResetKeys("gc_keyboard", KeyboardControls, stockButtons), Card));
+        var b0xxReset = Row(Btn("Reset to the B0XX layout", () => ResetKeys("gc_keyboard_b0xx", B0xxControls, b0xxButtons), Card));
+        void ShowLayout()
         {
-            foreach (var (key, _, defaults) in KeyboardControls) config.SetString("gc_keyboard", key, defaults);
-            config.Save();
-            foreach (var b in keyButtons) b.Text = KeyboardControls.First(c => c.key == (string)b.Tag!).defaults;
-        }, Card)));
+            bool b0xx = IsB0xx();
+            stockTable.IsVisible = stockReset.IsVisible = !b0xx;
+            b0xxNote.IsVisible = b0xxTable.IsVisible = b0xxReset.IsVisible = b0xx;
+        }
+        keyboard.Children.Add(Choice("Layout", "layout", new[] { ("Stock", "\"stock\""), ("B0XX", "\"b0xx\"") }, "gc_keyboard", also: _ =>
+        {
+            EndKeyCapture(null);
+            if (useKeyboard.IsChecked == true) SaveAllKeys();
+            ShowLayout();
+        }));
+        keyboard.Children.Add(b0xxNote);
+        keyboard.Children.Add(stockTable);
+        keyboard.Children.Add(b0xxTable);
+        keyboard.Children.Add(stockReset);
+        keyboard.Children.Add(b0xxReset);
+        ShowLayout();
 
         // The input list: connected pads first (in port order), then the keyboard.
         var shown = new List<(uint id, string name, int style)>();
@@ -975,6 +1011,17 @@ sealed class MainWindow : Window
         ("cstick_up", "C-stick up", "I"), ("cstick_down", "C-stick down", "K"), ("cstick_left", "C-stick left", "J"), ("cstick_right", "C-stick right", "L"),
     };
 
+    // The B0XX layout's inputs (the runtime reads [gc_keyboard_b0xx]; values follow HayBox's Project M mode), with
+    // b0xx-ahk's keys as defaults. Mod X + Mod Y turns the C-buttons into the D-pad. Same table as the Windows launcher.
+    static readonly (string key, string label, string defaults)[] B0xxControls =
+    {
+        ("up", "Up", "]"), ("down", "Down", "3"), ("left", "Left", "2"), ("right", "Right", "4"), ("mod_x", "Mod X", "V"), ("mod_y", "Mod Y", "B"),
+        ("a", "A", "M"), ("b", "B", "O"), ("l", "L", "Q"), ("r", "R", "9"), ("x", "X", "P"), ("y", "Y", "0"), ("z", "Z", "["),
+        ("c_up", "C-Up", "K"), ("c_down", "C-Down", "Space"), ("c_left", "C-Left", "N"), ("c_right", "C-Right", ","),
+        ("light_shield", "Light Shield", "-"), ("mid_shield", "Mid Shield", "="), ("start", "Start", "7"),
+        ("dpad_up", "D-Pad Up", "Up"), ("dpad_down", "D-Pad Down", "Down"), ("dpad_left", "D-Pad Left", "Left"), ("dpad_right", "D-Pad Right", "Right"),
+    };
+
     PaperButton? capturingKey;
     string? captureText;
     readonly Stopwatch keyCaptureStarted = new();
@@ -997,7 +1044,8 @@ sealed class MainWindow : Window
         if (capturingKey == null) return;
         if (name != null)
         {
-            config.SetString("gc_keyboard", (string)capturingKey.Tag!, name);
+            var (section, key) = ((string, string))capturingKey.Tag!;
+            config.SetString(section, key, name);
             config.Save();
             captureText = KeyText(name);
         }
