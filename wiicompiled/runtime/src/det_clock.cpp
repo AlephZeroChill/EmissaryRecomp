@@ -52,6 +52,10 @@ std::atomic<bool> g_bootFastForward{false};
 std::atomic<uint64_t> g_bootUntil{0};
 std::atomic<int64_t> g_maxBehindNs{0};
 bool g_presentPacing = false;
+// SetFrameEndPresent (Brawl Online's Engine::SetFrameEndPresent): off while an older replay plays as it was recorded.
+std::atomic<bool> g_frameEnd{true};
+// PaceLoopTop's last pace (steady ns), for LoopTopPacedRecently.
+std::atomic<int64_t> g_loopTopPacedAtNs{0};
 // TakeFrameDue: the last frame boundary's due time, until taken.
 bool g_frameDueValid = false;
 Clock::time_point g_frameDue{};
@@ -252,7 +256,36 @@ void AdvanceTo(uint64_t ticks) noexcept {
     }
 }
 
-void PaceTo(uint64_t ticks, bool frameBoundary) {
+namespace {
+// Loop-top pacing (det_clock.h PaceLoopTop): on for this run (BRAWL_LOOPTOP_PACING=0: off).
+bool LoopTopPacingEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("BRAWL_LOOPTOP_PACING");
+        const bool enabled = !(v != nullptr && v[0] == '0');
+        RT_LOGF(RT_TAG_RUNTIME, "a frame's pacing waits at the loop top: %s (BRAWL_LOOPTOP_PACING)\n",
+                enabled ? "on" : "off");
+        return enabled;
+    }();
+    return on && g_frameEnd.load(std::memory_order_relaxed);
+}
+
+// A loop top paced outside a match this recently: the scheduler's waits in its frames take no real time, as a match's
+// do (Brawl's loop tops come a field apart; a stretch without them, a long load, gets the scheduler's pacing back).
+constexpr auto kLoopTopPacingGap = std::chrono::milliseconds(100);
+bool LoopTopPacedRecently(Clock::time_point now) {
+    const int64_t at = g_loopTopPacedAtNs.load(std::memory_order_relaxed);
+    return at != 0 && now.time_since_epoch() - std::chrono::nanoseconds(at) < kLoopTopPacingGap;
+}
+
+// A pacing wait until `until` (paced: less a coming rollback's lead, PacedSleepUntil), counted in PacingNanoseconds.
+void PacingSleep(Clock::time_point until, bool paced) {
+    const auto start = Clock::now();
+    if (paced) PacedSleepUntil(until);
+    else HookedSleepUntil(until);
+    g_pacingNanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+}
+
+void Pace(uint64_t ticks, bool frameBoundary, bool loopTop) {
     // BRAWL_UNTHROTTLED=1 (benchmarks): the timeline runs as fast as the game does, never waiting for real time, as
     // Dolphin's Core.EmulationSpeed = 0. Only when frames come to the screen changes, not what the game sees.
     static const bool unthrottled = [] {
@@ -261,6 +294,17 @@ void PaceTo(uint64_t ticks, bool frameBoundary) {
     }();
     if (g_resimulating || unthrottled) return;
     const auto now = Clock::now();
+    // Paced at its loop tops (a match; outside one, while loop tops pace: LoopTopPacedRecently): the scheduler's waits in
+    // the frame (its retrace and the events before it) take no real time; the loop top's wait (PaceLoopTop) does it
+    // all. A frame's retrace is due about a field after its loop top's due time; should a frame wait in the scheduler
+    // for longer, the timeline still runs at most kLoopTopRunAhead ahead of real time, so what the guest makes
+    // meanwhile (sound) does not come in a burst.
+    if (!loopTop && (g_presentPacing || LoopTopPacedRecently(now)) && g_anchored && !g_loadWait &&
+        ticks >= g_anchorTicks && !BootFastForward() && LoopTopPacingEnabled()) {
+        constexpr auto kLoopTopRunAhead = std::chrono::milliseconds(25);
+        if (const auto wake = Due(ticks) - kLoopTopRunAhead; now < wake) PacingSleep(wake, false);
+        return;
+    }
     if (!g_anchored || ticks < g_anchorTicks || g_loadWait || BootFastForward()) {
         // (While the session waits for loads, the timeline is not paced: it keeps re-anchoring, so the frames after the
         // wait are paced from then and do not race to make up for it.)
@@ -295,16 +339,38 @@ void PaceTo(uint64_t ticks, bool frameBoundary) {
         }
         return;
     }
-    const auto sleepStart = Clock::now();
     // (The lead only at the frame's own pacing point, as Dolphin's paced sleep is the first throttle after a shown frame.)
-    if (frameBoundary && g_presentPacing && g_lead != nullptr) PacedSleepUntil(target);
-    else HookedSleepUntil(target);
-    const auto woke = Clock::now();
-    g_pacingNanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(woke - sleepStart).count();
+    PacingSleep(target, frameBoundary && g_presentPacing && g_lead != nullptr);
     if (frameBoundary) {
-        g_frameLate = woke - target;  // about 0; before it by the lead when a rollback is coming
+        g_frameLate = Clock::now() - target;  // about 0; before it by the lead when a rollback is coming
         g_frameLateValid = true;
     }
+}
+} // namespace
+
+void PaceTo(uint64_t ticks, bool frameBoundary) { Pace(ticks, frameBoundary, false); }
+
+bool LoopTopPacingOn() noexcept { return LoopTopPacingEnabled(); }
+
+void SetFrameEndPresent(bool on) noexcept {
+    g_frameEnd.store(on, std::memory_order_relaxed);
+    if (!on) g_loopTopPacedAtNs.store(0, std::memory_order_relaxed);
+}
+
+bool FrameEndPresent() noexcept { return g_frameEnd.load(std::memory_order_relaxed); }
+
+void PaceLoopTop() {
+    // A match's frames (SetPresentPacing) and, outside one, every live frame (the menus, offline play: Brawl Online's
+    // RunLoop), so a frame is read, run, drawn and shown in one go there too. Not while an older replay plays as it was
+    // recorded (SetFrameEndPresent false).
+    if (!LoopTopPacingEnabled()) return;
+    g_loopTopPacedAtNs.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(),
+        std::memory_order_relaxed);
+    // The frame boundary's wait, as the scheduler's at the retrace did it: to the current instant's due time (the
+    // retrace the frame before waited for, plus the loop's few time-base reads since), less a coming rollback's lead,
+    // counting lateness and re-anchoring as there; its due time is the frame's (TakeFrameDue: the present hold).
+    Pace(Now(), /*frameBoundary=*/true, /*loopTop=*/true);
 }
 
 uint64_t PacingNanoseconds() noexcept { return g_pacingNanoseconds; }

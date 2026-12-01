@@ -22,6 +22,8 @@
 #include "save_states.h"
 #include "settings_overlay.h"
 #include "aurora_events.h"
+
+#include <aurora/gfx.h>
 #include "hle_stubs.h"
 
 #include <cstdio>
@@ -35,6 +37,7 @@ extern "C" void objc_msgSend();
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -412,6 +415,14 @@ bool SdCardImage(char* out, size_t size) {
     return true;
 }
 
+int ProfileDelayFrames() { return GX_HLE_PresentsAtFrameEnd() && DetClock::LoopTopPacingOn() ? 1 : 0; }
+
+void SetFrameEndPresent(bool on) {
+    if (on != DetClock::FrameEndPresent())
+        RT_LOGF(RT_TAG_RUNTIME, "frame-end present %s\n", on ? "on" : "off: an older replay plays as it was recorded");
+    DetClock::SetFrameEndPresent(on);
+}
+
 void StallReport(char* out, size_t size) {
     // Any thread: the deterministic clock is an atomic, the scheduler's words are guest memory. The
     // emulated time moves while guest threads wait in the scheduler (which paces it to real time) and
@@ -511,8 +522,100 @@ void Shutdown() {
     B::CoreShutdown();
 }
 
+namespace {
+// BRAWL_LATENCY_TRACE=<file> (measurement): a line per loop top that reads the controllers in a match ("R <ns>", after
+// its pacing wait) and per presented frame ("P <ns> <1: the pass's own picture, 0: the one before>"), steady clock. A
+// picture of the frame whose controllers were read at an R line is shown at the next P line with 1, or at the P line
+// after the next R line with 0.
+FILE* LatencyTrace() {
+    static FILE* file = [] {
+        const char* path = std::getenv("BRAWL_LATENCY_TRACE");
+        return path != nullptr && *path != '\0' ? std::fopen(path, "w") : nullptr;
+    }();
+    return file;
+}
+long long SteadyNanos(std::chrono::steady_clock::time_point t) {
+    return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+}
+}  // namespace
+
+// Hidden re-runs. The core already skips the drawing of a rollback's re-runs that only another re-run follows (its
+// ResimHide: gfSceneRoot's layers neither drawn nor copied, no shadows), since their pictures are never shown. With the
+// early present (gx_copy.cpp) no re-run's picture is shown, the last one's included (the presented pass shows its own),
+// so the runtime hides that one too, the same way. Not while frame interpolation is on: it predicts the frame after a
+// rollback from the last re-run's drawing. Not in a replay (the core hides nothing there: its seeks show frames), nor
+// with the core's PPR_GPRB_RESIM_HIDE=0. The bits are put back at the next loop top, before the core saves or loads
+// anything; a pass the core hid already has them clear and records nothing here.
+namespace {
+constexpr uint32_t kSceneRoot = 0x8059FF80u;   // g_gfSceneRoot (.sbss)
+constexpr uint32_t kLayerFlags = 0x399u;        // per layer, kLayerStride apart: kLayerDraw
+constexpr uint32_t kLayerStride = 0x18u;
+constexpr int kLayers = 9;
+constexpr uint8_t kLayerDraw = 0x80u;
+constexpr uint32_t kRootShadow = 0x464u;        // kShadowOn
+constexpr uint8_t kShadowOn = 0x40u;
+constexpr uint32_t kLayerCopy = 0x4F8u;         // per layer {u8 on, s8 gfCopyEFBMgr slot}
+constexpr uint8_t kNoCopy = 0xFFu;
+
+struct HiddenByte {
+    uint32_t addr;
+    uint8_t before, written;
+};
+std::array<HiddenByte, 2 * kLayers + 1> s_hidden;
+int s_hiddenCount = 0;
+
+bool HideRerunsOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("PPR_GPRB_RESIM_HIDE");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+void WriteHidden(uint32_t addr, uint8_t before, uint8_t value) {
+    s_hidden[size_t(s_hiddenCount++)] = {addr, before, value};
+    Memory::Write8(addr, value);
+    BrawlDirtyMemory::Mark(addr, 1);
+}
+
+// After the core's loop top, before the pass runs.
+void HideIfUnseenRerun() {
+    if (!DetClock::RollbackResimulating() || !HideRerunsOn() || !GX_HLE_PresentsAtFrameEnd() ||
+        aurora_get_frame_interpolation_fps() != 0 || B::CorePlayback())
+        return;
+    uint32_t root = 0;
+    if (!Memory::TryRead32(kSceneRoot, root) || !Memory::Contains(root + kLayerFlags, kLayerStride * kLayers) ||
+        !Memory::Contains(root + kRootShadow, 1) || !Memory::Contains(root + kLayerCopy, 2 * kLayers))
+        return;
+    const auto clear = [](uint32_t addr, uint8_t bit) {
+        const uint8_t b = Memory::Read8(addr);
+        if (b & bit) WriteHidden(addr, b, uint8_t(b & ~bit));
+    };
+    for (int k = 0; k < kLayers; ++k) {
+        clear(root + kLayerFlags + kLayerStride * uint32_t(k), kLayerDraw);
+        const uint32_t copy = root + kLayerCopy + 2 * uint32_t(k);
+        const uint8_t slot = Memory::Read8(copy + 1);
+        if (Memory::Read8(copy) != 0 && int8_t(slot) >= 0) WriteHidden(copy + 1, slot, kNoCopy);
+    }
+    clear(root + kRootShadow, kShadowOn);
+}
+
+// At the next loop top: each byte back unless something else wrote it meanwhile.
+void UnhideRerun() {
+    for (int n = 0; n < s_hiddenCount; ++n) {
+        const HiddenByte& h = s_hidden[size_t(n)];
+        if (Memory::Read8(h.addr) == h.written) {
+            Memory::Write8(h.addr, h.before);
+            BrawlDirtyMemory::Mark(h.addr, 1);
+        }
+    }
+    s_hiddenCount = 0;
+}
+}  // namespace
+
 void RunLoop(CpuContext* ctx, Pass pass) {
     CtxScope scope(ctx);
+    UnhideRerun();
     // The controllers again for the frame that starts here: the retrace latched them about 3 ms ago (the game's other
     // threads run between it and the loop top), and Dolphin's loop top takes its newest SI poll, about 1 ms old. Every
     // live frame, offline too: outside a match nothing else refreshes SDL's controllers between the present (where
@@ -524,15 +627,30 @@ void RunLoop(CpuContext* ctx, Pass pass) {
         const char* env = std::getenv("BRAWL_LOOPTOP_READ");
         return env == nullptr || env[0] != '0';
     }();
-    if (loopTopRead && DetClock::LiveFrame()) FrameInput::Relatch();
+    if (DetClock::MatchPacing()) {
+        // The frame's pacing wait, here before the controllers are read rather than at the frame's retrace between its
+        // game logic and its drawing (DetClock::PaceLoopTop; with the early present at the frame end, gx_copy.cpp, a
+        // frame is read, run, drawn and shown in one go). Not in a rollback's re-run (MatchPacing).
+        DetClock::PaceLoopTop();
+        if (loopTopRead) FrameInput::Relatch();
+        if (FILE* trace = LatencyTrace()) std::fprintf(trace, "R %lld\n", SteadyNanos(std::chrono::steady_clock::now()));
+    } else if (DetClock::LiveFrame()) {
+        // Outside a match (the menus, offline play) the same: the frame waits here, then reads the controllers
+        // (DetClock::PaceLoopTop paces only while the frame-end present is on: not while an older replay plays).
+        DetClock::PaceLoopTop();
+        if (loopTopRead) FrameInput::Relatch();
+        if (FILE* trace = LatencyTrace()) std::fprintf(trace, "R %lld\n", SteadyNanos(std::chrono::steady_clock::now()));
+    }
     for (;;) {
         uint32_t call = 0;
         switch (B::CoreLoopTop(&call)) {
         case B::Action::Normal:
             ctx->gpr[25] = 1;
+            HideIfUnseenRerun();
             pass(ctx);
             return;
         case B::Action::Continue:
+            HideIfUnseenRerun();
             pass(ctx);
             return;
         case B::Action::Skip: {
@@ -650,12 +768,14 @@ void HostPadsRead(void* frame) {
         f[size_t(i)].pad = {p[i].connected, p[i].button, p[i].stickX, p[i].stickY, p[i].substickX, p[i].substickY,
                             p[i].triggerL, p[i].triggerR};
 }
-void TracePresent(std::chrono::steady_clock::time_point copy, std::chrono::steady_clock::time_point done) {
+void TracePresent(std::chrono::steady_clock::time_point copy, std::chrono::steady_clock::time_point done,
+                  bool ownPicture) {
     if (!Enabled()) return;
+    if (FILE* trace = LatencyTrace()) std::fprintf(trace, "P %lld %d\n", SteadyNanos(done), ownPicture ? 1 : 0);
     const auto ns = [](std::chrono::steady_clock::time_point t) {
         return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
     };
-    B::CoreTracePresent(ns(copy), ns(done));
+    B::CoreTracePresent(ns(copy), ns(done), ownPicture);
 }
 namespace {
 // The input sampler: a thread that looks at the local controllers about 1,000 times a second while a match runs, as

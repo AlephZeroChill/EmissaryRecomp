@@ -831,6 +831,7 @@ __attribute__((noinline)) static void HleFifoWriteSlow(u32 val, uint32_t sizeByt
             if (g_hleGxState.fifoByteCount < 5) break;
             const uint32_t bpWord = ReadBE32(data + 1);
             GXApplyBPReg(static_cast<uint8_t>(bpWord >> 24), bpWord & 0x00FFFFFFu);
+            GX_HLE_NoteDrawSyncToken(bpWord);
             if (!consumeBytes(5, sink)) break;
             continue;
         }

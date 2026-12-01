@@ -305,6 +305,9 @@ void initialize();
 void shutdown();
 
 bool begin_frame();
+// The next begin_frame keeps the EFB as the frame before left it (no clear on load). For a host that ends a frame
+// before the game's own display copy (the early present): the game still copies from that EFB, and clears it itself.
+void keep_efb_at_next_frame() noexcept;
 bool resume_frame();
 void abort_frame() noexcept;
 void end_frame(gpu::Encoder& cmd);
@@ -367,6 +370,11 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
                   const std::array<u32, 3>* copyFilterCoefficients = nullptr, bool forceOpaqueAlpha = false,
                   float copyFilterRowStride = 1.0f, bool clampTop = false, bool clampBottom = false,
                   bool persistentCopy = false);
+
+// A copy's clear without its copy: `rect` of the EFB (render-space pixels) cleared in the current render pass, as
+// resolve_pass clears it after the copy, with no new pass, source snapshot or resolve.
+void clear_rect(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth, Vec4<float> clearColorValue,
+                float clearDepthValue);
 
 void begin_offscreen(uint32_t width, uint32_t height);
 void end_offscreen();

@@ -39,6 +39,21 @@ void AdvanceTo(uint64_t ticks) noexcept;
 // TakeMaxBehind: the timeline stands still while guest code runs, so an event due in the middle of a frame (audio DMA,
 // an alarm) is always found "late" by the frame's own work, which is not a frame shown late.
 void PaceTo(uint64_t ticks, bool frameBoundary = false);
+// Loop-top pacing (a match: SetPresentPacing on; BRAWL_LOOPTOP_PACING=0 turns it off): Brawl's frame waits for a free
+// XFB at the start of its drawing (VIWaitForRetrace), after the frame's game logic, so the frame's pacing wait came
+// between the logic and its picture, and the controllers the frame read at the loop top were a wait old. Instead, the
+// waits in a match's frame take no real time (PaceTo returns at once) and the frame waits once, at the next loop top,
+// before the controllers are read: Brawl Online's RunLoop calls this there, outside a re-run. The timeline the game sees
+// is the same (only when real time is waited for moves), so nothing the game or the other players see changes.
+void PaceLoopTop();
+// Loop-top pacing is on for this run (BRAWL_LOOPTOP_PACING).
+bool LoopTopPacingOn() noexcept;
+// Brawl Online's Engine::SetFrameEndPresent: false while an older replay plays as it was recorded (no early present, no
+// loop-top pacing: the scheduler paces at the retrace and the frame presents at its display copy, as before); true
+// otherwise (the menus, offline play, live games, newer replays). Outside a match the loop top paces every live frame
+// too (PaceLoopTop from Brawl Online's RunLoop), so offline play reads, runs, draws and shows a frame in one go.
+void SetFrameEndPresent(bool on) noexcept;
+bool FrameEndPresent() noexcept;
 // Forgets the real-time anchor, so the next PaceTo starts a fresh one (after a long host wait).
 void ResetPacing() noexcept;
 // Replayed frames advance guest time without consuming another wall-clock frame.
