@@ -34,7 +34,8 @@ A config is a source tree (with its uncommitted changes), a git ref, a folder wi
 `dolphin`; `name=what:K=V` adds environment variables to its runs, so one binary can be compared with a switch on and
 off. Binaries are kept by a key of their sources, so the same sources are built once. Runs of all configs are
 interleaved and compared in pairs, and the answer is a difference with a 95 % interval and a verdict. Any run that
-does not match its replay's checksums fails the comparison. `check` is one run of one replay, for after a rebase.
+does not match its replay's checksums fails the comparison. `--until W` adds rounds until every interval is within +-W %
+(or `--max-rounds`). `check` is one run of one replay, for after a rebase.
 
 Run a config against itself (`ab a=X a2=X`) to see how small a difference a campaign can resolve. A rebuilt binary can
 also differ by a percent or more from code layout alone: where a change has a run-time switch, compare one binary

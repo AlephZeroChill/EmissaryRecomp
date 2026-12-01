@@ -23,8 +23,13 @@ What it does that running bench.py by hand does not:
 - Runs are interleaved: every round runs every config on every replay, in an order that changes each time, so drift
   over the campaign lands on all configs alike. Results are compared in pairs (same replay, same round).
 - The result is a difference with a 95 % interval and a verdict (faster, slower, or no difference resolved), not two
-  means. With --until, rounds are added until the interval excludes zero or is narrower than the given width.
-- A run only counts when it matches the replay's checksums. Any run that does not makes the comparison fail.
+  means. With --until, rounds are added until every interval is narrower than the given width (or --max-rounds).
+  The interval's width alone decides when to stop: stopping as soon as it excludes zero would report a difference
+  that is not there in about 15 % of same-binary comparisons at 8 rounds (24 % at 20), not 5 %.
+- A run only counts when it matches the replay's checksums. Any run that does not (or fails) makes the comparison fail.
+- Runs get the caller's environment without its BRAWL_* variables (BRAWL_ONLINE_ROOT stays): give a switch to a
+  config as NAME=WHAT:K=V so both sides of a comparison say what they ran with.
+- Linux only (fcntl, taskset, cp --reflink), as bench.py.
 - Every run goes to a ledger and every comparison is kept; a comparison of the same two binaries done before is shown.
 
 Machine setup (paths, CPU sets, locks, replays) is read from <work>/ab.json, which is not part of the repository:
@@ -43,7 +48,6 @@ seed is an earlier build folder whose downloaded toolchain a new slot starts wit
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -55,6 +59,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    sys.exit("ab.py: Linux only (it locks with fcntl, pins with taskset, copies with cp --reflink), as bench.py")
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -151,6 +160,7 @@ def source_key(setup: Setup, tree: Path, build_args: list[str]) -> str:
         "core": stamp.read_text().split()[0] if stamp.exists() else None,
         "session": file_sha(session) if session.exists() else None,
         "variants": file_sha(variants) if variants else None,
+        "game": str(setup.path("game")),  # the disc's main.dol and modules are translated into the binary
         "args": list(setup.c.get("build_args", [])) + build_args,
         "env": build_environment(),
     }, sort_keys=True).encode())
@@ -354,13 +364,15 @@ def verdict(c: dict) -> str:
 
 
 def resolved(rows: list[dict], jobs: list[dict], width: float) -> bool:
+    """Every comparison's update interval is narrower than +-width. Only the width: a rule that also stops when the
+    interval excludes zero looks at the answer after every round and so finds differences that are not there."""
     for job in jobs[1:]:
         if any(not r["valid"] for r in rows if r["name"] == job["name"]):
             continue  # an invalid config is decided already
         u = compare(rows, jobs[0]["name"], job["name"]).get("update")
         if not u or u["n"] < 2:
             return False
-        if not (u["hi"] < 0 or u["lo"] > 0 or (u["hi"] - u["lo"]) / 2 <= width):
+        if (u["hi"] - u["lo"]) / 2 > width:
             return False
     return True
 
@@ -403,7 +415,7 @@ def report(setup: Setup, ident: str, jobs: list[dict], rows: list[dict], a, wall
         c = compare(rows, jobs[0]["name"], job["name"])
         v = verdict(c)
         if any(not r["valid"] for r in rows if r["name"] == job["name"]):
-            v = "INVALID: runs differ from the replay"
+            v = "INVALID: a run failed or differs from the replay (below)"
         summary["comparisons"].append({"name": job["name"], "base": jobs[0]["name"], "verdict": v, "kinds": c})
         print(f"{job['name']} against {jobs[0]['name']}: {v}")
         for kind in ("update", "shown_frame", "resim_frame", "load"):
@@ -537,7 +549,7 @@ def main() -> int:
     s.add_argument("configs", nargs="+", metavar="NAME=WHAT[:K=V,...]")
     s.add_argument("--rounds", type=int, default=3)
     s.add_argument("--until", type=float, metavar="PERCENT",
-                   help="add rounds until every difference is decided or known within this many percent")
+                   help="add rounds until every difference is known within +-this many percent")
     s.add_argument("--max-rounds", type=int, default=8, help="with --until")
     building(s), running(s)
     s = sub.add_parser("check", help="one run: does the game still match the replay?")
