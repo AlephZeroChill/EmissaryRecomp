@@ -1,11 +1,11 @@
 #pragma once
 
-// Brawl-styled menu drawing shared by the online menu and the options menu: the game's own fonts (read from the disc)
-// in its 456-unit-tall layout space, slanted plates for buttons and banners, the Smash Ball, and one input reader for
-// every controller, the keyboard and the mouse.
+// Brawl-styled menu drawing for the options menu: the game's own fonts (read from the disc) in its 456-unit-tall layout
+// space, slanted plates for buttons and banners, the Smash Ball, and one input reader for every controller, the
+// keyboard and the mouse.
 
-#include "netplay/font_file_map.h"
-#include "netplay/game_layout.h"
+#include "menu/font_file_map.h"
+#include "menu/game_layout.h"
 
 #include <aurora/imgui.h>
 #include <dolphin/pad.h>

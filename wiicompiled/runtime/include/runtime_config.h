@@ -83,11 +83,9 @@ struct RuntimeUserConfig {
     // corrected accelerometer, buttons) to wii_accel_trace.csv next to Config.toml.
     std::optional<bool> wiiAccelTrace;
     std::optional<bool> networkEnabled;
-    std::optional<std::string> sdCodes;
+    std::optional<std::string> sdCodes;       // [mods] sd_codes: the SD folder whose codes load; "vanilla" = no mods
     std::optional<int64_t> fastForwardSpeed;  // [gameplay] fast_forward_speed: 2-4, F8's speed
     std::optional<bool> fastMenus;            // [gameplay] fast_menus: menus, loading and saving run fast
-    std::optional<std::string> onlineName;
-    std::optional<std::string> onlineServer;  // [online] server: the online server's "host[:port]"  // [online] name: this player's name in rooms  // [mods] sd_codes: the SD folder whose codes load; "vanilla" = no mods
     std::optional<bool> discordPresenceEnabled;
     // Discord application ID for rich presence.
     std::optional<std::string> discordClientId;
@@ -533,8 +531,6 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.sdCodes = FindConfigValue<std::string>(document, "mods", "sd_codes");
     config.fastForwardSpeed = FindConfigValue<int64_t>(document, "gameplay", "fast_forward_speed");
     config.fastMenus = FindConfigValue<bool>(document, "gameplay", "fast_menus");
-    config.onlineName = FindConfigValue<std::string>(document, "online", "name");
-    config.onlineServer = FindConfigValue<std::string>(document, "online", "server");
     config.discordPresenceEnabled = FindConfigValue<bool>(document, "discord", "enabled");
     config.discordClientId = FindConfigValue<std::string>(document, "discord", "client_id");
 
@@ -678,23 +674,6 @@ inline bool WriteSetting(std::string_view section, std::string_view key, std::st
 
 inline std::string FormatString(std::string_view value) {
     return toml::format(toml::value(std::string(value)));
-}
-
-inline std::string OnlineServer(std::string fallback) {
-    return Get().onlineServer.value_or(std::move(fallback));
-}
-
-inline std::string OnlineName() {
-    return Get().onlineName.value_or("");
-}
-
-inline bool SetOnlineName(const std::string& name) {
-    Mutable().onlineName = name;
-    std::string quoted = "\"";
-    for (char c : name) {
-        if (c != '"' && c != '\\' && static_cast<unsigned char>(c) >= 0x20) quoted += c;
-    }
-    return WriteSetting("online", "name", quoted + "\"");
 }
 
 inline bool SetResolutionMultiplier(float value) {

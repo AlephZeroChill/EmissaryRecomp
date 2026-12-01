@@ -1,4 +1,4 @@
-// FontFileMap::Map (netplay/font_file_map.h, not included: this file needs no ImGui).
+// FontFileMap::Map (menu/font_file_map.h, not included: this file needs no ImGui).
 
 #include <algorithm>
 #include <atomic>

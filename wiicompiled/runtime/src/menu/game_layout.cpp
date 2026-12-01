@@ -1,4 +1,4 @@
-#include "netplay/game_layout.h"
+#include "menu/game_layout.h"
 
 #include "display_settings.h"
 #include "dvd_root.h"
@@ -73,14 +73,14 @@ bool ReadDiscFile(const std::string& dvdPath, std::vector<uint8_t>& out) {
     }
     if (DvdRoot::IsImage(root)) {
         if (!DvdRoot::ReadImageFile(root, "files/" + relative, out)) {
-            RT_LOGF(RT_TAG_RUNTIME, "netplay ui: %s is not in the game image\n", dvdPath.c_str());
+            RT_LOGF(RT_TAG_RUNTIME, "game layout: %s is not in the game image\n", dvdPath.c_str());
             return false;
         }
         return !out.empty();
     }
     std::ifstream in(root / "files" / std::filesystem::u8path(relative), std::ios::binary);
     if (!in) {
-        RT_LOGF(RT_TAG_RUNTIME, "netplay ui: %s is not in the game folder\n", dvdPath.c_str());
+        RT_LOGF(RT_TAG_RUNTIME, "game layout: %s is not in the game folder\n", dvdPath.c_str());
         return false;
     }
     out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
@@ -451,7 +451,7 @@ std::shared_ptr<Font> LoadFont(const std::string& name) {
         return true;
     }();
     if (!font->ok) {
-        RT_LOGF(RT_TAG_RUNTIME, "netplay ui: could not load the game font %s\n", name.c_str());
+        RT_LOGF(RT_TAG_RUNTIME, "game layout: could not load the game font %s\n", name.c_str());
     }
     std::lock_guard<std::mutex> lock(g_cacheMutex);
     g_fonts[name] = font;
@@ -706,7 +706,7 @@ bool Layout::Load(const std::string& arcPath, const std::string& brlytName) {
     }
     m_loaded = !m_panes.empty();
     if (!m_loaded) {
-        RT_LOGF(RT_TAG_RUNTIME, "netplay ui: no panes in %s\n", arcPath.c_str());
+        RT_LOGF(RT_TAG_RUNTIME, "game layout: no panes in %s\n", arcPath.c_str());
     }
     return m_loaded;
 }

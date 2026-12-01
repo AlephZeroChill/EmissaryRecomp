@@ -1,5 +1,5 @@
-// settings_menu.inc - the options menu: every setting in one full-screen menu drawn like the game's own (and like the
-// online menu, netplay/menu_kit.h), worked with a controller, the keyboard or the mouse. F10, a controller's Home
+// settings_menu.inc - the options menu: every setting in one full-screen menu drawn like the game's own
+// (menu/menu_kit.h), worked with a controller, the keyboard or the mouse. F10, a controller's Home
 // (guide) button, or Back+Start together open it. Included by settings_overlay.cpp inside its anonymous namespace, so it
 // works on the same state as the rest of the overlay.
 
@@ -16,10 +16,10 @@ struct MenuRow {
     bool centered = false;  // a slider whose middle is its zero (brightness): filled from the middle
 };
 
-enum MenuTab { kTabResume, kTabGraphics, kTabAudio, kTabControls, kTabGameplay, kTabCheats, kTabMods, kTabOnline,
-               kTabSystem, kTabQuit, kTabCount };
+enum MenuTab { kTabResume, kTabGraphics, kTabAudio, kTabControls, kTabGameplay, kTabCheats, kTabMods, kTabSystem,
+               kTabQuit, kTabCount };
 constexpr const char* kTabNames[kTabCount] = {"RESUME", "GRAPHICS", "AUDIO", "CONTROLS", "GAMEPLAY", "CHEATS", "MODS",
-                                              "ONLINE", "SYSTEM", "QUIT GAME"};
+                                              "SYSTEM", "QUIT GAME"};
 constexpr int kVisibleRows = 8;
 
 struct MenuState {
@@ -350,12 +350,12 @@ void ControlsRows(std::vector<MenuRow>& rows) {
 }
 
 void GameplayRows(std::vector<MenuRow>& rows) {
-    rows.push_back({"Fast-forward", OnOff(g_fastForward.load()), "Also F8. Off during online play.", [](int) { g_fastForward.store(!g_fastForward.load()); }});
+    rows.push_back({"Fast-forward", OnOff(g_fastForward.load()), "Also F8.", [](int) { g_fastForward.store(!g_fastForward.load()); }});
     const int speed = RuntimeConfigFile::FastForwardSpeed();
     rows.push_back({"Fast-forward speed", std::to_string(speed) + "X", "How fast fast-forward runs the game.",
                     [speed](int step) { RuntimeConfigFile::SetFastForwardSpeed(2 + Cycle(speed - 2, step, 3)); }});
     rows.push_back({"Fast menus", OnOff(RuntimeConfigFile::FastMenus()),
-                    "Screen changes, loading and info screens run 3x as fast. Menus you move a cursor in, fights and online play don't.",
+                    "Screen changes, loading and info screens run 3x as fast. Menus you move a cursor in and fights don't.",
                     [](int) { RuntimeConfigFile::SetFastMenus(!RuntimeConfigFile::FastMenus()); }});
     const int slot = SaveStates::Slot();
     rows.push_back({"Save state slot", "SLOT " + std::to_string(slot + 1), SaveStates::Describe(slot),
@@ -500,13 +500,13 @@ void SystemRows(std::vector<MenuRow>& rows) {
     rows.push_back({"Saves", "OPEN FOLDER", "Your Brawl save data (UserData\\Saves).",
                     [](int step) { if (step == 0) OpenFolder(RuntimeConfigFile::ApplicationDataDirectory() / "Saves"); }});
     rows.push_back({"Restart the game", "RESTART", "Starts Brawl again, to apply changes that need it.",
-                    [](int step) { if (step == 0) NetplayStart::RestartGame(); }});
+                    [](int step) { if (step == 0) GameRestart::Restart(); }});
 }
 
-// Brawl Online's build plays Project+ online only, started and updated by Brawl Online's launcher: no recomp netplay
-// (Online), no fast-forward, fast menus or save states (Gameplay), no cheats or mod builds (they would differ from the
-// other player's game), no updater or restart of its own (System: a restart is a new process the launcher doesn't know,
-// started without the core's stop). The mod support underneath stays; only its menus are left out.
+// Brawl Online's build plays Project+ online only, started and updated by Brawl Online's launcher: no fast-forward, fast
+// menus or save states (Gameplay), no cheats or mod builds (they would differ from the other player's game), no updater
+// or restart of its own (System: a restart is a new process the launcher doesn't know, started without the core's
+// stop). The mod support underneath stays; only its menus are left out.
 bool TabShown(int tab) {
 #if MKW_BRAWL_ONLINE_CORE
     return tab == kTabResume || tab == kTabGraphics || tab == kTabAudio || tab == kTabControls || tab == kTabQuit;
@@ -542,7 +542,7 @@ std::vector<MenuRow> TabRows(int tab) {
 #if !MKW_BRAWL_ONLINE_CORE
     if (g_menu.restartNeeded && (tab == kTabMods || tab == kTabControls || tab == kTabGraphics))
         rows.push_back({"Restart now", "RESTART", "Some changes here take effect after a restart.",
-                        [](int step) { if (step == 0) NetplayStart::RestartGame(); }});
+                        [](int step) { if (step == 0) GameRestart::Restart(); }});
 #endif
     return rows;
 }
@@ -807,7 +807,7 @@ void FooterDraw(const MK::Canvas& c) {
 int StepRowsTab(int tab, int step) {
     for (int i = 0; i < kTabCount; ++i) {
         tab = StepTab(tab, step);
-        if (tab != kTabResume && tab != kTabOnline && tab != kTabQuit) break;
+        if (tab != kTabResume && tab != kTabQuit) break;
     }
     return tab;
 }
@@ -820,7 +820,7 @@ void DrawOptionsMenu() {
         g_menu.dragging = false;
         g_menu.sliderRow = -1;
         // Controllers are still read while the menu is closed, so a button already down when it opens is not a press.
-        if (!OnlineMenu::IsOpen()) (void)MK::ReadNav();
+        (void)MK::ReadNav();
         return;
     }
     {
@@ -881,7 +881,7 @@ void DrawOptionsMenu() {
         MK::Text(c, *MK::TitleFont(), "OPTIONS", -442, 201, 44, 0xFFF3B0FFu, MK::kOrange, 0, 0, true);
         const float titleW = MK::HaveVectorFonts() ? MK::VTextWidth(c, MK::Fonts().display, "OPTIONS", 44 * 0.94f) : 240.0f;
         float tx = -442 + titleW + 26;
-        const bool rowsTab = g_menu.tab != kTabResume && g_menu.tab != kTabOnline && g_menu.tab != kTabQuit;
+        const bool rowsTab = g_menu.tab != kTabResume && g_menu.tab != kTabQuit;
         const bool padPrompts = MK::LastInputController() && rowsTab;
         if (padPrompts) tx += ButtonGlyph(c, 1, "L", tx, 199, 0x4A5272FFu) + 10;
         const float nameW = MK::HaveVectorFonts() ? std::min(200.0f, MK::VTextWidth(c, MK::Fonts().display, kTabNames[g_menu.tab], 24 * 0.94f)) : 200.0f;
@@ -903,11 +903,10 @@ void DrawOptionsMenu() {
             int focus = tabFocus;
             if (MK::Button(c, i, focus, false, kTabX0, y - half, kTabX1, y + half, label, color, true, 21.0f)) {
                 g_menu.tab = i;
-                g_menu.inRows = i != kTabResume && i != kTabOnline && i != kTabQuit;
+                g_menu.inRows = i != kTabResume && i != kTabQuit;
                 g_menu.row = 0;
                 g_menu.scroll = g_menu.scrollTarget = 0;
                 if (i == kTabResume) SetTopBarVisible(false);
-                if (i == kTabOnline) { OnlineMenu::SetOpen(true); SetTopBarVisible(false); }
                 if (i == kTabQuit) { if (g_menu.quitArmed) ExitForAuroraWindowClose(); g_menu.quitArmed = true; }
             }
             if (focus != tabFocus && focus == i && !g_menu.inRows) g_menu.tab = i;  // hovered
@@ -941,8 +940,7 @@ void DrawOptionsMenu() {
         g_menu.scroll = std::clamp(g_menu.scroll, 0.0f, maxScroll);
         std::string hint;
         if (count == 0) {
-            const char* text = g_menu.tab == kTabResume ? "Back to the game." : g_menu.tab == kTabOnline ? "Play with friends or anyone online."
-                                                                                                         : "Close Brawl Recompiled. Your settings are saved.";
+            const char* text = g_menu.tab == kTabResume ? "Back to the game." : "Close Brawl Recompiled. Your settings are saved.";
             MK::Body(c, text, (kRowX0 + kRowX1) * 0.5f, 60, 20, MK::kDim, 1, kRowX1 - kRowX0);
         }
 
@@ -1021,7 +1019,6 @@ void DrawOptionsMenu() {
             if (nav.down) g_menu.tab = StepTab(g_menu.tab, 1), g_menu.quitArmed = false;
             if (nav.confirm || nav.right) {
                 if (g_menu.tab == kTabResume) SetTopBarVisible(false);
-                else if (g_menu.tab == kTabOnline) { OnlineMenu::SetOpen(true); SetTopBarVisible(false); }
                 else if (g_menu.tab == kTabQuit) { if (nav.confirm && g_menu.quitArmed) ExitForAuroraWindowClose(); g_menu.quitArmed = nav.confirm; }
                 else if (count > 0) g_menu.inRows = true, g_menu.row = 0, g_menu.scroll = g_menu.scrollTarget = 0;
             }
@@ -1076,7 +1073,7 @@ void PollMenuButton() {
                (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START));
         start = start || SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
     }
-    const bool blocked = OnlineMenu::IsOpen() || StartupScreenVisible();
+    const bool blocked = StartupScreenVisible();
     if (down && !wasDown && !blocked) {
         SetTopBarVisible(!g_topBarVisible);
         g_menu.startHeld = g_topBarVisible && start;  // Back+Start's START is not also a press in the menu
@@ -1225,8 +1222,7 @@ void UpdateGameSpeed() {
     aurora_set_frame_pacing_exempt(StartupScreenVisible() || TransitionOrInfo(scene) || menu);
     int speed = 1;
 #if !MKW_BRAWL_ONLINE_CORE  // Brawl Online's build: the game runs at its own speed, always (no fast-forward or fast menus)
-    if (NetplaySession::Active()) speed = 1;
-    else if (g_fastForward.load()) speed = RuntimeConfigFile::FastForwardSpeed();
+    if (g_fastForward.load()) speed = RuntimeConfigFile::FastForwardSpeed();
     else if (RuntimeConfigFile::FastMenus() && TransitionOrInfo(scene)) speed = 3;
 #endif
     g_gameSpeed.store(speed, std::memory_order_relaxed);
