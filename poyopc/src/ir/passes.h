@@ -106,6 +106,8 @@ bool SplitCriticalEdges(Function& f);
 
 // The default pipeline: fold / unreachable / phis / reg loads / dead stores / clean values / DCE to a fixed point, then
 // CoalesceStores (and DCE), then FuseCompareBranches. Does not split critical edges.
-void RunDefaultPasses(Function& f);
+// Runs the Tier 1 optimization pipeline. Set `fuse = false` when Tier 2 passes will run next and call
+// FuseCompareBranches themselves.
+void RunDefaultPasses(Function& f, bool fuse = true);
 
 }  // namespace poyopc::ir

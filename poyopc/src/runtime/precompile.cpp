@@ -678,7 +678,7 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
 #if !defined(NDEBUG)
         if (!ir::Verify(f, &error)) Fatal("PoyoPC: the region at %08X does not verify: %s", pc, error.c_str());
 #endif
-        ir::RunDefaultPasses(f);
+        ir::RunDefaultPasses(f, /*fuse=*/false);
         uint8_t rawGqrMask = 0, rawSdaMask = 0;
         for (const ir::Block& blk : f.blocks) {
             for (ir::ValueId v : blk.insts) {
@@ -832,7 +832,7 @@ int Runtime::CompileTier2ToRecord(Worker& w, uint32_t pc, RegionRecord& out) noe
 #if !defined(NDEBUG)
         if (!ir::Verify(f, &error)) Fatal("PoyoPC: Tier 2 region at %08X does not verify: %s", pc, error.c_str());
 #endif
-        ir::RunDefaultPasses(f);
+        ir::RunDefaultPasses(f, /*fuse=*/false);
         if (ir::SpecializeGqr(f, assume) > 0) ir::LowerFloatPsqK(f);
         ir::SpecializeSda(f, sdaAssume);
         ir::EliminateDeadCallStores(f, &Snapshot::ReadWord, &snap,

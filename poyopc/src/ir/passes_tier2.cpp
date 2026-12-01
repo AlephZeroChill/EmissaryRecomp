@@ -751,6 +751,17 @@ bool ForwardGuestMemoryCrossBlock(Function& f) {
 bool FoldBswapLoads(Function& f) {
     const uint32_t nv = static_cast<uint32_t>(f.insts.size());
     if (nv == 0) return false;
+    bool hasLoad = false, hasOr = false;
+    for (const Block& b : f.blocks) {
+        for (ValueId v : b.insts) {
+            const Op op = f.insts[v].op;
+            if (op == Op::Or) hasOr = true;
+            else if (op == Op::Load32 || op == Op::GLoad32 || op == Op::Load16 || op == Op::GLoad16) hasLoad = true;
+            if (hasLoad && hasOr) break;
+        }
+        if (hasLoad && hasOr) break;
+    }
+    if (!hasLoad || !hasOr) return false;
 
     enum class LaneKind : uint8_t { Unknown = 0, Zero = 1, Byte = 2 };
     struct Lane {

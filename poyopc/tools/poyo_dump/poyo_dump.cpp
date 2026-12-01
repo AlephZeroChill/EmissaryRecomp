@@ -137,7 +137,7 @@ struct Pipeline {
         for (const ir::CodeRange& r : f.code) insns += (r.end - r.start) / 4;
         if (print) std::printf("==== IR (frontend) %08x: %u guest instructions\n%s\n", pc, insns, ir::Print(f).c_str());
         if (print) t = std::chrono::steady_clock::now();
-        ir::RunDefaultPasses(f);
+        ir::RunDefaultPasses(f, /*fuse=*/false);
         static const ir::GqrAssumption kGqr = GqrFromEnv();
         if (ir::SpecializeGqr(f, kGqr) > 0 && ir::LowerFloatPsqK(f)) {
             ir::EliminateDeadCode(f);

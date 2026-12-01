@@ -560,12 +560,15 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
     };
 
     std::vector<Interval> intervals;
+    intervals.reserve(nv);
+    uint32_t maxStart = 0;
     for (ValueId v = 0; v < nv; ++v) {
         if (!emitted[v] || uses[v] == 0 || f.insts[v].type == Type::None || start[v] == ~0u) continue;
         Interval iv;
         iv.v = v;
         iv.start = start[v];
         iv.end = end[v];
+        if (iv.start > maxStart) maxStart = iv.start;
         iv.cls = ClassOf(f.insts[v].type);
         iv.isConst = IsConstOp(f.insts[v].op);
         iv.inState = inState[v] != 0;
@@ -582,16 +585,14 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
         }
         intervals.push_back(iv);
     }
-    {  // by (start, value): sort 64-bit keys, then permute (cheaper than sorting the records)
-        std::vector<uint64_t> keys(intervals.size());
-        for (size_t i = 0; i < intervals.size(); ++i)
-            keys[i] = (uint64_t{intervals[i].start} << 32) | intervals[i].v;
-        std::sort(keys.begin(), keys.end());
-        std::vector<int32_t> at(nv, -1);
-        for (size_t i = 0; i < intervals.size(); ++i) at[intervals[i].v] = static_cast<int32_t>(i);
-        std::vector<Interval> sorted;
-        sorted.reserve(intervals.size());
-        for (uint64_t k : keys) sorted.push_back(intervals[at[static_cast<uint32_t>(k)]]);
+    if (intervals.size() > 1) {
+        // Stable O(N) counting sort by `start`: since `intervals` is built in ascending `v` order, this yields the
+        // exact (start, v) order without O(N log N) comparisons.
+        std::vector<uint32_t> bucket(static_cast<size_t>(maxStart) + 2, 0);
+        for (const Interval& iv : intervals) ++bucket[iv.start + 1];
+        for (size_t i = 0; i <= maxStart; ++i) bucket[i + 1] += bucket[i];
+        std::vector<Interval> sorted(intervals.size());
+        for (const Interval& iv : intervals) sorted[bucket[iv.start]++] = iv;
         intervals.swap(sorted);
     }
 
@@ -627,10 +628,10 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
         }
     std::vector<int16_t> groupReg(nv, -1);
 
-    std::vector<int32_t> owner[2];
-    owner[0].assign(64, -1);
-    owner[1].assign(64, -1);
+    int32_t owner[2][64];
+    for (int i = 0; i < 64; ++i) owner[0][i] = owner[1][i] = -1;
     std::vector<int32_t> active;  // intervals holding a register
+    active.reserve(32);
     // Homes for values other than LoadRegs are worked out on the first eviction that could use one (most regions
     // never evict anything).
     HomeInfo homeInfo;

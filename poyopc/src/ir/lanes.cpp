@@ -51,8 +51,21 @@ void ForEachValueField(Inst& in, Fn&& fn) {
 }  // namespace
 
 bool SimplifyLanes(Function& f) {
+    bool anyLane = false;
+    for (const Block& b : f.blocks) {
+        for (ValueId v : b.insts)
+            if (IsLaneOp(f.insts[v].op)) {
+                anyLane = true;
+                break;
+            }
+        if (anyLane) break;
+    }
+    if (!anyLane) return false;
+
     std::vector<ValueId> repl(f.insts.size(), kNoValue);
+    bool anyRepl = false;
     auto get = [&](ValueId v) {
+        if (!anyRepl) return v;
         while (v != kNoValue && v < repl.size() && repl[v] != kNoValue) v = repl[v];
         return v;
     };
@@ -60,6 +73,7 @@ bool SimplifyLanes(Function& f) {
     const Dominators dom = ComputeDominators(f);
     std::vector<BlockId> blockOf(f.insts.size(), kNoBlock);
     std::unordered_map<Key, std::vector<ValueId>, KeyHash> seen;
+    seen.reserve(64);
     bool changed = false;
 
     for (BlockId bl : rpo) {
@@ -68,10 +82,11 @@ bool SimplifyLanes(Function& f) {
             blockOf[v] = bl;
             if (in.op == Op::Phi) continue;
             // Operands through the replacements made so far (defs dominate uses, and RPO visits defs first).
-            ForEachValueField(in, [&](ValueId& p) { p = get(p); });
+            if (anyRepl) ForEachValueField(in, [&](ValueId& p) { p = get(p); });
             if (!IsLaneOp(in.op)) continue;
             auto replace = [&](ValueId with) {
                 repl[v] = with;
+                anyRepl = true;
                 changed = true;
             };
             auto def = [&](ValueId x) -> const Inst& { return f.insts[x]; };

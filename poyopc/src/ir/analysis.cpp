@@ -358,6 +358,7 @@ StateValues ComputeStateValues(const Function& f) {
     };
     std::vector<uint32_t> byArgFirst(nb + 1, 0);  // per block: the start of its (pred index, phis) table
     std::vector<ArgPhi> byArg;
+    byArg.reserve(f.phiArgs.size());
     for (BlockId b = 0; b < nb; ++b) {
         byArgFirst[b] = static_cast<uint32_t>(byArg.size());
         if (!reachable[b]) continue;

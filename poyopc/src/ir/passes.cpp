@@ -14,10 +14,18 @@ namespace {
 // Value replacement: map[v] = w means every use of v becomes w (chains resolved).
 struct Replacer {
     std::vector<ValueId> map;
+    bool any = false;
     explicit Replacer(const Function& f) : map(f.insts.size(), kNoValue) {}
+    void Reset(size_t n) {
+        if (any || map.size() != n) {
+            map.assign(n, kNoValue);
+            any = false;
+        }
+    }
     ValueId Get(ValueId v) {
-        if (v >= map.size()) return v;
-        ValueId r = v;
+        if (!any || v >= map.size()) return v;
+        if (map[v] == kNoValue) return v;
+        ValueId r = map[v];
         while (r < map.size() && map[r] != kNoValue) r = map[r];
         while (v != r && map[v] != kNoValue) {
             const ValueId next = map[v];
@@ -27,25 +35,78 @@ struct Replacer {
         return r;
     }
     void Replace(ValueId v, ValueId with) {
-        if (Get(with) != v) map[v] = with;
+        if (Get(with) != v) {
+            map[v] = with;
+            any = true;
+        }
     }
 };
 
-void RewriteOperands(Inst& inst, Replacer& r) {
-    if (inst.op == Op::Phi) return;
-    ValueId* fields[3] = {&inst.a, &inst.b, &inst.c};
+// Flat CSR use-list: 2 allocations total instead of nv heap-allocated inner vectors.
+struct FlatUses {
+    std::vector<uint32_t> off;
+    std::vector<ValueId> edges;
+    void Build(const Function& f) {
+        const uint32_t nv = static_cast<uint32_t>(f.insts.size());
+        off.assign(nv + 1, 0);
+        for (const Block& b : f.blocks) {
+            for (ValueId v : b.insts) {
+                const Inst& in = f.insts[v];
+                if (in.op == Op::Phi) {
+                    for (uint32_t k = 0; k < in.a; ++k) ++off[f.phiArgs[in.imm + k] + 1];
+                } else {
+                    ValueId ops[3];
+                    const uint32_t n = ValueOperands(in, ops);
+                    for (uint32_t k = 0; k < n; ++k) ++off[ops[k] + 1];
+                }
+            }
+        }
+        for (uint32_t i = 0; i < nv; ++i) off[i + 1] += off[i];
+        edges.resize(off[nv]);
+        std::vector<uint32_t> cur(off.begin(), off.begin() + nv);
+        for (const Block& b : f.blocks) {
+            for (ValueId v : b.insts) {
+                const Inst& in = f.insts[v];
+                if (in.op == Op::Phi) {
+                    for (uint32_t k = 0; k < in.a; ++k) {
+                        const ValueId u = f.phiArgs[in.imm + k];
+                        edges[cur[u]++] = v;
+                    }
+                } else {
+                    ValueId ops[3];
+                    const uint32_t n = ValueOperands(in, ops);
+                    for (uint32_t k = 0; k < n; ++k) {
+                        const ValueId u = ops[k];
+                        edges[cur[u]++] = v;
+                    }
+                }
+            }
+        }
+    }
+    bool empty(ValueId v) const noexcept { return off[v] == off[v + 1]; }
+    std::span<const ValueId> operator[](ValueId v) const noexcept {
+        return {edges.data() + off[v], off[v + 1] - off[v]};
+    }
+};
+
+inline void RewriteOperands(Inst& inst, Replacer& r) {
+    if (!r.any || inst.op == Op::Phi) return;
     if (inst.op == Op::CallHelper) {
-        for (ValueId* p : fields)
-            if (*p != kNoValue) *p = r.Get(*p);
+        if (inst.a != kNoValue) inst.a = r.Get(inst.a);
+        if (inst.b != kNoValue) inst.b = r.Get(inst.b);
+        if (inst.c != kNoValue) inst.c = r.Get(inst.c);
         return;
     }
     const OpInfo& info = GetOpInfo(inst.op);
-    for (uint32_t i = 0; i < info.numOperands; ++i)
-        if (info.operands[i] != OperandKind::Block && *fields[i] != kNoValue) *fields[i] = r.Get(*fields[i]);
+    const uint8_t n = info.numOperands;
+    if (n >= 1 && info.operands[0] != OperandKind::Block && inst.a != kNoValue) inst.a = r.Get(inst.a);
+    if (n >= 2 && info.operands[1] != OperandKind::Block && inst.b != kNoValue) inst.b = r.Get(inst.b);
+    if (n >= 3 && info.operands[2] != OperandKind::Block && inst.c != kNoValue) inst.c = r.Get(inst.c);
 }
 
 // Rewrites every operand and phi argument through r and drops replaced values from their blocks.
 void ApplyReplacements(Function& f, Replacer& r) {
+    if (!r.any) return;
     for (Block& block : f.blocks) {
         std::erase_if(block.insts, [&](ValueId v) { return r.map[v] != kNoValue; });
         for (ValueId v : block.insts) RewriteOperands(f.insts[v], r);
@@ -78,27 +139,49 @@ void RemovePredAt(Function& f, BlockId b, uint32_t k) {
 }  // namespace
 
 bool EliminateDeadCode(Function& f) {
-    std::vector<uint8_t> live(f.insts.size(), 0);
+    const uint32_t nv = static_cast<uint32_t>(f.insts.size());
+    std::vector<uint8_t> live(nv, 0);
     std::vector<ValueId> work;
-    for (const Block& block : f.blocks)
+    work.reserve(nv);
+    size_t totalPlaced = 0;
+    for (const Block& block : f.blocks) {
+        totalPlaced += block.insts.size();
         for (ValueId v : block.insts) {
             const Inst& inst = f.insts[v];
-            if ((inst.flags & (kFlagSideEffect | kFlagBarrier)) || IsTerminator(inst.op) ||
-                (GetOpInfo(inst.op).flags & kOpSideEffect)) {
+            if ((inst.flags & (kFlagSideEffect | kFlagBarrier)) ||
+                (GetOpInfo(inst.op).flags & (kOpSideEffect | kOpTerminator))) {
                 live[v] = 1;
                 work.push_back(v);
             }
         }
+    }
+    size_t liveCount = work.size();
+    auto mark = [&](ValueId u) {
+        if (u < nv && !live[u]) {
+            live[u] = 1;
+            ++liveCount;
+            work.push_back(u);
+        }
+    };
     while (!work.empty()) {
         const ValueId v = work.back();
         work.pop_back();
-        ForEachUse(f, v, [&](ValueId u) {
-            if (u < live.size() && !live[u]) {
-                live[u] = 1;
-                work.push_back(u);
-            }
-        });
+        const Inst& inst = f.insts[v];
+        if (inst.op == Op::Phi) {
+            for (uint32_t k = 0; k < inst.a; ++k) mark(f.phiArgs[inst.imm + k]);
+        } else if (inst.op == Op::CallHelper) {
+            if (inst.a != kNoValue) mark(inst.a);
+            if (inst.b != kNoValue) mark(inst.b);
+            if (inst.c != kNoValue) mark(inst.c);
+        } else {
+            const OpInfo& info = GetOpInfo(inst.op);
+            const uint8_t n = info.numOperands;
+            if (n >= 1 && info.operands[0] != OperandKind::Block) mark(inst.a);
+            if (n >= 2 && info.operands[1] != OperandKind::Block) mark(inst.b);
+            if (n >= 3 && info.operands[2] != OperandKind::Block) mark(inst.c);
+        }
     }
+    if (liveCount == totalPlaced) return false;
     bool changed = false;
     for (Block& block : f.blocks) {
         const size_t before = block.insts.size();
@@ -110,14 +193,20 @@ bool EliminateDeadCode(Function& f) {
 
 bool FoldConstants(Function& f) {
     bool changedAny = false;
+    Replacer r(f);
+    std::vector<BlockId> rpo = ReversePostOrder(f);
+    bool cfgChanged = false;
     for (int round = 0; round < 8; ++round) {
         bool changed = false;
-        Replacer r(f);
-        const std::vector<BlockId> rpo = ReversePostOrder(f);
+        r.Reset(f.insts.size());
+        if (cfgChanged) {
+            rpo = ReversePostOrder(f);
+            cfgChanged = false;
+        }
         for (BlockId b : rpo) {
             for (ValueId v : f.blocks[b].insts) {
                 Inst& inst = f.insts[v];
-                if (inst.op == Op::Phi || r.map[v] != kNoValue) continue;
+                if (inst.op == Op::Phi || (r.any && r.map[v] != kNoValue)) continue;
                 RewriteOperands(inst, r);
                 const Op op = inst.op;
                 auto isC = [&](ValueId x) { return x != kNoValue && IsConst(f.insts[x]); };
@@ -133,6 +222,7 @@ bool FoldConstants(Function& f) {
 
                 if (op == Op::Branch) {
                     if (!isC(inst.a)) continue;
+                    cfgChanged = true;
                     const BlockId t = static_cast<BlockId>(inst.imm), e = static_cast<BlockId>(inst.imm >> 32);
                     const bool cond = static_cast<uint32_t>(cval(inst.a)) != 0;
                     const BlockId keep = cond ? t : e, drop = cond ? e : t;
@@ -488,19 +578,8 @@ void FuseCompareBranches(Function& f) {
                 }
         if (anyS2D) {
             const uint32_t nv = static_cast<uint32_t>(f.insts.size());
-            std::vector<std::vector<ValueId>> useList(nv);
-            for (const Block& block : f.blocks) {
-                for (ValueId v : block.insts) {
-                    const Inst& in = f.insts[v];
-                    if (in.op == Op::Phi) {
-                        for (uint32_t k = 0; k < in.a; ++k) useList[f.phiArgs[in.imm + k]].push_back(v);
-                    } else {
-                        ValueId ops[3];
-                        const uint32_t n = ValueOperands(in, ops);
-                        for (uint32_t k = 0; k < n; ++k) useList[ops[k]].push_back(v);
-                    }
-                }
-            }
+            FlatUses useList;
+            useList.Build(f);
             auto isQuietSink = [](const Inst& u, ValueId x) -> bool {
                 switch (u.op) {
                     case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv:
@@ -1028,25 +1107,27 @@ bool SplitCriticalEdges(Function& f) {
 }
 
 bool OptimizeEndianNeutral(Function& f) {
-    const uint32_t nv = static_cast<uint32_t>(f.insts.size());
-    std::vector<std::vector<ValueId>> uses(nv);
+    bool anySeed = false;
     for (const Block& b : f.blocks) {
         for (ValueId v : b.insts) {
-            const Inst& in = f.insts[v];
-            if (in.op == Op::Phi) {
-                for (uint32_t k = 0; k < in.a; ++k) uses[f.phiArgs[in.imm + k]].push_back(v);
-            } else {
-                ValueId ops[3];
-                const uint32_t n = ValueOperands(in, ops);
-                for (uint32_t k = 0; k < n; ++k) uses[ops[k]].push_back(v);
+            const Op op = f.insts[v].op;
+            if (op == Op::Load32 || op == Op::Load16) {
+                anySeed = true;
+                break;
             }
         }
+        if (anySeed) break;
     }
+    if (!anySeed) return false;
+
+    const uint32_t nv = static_cast<uint32_t>(f.insts.size());
+    FlatUses uses;
+    uses.Build(f);
 
     std::vector<uint8_t> visited(nv, 0);
     std::vector<uint8_t> inComp(nv, 0);
     std::vector<ValueId> comp, work, storeSinks, cmpSinks;
-    std::vector<std::vector<ValueId>> insertBefore(nv);
+    std::vector<std::pair<ValueId, ValueId>> inserts;
     bool changed = false;
 
     auto makeConstBefore = [&](ValueId user, uint32_t k) -> ValueId {
@@ -1056,7 +1137,7 @@ bool OptimizeEndianNeutral(Function& f) {
         c.imm = k;
         f.insts.push_back(c);
         const ValueId id = static_cast<ValueId>(f.insts.size() - 1);
-        insertBefore[user].push_back(id);
+        inserts.emplace_back(user, id);
         return id;
     };
 
@@ -1064,7 +1145,7 @@ bool OptimizeEndianNeutral(Function& f) {
         for (ValueId seed : b.insts) {
             const Op sop = f.insts[seed].op;
             if (sop != Op::Load32 && sop != Op::Load16) continue;
-            if (visited[seed] || uses[seed].empty()) continue;
+            if (visited[seed] || uses.empty(seed)) continue;
             const uint32_t width = sop == Op::Load32 ? 32u : 16u;
 
             comp.clear();
@@ -1146,7 +1227,7 @@ bool OptimizeEndianNeutral(Function& f) {
                         break;
                     }
                     if (ui.op == Op::CmpS || ui.op == Op::CmpU) {
-                        if (uses[u].empty()) {
+                        if (uses.empty(u)) {
                             valid = false;
                             break;
                         }
@@ -1269,20 +1350,24 @@ bool OptimizeEndianNeutral(Function& f) {
         }
     }
 
-    if (changed) {
+    if (!inserts.empty()) {
+        std::vector<uint8_t> hasInsert(nv, 0);
+        for (const auto& [u, _] : inserts)
+            if (u < nv) hasInsert[u] = 1;
         for (Block& b : f.blocks) {
             bool any = false;
             for (ValueId v : b.insts)
-                if (v < nv && !insertBefore[v].empty()) {
+                if (v < nv && hasInsert[v]) {
                     any = true;
                     break;
                 }
             if (!any) continue;
             std::vector<ValueId> out;
-            out.reserve(b.insts.size() + 4);
+            out.reserve(b.insts.size() + inserts.size());
             for (ValueId v : b.insts) {
-                if (v < nv) {
-                    for (ValueId c : insertBefore[v]) out.push_back(c);
+                if (v < nv && hasInsert[v]) {
+                    for (const auto& [u, c] : inserts)
+                        if (u == v) out.push_back(c);
                 }
                 out.push_back(v);
             }
@@ -1416,6 +1501,20 @@ bool CoalesceLoads(Function& f, uint32_t minMembers) {
 }
 
 bool PairMemoryOps(Function& f) {
+    bool anyCandidate = false;
+    for (const Block& b : f.blocks) {
+        if (b.insts.size() < 2) continue;
+        for (ValueId v : b.insts) {
+            const Op op = f.insts[v].op;
+            if (op == Op::GStore32 || op == Op::GStoreRev32) {
+                anyCandidate = true;
+                break;
+            }
+        }
+        if (anyCandidate) break;
+    }
+    if (!anyCandidate) return false;
+
     const uint32_t nv = static_cast<uint32_t>(f.insts.size());
     std::vector<uint32_t> useCount(nv, 0);
     for (const Block& b : f.blocks) {
@@ -1432,17 +1531,28 @@ bool PairMemoryOps(Function& f) {
     }
 
     bool changed = false;
+    std::vector<uint8_t> removed;
+    std::vector<std::pair<size_t, ValueId>> inserts;
+    std::vector<size_t> run;
     for (Block& b : f.blocks) {
         const size_t n = b.insts.size();
         if (n < 2) continue;
-        std::vector<uint8_t> removed(n, 0);
-        std::vector<std::vector<ValueId>> insertBefore(n);
+        bool blkHasStore = false;
+        for (ValueId v : b.insts) {
+            const Op op = f.insts[v].op;
+            if (op == Op::GStore32 || op == Op::GStoreRev32) {
+                blkHasStore = true;
+                break;
+            }
+        }
+        if (!blkHasStore) continue;
+        removed.assign(n, 0);
+        inserts.clear();
 
         // Scan runs of GStore* sharing one StoreGuard token (skipping pure non-memory ops like ConstI32 in between).
         auto isPureNonMem = [](Op op) {
             return !IsTerminator(op) && !(GetOpInfo(op).flags & (kOpMemory | kOpSideEffect | kOpBarrier));
         };
-        std::vector<size_t> run;
         size_t i = 0;
         while (i < n) {
             const ValueId v0 = b.insts[i];
@@ -1533,7 +1643,7 @@ bool PairMemoryOps(Function& f) {
                     keep.op = opA == Op::GStore32 ? Op::GStore64 : Op::GStoreRev64;
                     keep.b = cid;
                     keep.imm = loRel;
-                    insertBefore[p].push_back(cid);
+                    inserts.emplace_back(p, cid);
                     removed[match] = 1;
                     changed = true;
                     continue;
@@ -1581,17 +1691,20 @@ bool PairMemoryOps(Function& f) {
             i = end;
         }
 
-        bool any = false;
-        for (size_t k = 0; k < n; ++k)
-            if (removed[k] || !insertBefore[k].empty()) {
-                any = true;
-                break;
-            }
+        bool any = !inserts.empty();
+        if (!any) {
+            for (size_t k = 0; k < n; ++k)
+                if (removed[k]) {
+                    any = true;
+                    break;
+                }
+        }
         if (!any) continue;
         std::vector<ValueId> out;
-        out.reserve(n);
+        out.reserve(n + inserts.size());
         for (size_t k = 0; k < n; ++k) {
-            for (ValueId c : insertBefore[k]) out.push_back(c);
+            for (const auto& [pos, c] : inserts)
+                if (pos == k) out.push_back(c);
             if (!removed[k]) out.push_back(b.insts[k]);
         }
         b.insts = std::move(out);
@@ -1798,7 +1911,7 @@ bool ForwardGuestMemory(Function& f) {
     return changed;
 }
 
-void RunDefaultPasses(Function& f) {
+void RunDefaultPasses(Function& f, bool fuse) {
     ElideValidityChecks(f);
     for (int i = 0; i < 8; ++i) {
         bool changed = false;
@@ -1825,7 +1938,7 @@ void RunDefaultPasses(Function& f) {
     if (CoalesceStores(f)) EliminateDeadCode(f);
     if (CoalesceLoads(f)) EliminateDeadCode(f);
     if (PairMemoryOps(f)) EliminateDeadCode(f);
-    FuseCompareBranches(f);
+    if (fuse) FuseCompareBranches(f);
 }
 
 }  // namespace poyopc::ir

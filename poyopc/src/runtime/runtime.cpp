@@ -229,7 +229,7 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
 #if !defined(NDEBUG)
         if (!ir::Verify(f, &error)) Fatal("PoyoPC: the region at %08X does not verify: %s", pc, error.c_str());
 #endif
-        ir::RunDefaultPasses(f);
+        ir::RunDefaultPasses(f, /*fuse=*/false);
         uint8_t rawGqrMask = 0, rawSdaMask = 0;
         for (const ir::Block& blk : f.blocks) {
             for (ir::ValueId v : blk.insts) {
