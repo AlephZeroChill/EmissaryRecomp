@@ -1,0 +1,145 @@
+// PoyoPC loader: function-entry discovery and symbol maps (loader.h).
+#include "loader/loader.h"
+
+#include "mem/guest_memory.h"
+
+#include <algorithm>
+
+namespace poyopc::loader {
+namespace {
+
+bool Inside(const std::vector<CodeSpan>& spans, uint32_t a) {
+    for (const CodeSpan& s : spans)
+        if (a >= s.start && a < s.end) return true;
+    return false;
+}
+
+void SortUnique(std::vector<uint32_t>& v) {
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+}
+
+void AddMap(const std::vector<MapSymbol>* map, const std::vector<CodeSpan>& text, std::vector<uint32_t>& out) {
+    if (!map) return;
+    for (const MapSymbol& s : *map)
+        if (!(s.address & 3) && Inside(text, s.address)) out.push_back(s.address);
+}
+
+bool IsHex(const std::string& t) {
+    if (t.empty() || t.size() > 8) return false;
+    for (char c : t)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+    return true;
+}
+
+uint32_t Hex(const std::string& t) {
+    uint32_t v = 0;
+    for (char c : t) v = v * 16 + static_cast<uint32_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+    return v;
+}
+
+}  // namespace
+
+void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& text, std::vector<uint32_t>& out) {
+    std::vector<uint8_t> buf;
+    for (const CodeSpan& s : text) {
+        const uint32_t start = (s.start + 3) & ~3u;
+        if (s.end <= start) continue;
+        const uint32_t size = (s.end - start) & ~3u;
+        buf.resize(size);
+        memory.Read(start, buf.data(), size);
+        for (uint32_t i = 0; i < size; i += 4) {
+            const uint32_t w = (uint32_t{buf[i]} << 24) | (uint32_t{buf[i + 1]} << 16) | (uint32_t{buf[i + 2]} << 8) |
+                               buf[i + 3];
+            if ((w & 0xFC000003u) != 0x48000001u) continue;  // b with LK = 1, AA = 0
+            const int32_t li = static_cast<int32_t>(w << 6) >> 6 & ~3;
+            const uint32_t target = start + i + static_cast<uint32_t>(li);
+            if (target != start + i + 4 && Inside(text, target)) out.push_back(target);  // not the "get pc" idiom
+        }
+    }
+    SortUnique(out);
+}
+
+std::vector<uint32_t> DolFunctionEntries(const GuestMemory& memory, const DolImage& image,
+                                         const std::vector<MapSymbol>* map) {
+    const std::vector<CodeSpan> text = DolTextSpans(image);
+    std::vector<uint32_t> out;
+    FindCallTargets(memory, text, out);
+    if (Inside(text, image.entry)) out.push_back(image.entry);
+    AddMap(map, text, out);
+    SortUnique(out);
+    return out;
+}
+
+std::vector<uint32_t> RelFunctionEntries(const GuestMemory& memory, const RelModule& linked, const RelModule* file,
+                                         const std::vector<MapSymbol>* map) {
+    const std::vector<CodeSpan> text = RelTextSpans(linked);
+    std::vector<uint32_t> out;
+    FindCallTargets(memory, text, out);
+    for (uint32_t a : {linked.prolog, linked.epilog, linked.unresolved})
+        if (!(a & 3) && Inside(text, a)) out.push_back(a);
+    for (const CodeSpan& s : text) out.push_back((s.start + 3) & ~3u);
+    if (file) {
+        // Relocations against the module's own executable sections: calls and function pointers (vtables, tables).
+        for (const RelImport& imp : file->imports) {
+            if (imp.module != file->id) continue;
+            for (const RelRelocation& r : imp.relocations) {
+                if (r.type != kRelAddr32 && r.type != kRelRel24) continue;
+                if (r.targetSection >= linked.sections.size() || !linked.sections[r.targetSection].exec) continue;
+                const uint32_t a = linked.sections[r.targetSection].offset + r.addend;
+                if (!(a & 3) && Inside(text, a)) out.push_back(a);
+            }
+        }
+    }
+    AddMap(map, text, out);
+    SortUnique(out);
+    return out;
+}
+
+void ParseSymbolMap(const char* text, size_t size, std::vector<MapSymbol>& out) {
+    bool headers = false, inText = true;
+    std::vector<std::string> tok;
+    size_t i = 0;
+    while (i < size) {
+        size_t end = i;
+        while (end < size && text[end] != '\n') ++end;
+        const std::string line(text + i, end - i);
+        i = end + 1;
+        if (line.find("section layout") != std::string::npos) {
+            headers = true;
+            inText = line.find(".text") != std::string::npos || line.find(".init") != std::string::npos;
+            continue;
+        }
+        if (headers && !inText) continue;
+        tok.clear();
+        size_t p = 0;
+        while (p < line.size()) {
+            while (p < line.size() && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r')) ++p;
+            size_t q = p;
+            while (q < line.size() && line[q] != ' ' && line[q] != '\t' && line[q] != '\r') ++q;
+            if (q > p) tok.push_back(line.substr(p, q - p));
+            p = q;
+        }
+        size_t hex = 0;
+        while (hex < tok.size() && hex < 4 && IsHex(tok[hex])) ++hex;
+        MapSymbol s;
+        size_t name = hex;
+        if (hex >= 3) {  // offset size vaddr [align] name
+            s.size = Hex(tok[1]);
+            s.address = Hex(tok[2]);
+            if (hex == 4 && tok[3].size() > 2) name = 3;  // a hex-looking name, no alignment column
+        } else if (hex == 2) {
+            s.address = Hex(tok[0]);
+            s.size = Hex(tok[1]);
+        } else if (hex == 1) {
+            s.address = Hex(tok[0]);
+        } else {
+            continue;
+        }
+        if (s.address == 0) continue;
+        if (name < tok.size()) s.name = tok[name];
+        out.push_back(std::move(s));
+    }
+}
+
+}  // namespace poyopc::loader

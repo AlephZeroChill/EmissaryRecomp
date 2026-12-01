@@ -105,7 +105,7 @@ endif()
 # are loaded from files at start-up, the HLE natives are PoyoPC hooks. x86-64 Linux with lean memory only. It replaces
 # the run-time compiler below (MKW_JIT), the guest code guards and the code variants.
 option(MKW_POYOPC "Run guest code on PoyoPC instead of translated shards" OFF)
-set(POYOPC_DIR "/home/sanji/Documents/Projects/EmissaryRecomp/poyopc" CACHE PATH "The PoyoPC source tree (MKW_POYOPC)")
+set(POYOPC_DIR "${CMAKE_CURRENT_LIST_DIR}/../../poyopc" CACHE PATH "The PoyoPC source tree (MKW_POYOPC)")
 if(MKW_POYOPC)
     if(NOT MKW_LEAN_MEMORY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
             OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")

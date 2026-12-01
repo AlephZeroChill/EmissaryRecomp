@@ -1,0 +1,665 @@
+// PoyoPC runtime: execution. Run / Call set up an Entry, then either enter compiled code through the trampoline
+// (native mode) or run regions in the IR interpreter (IR mode, or native mode's stand-in for regions without native
+// code), and turn exits into RunResults. Also the C entry points of jit_abi.h.
+#include "runtime/runtime.h"
+
+#include "base/base.h"
+#include "ir/ir_interp.h"
+#include "isa/fpenv.h"
+#include "mem/guest_map.h"
+#include "runtime/jit_abi.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+
+namespace poyopc::rt {
+namespace {
+
+// Dead IR regions are freed at the end of an activation; a guest that never leaves Run frees them at an IR dispatch
+// once this many have piled up (those an IR frame still holds stay).
+constexpr size_t kRetiredLimit = 1024;
+// The trampoline-managed scratch slots an activation saves and restores (nested Run / Call from a hook).
+constexpr uint32_t kSavedSlots = abi::kSlotExitReason + 1;
+
+ExitKind MapReason(uint64_t reason) noexcept {
+    switch (static_cast<ir::ExitReason>(reason & 0xFF)) {
+        case ir::ExitReason::Syscall: return ExitKind::Syscall;
+        case ir::ExitReason::Rfi: return ExitKind::Rfi;
+        case ir::ExitReason::Trap: return ExitKind::Trap;
+        case ir::ExitReason::Invalid: return ExitKind::Invalid;
+        case ir::ExitReason::Breakpoint: return ExitKind::Stopped;
+        case ir::ExitReason::None: break;
+    }
+    Fatal("PoyoPC: host exit without a reason (%u)", static_cast<unsigned>(reason & 0xFF));
+}
+
+RunResult Result(ExitKind kind) noexcept {
+    RunResult r;
+    r.kind = kind;
+    return r;
+}
+
+}  // namespace
+
+RunResult Runtime::Call(State& state, uint32_t pc) noexcept { return Enter(state, pc, true); }
+RunResult Runtime::Run(State& state, uint32_t pc) noexcept { return Enter(state, pc, false); }
+
+uint32_t Runtime::ExitWith(Entry& e, State& s, Pending why, uint32_t pc) noexcept {
+    e.pending = why;
+    s.pc = pc;
+    return stubs_.exitStub;
+}
+
+RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
+    uint64_t saved[kSavedSlots];
+    std::memcpy(saved, s.scratch, sizeof saved);
+    // The pipe slots too (a nested activation from a hook: the outer one's buffer was drained before the hook).
+    const uint64_t savedPipe[2] = {s.scratch[abi::kSlotPipeCursor], s.scratch[abi::kSlotPipeLimit]};
+
+    Entry e;
+    e.rt = this;
+    e.state = &s;
+    e.bus = MakeBus(&e, true);
+    e.epoch = stopEpoch_.load(std::memory_order_acquire);
+    const uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    e.stackLimit = sp > options_.hostStackBudget ? sp - options_.hostStackBudget : 0;
+    s.scratch[abi::kSlotRuntime] = reinterpret_cast<uint64_t>(&e);
+    s.scratch[abi::kSlotBus] = reinterpret_cast<uint64_t>(&e.bus);
+    s.scratch[abi::kSlotStackLimit] = e.stackLimit;
+    s.scratch[abi::kSlotFlags] = 0;
+    PipeBegin(e);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        RegisterActivationLocked(e);
+        active_.fetch_add(1, std::memory_order_seq_cst);
+    }
+    if (call) s.lr = abi::kSentinelPc;
+
+    RunResult result;
+    {
+        isa::FpEnvScope fp(s.fpscr);
+        if (backend_) {
+            result = DriveNative(e, s, pc);
+        } else {
+            uint32_t unusedPc = 0;
+            bool unusedOriginal = false;
+            IrLoop(e, s, pc, false, &result, &unusedPc, &unusedOriginal);
+        }
+    }
+    PipeDrain(e);  // the embedder looks after Run / Call returns (engine.h ordering rule)
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        UnregisterActivationLocked(e);
+        if (active_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+            // No activation left anywhere: safe to prune retired hook snapshots and reclaim arenas.
+            if (hookSnaps_.size() > 1) {
+                const HookSnapshot* cur = hookSnap_.load(std::memory_order_relaxed);
+                std::unique_ptr<HookSnapshot> keep;
+                for (auto& snap : hookSnaps_)
+                    if (snap.get() == cur) keep = std::move(snap);
+                hookSnaps_.clear();
+                if (keep) hookSnaps_.push_back(std::move(keep));
+            }
+            if (reclaimPending_) ReclaimLocked();
+            else if (!retired_.empty()) FreeRetiredLocked();
+        } else if (!retired_.empty()) {
+            FreeRetiredLocked();
+        }
+    }
+    std::memcpy(s.scratch, saved, sizeof saved);
+    s.scratch[abi::kSlotPipeCursor] = savedPipe[0];
+    s.scratch[abi::kSlotPipeLimit] = savedPipe[1];
+    return result;
+}
+
+__attribute__((no_sanitize("function"))) uint32_t Runtime::EnterNative(Entry& e, State& s, uint32_t pc,
+                                                                      uint32_t offset) noexcept {
+    s.scratch[abi::kSlotStackLimit] = e.stackLimit;
+    s.pc = pc;  // the trampoline enters with NPC = State::pc (the hook stub reads it)
+    const uint32_t status = trampoline_(&s, memory_->base(), offset);
+    // Out of compiled code: the activation's frames are gone (the exit stub dropped them).
+    std::lock_guard<std::mutex> lock(mutex_);
+    e.hasFrames = false;
+    if (e.inCode) {
+        e.inCode = false;
+        if (running_.fetch_sub(1, std::memory_order_seq_cst) == 1 && reclaiming_.load(std::memory_order_seq_cst))
+            worldCv_.notify_all();
+    }
+    return status;
+}
+
+uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) noexcept {
+    std::unique_lock<std::mutex> lock(mutex_);
+    WaitWorldLocked(lock);
+    const uint32_t offset = original ? OriginalLocked(lock, e, s, pc) : LookupLocked(lock, e, s, pc, /*fromDrive=*/true);
+    if (e.pending == Pending::None && offset != stubs_.sentinelStub && offset != stubs_.hookStub) {
+        // Region code: the caller enters the trampoline at it. Its frames count from now on (their bounds are
+        // recorded at the first C++ boundary, and nobody looks at them before: inCode).
+        e.hasFrames = true;
+        EnterCodeLocked(e);
+    }
+    return offset;
+}
+
+bool Runtime::CallHook(Entry& e, State& s, uint32_t pc, HookResult* result) noexcept {
+    HookEntry hook{nullptr, nullptr};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (const HookEntry* h = FindHookLocked(guest::Canonical(pc) & ~3u)) hook = *h;
+    }
+    if (!hook.fn) return false;
+    PipeDrain(e);
+    s.pc = pc & ~3u;
+    *result = hook.fn(s, hook.user);
+    isa::ApplyFpscr(s.fpscr);  // the hook may have changed FPSCR or run guest code that did
+    return true;
+}
+
+RunResult Runtime::DriveNative(Entry& e, State& s, uint32_t pc) noexcept {
+    uint32_t next = pc;
+    bool original = false;  // run the RunOriginal region of the hooked pc `next`
+    for (;;) {
+        e.pending = Pending::None;
+        const uint32_t offset = DriveLookup(e, s, next, original);
+        original = false;
+        if (e.pending == Pending::None) {
+            // The trampoline is only ever entered at region code: a hook or the sentinel reached from C++ is handled
+            // here (no guest frame exists yet, so the hook's implicit return is a dispatch to LR).
+            if (offset == stubs_.sentinelStub) return Result(ExitKind::Returned);
+            if (offset == stubs_.hookStub) {
+                HookResult hr = HookResult::Return;
+                if (!CallHook(e, s, next, &hr)) continue;  // cleared meanwhile: the guest code runs
+                switch (hr) {
+                    case HookResult::Return: next = s.lr; break;
+                    case HookResult::ContinueAt: next = s.pc; break;
+                    case HookResult::RunOriginal: original = true; break;
+                    case HookResult::Exit: return Result(ExitKind::HookExit);
+                }
+                continue;
+            }
+            const uint32_t status = EnterNative(e, s, next, offset);
+            if (e.pending == Pending::None) {
+                switch (status) {
+                    case abi::kStatusReturned: return Result(ExitKind::Returned);
+                    case abi::kStatusHostExit: return Result(MapReason(s.scratch[abi::kSlotExitReason]));
+                    case abi::kStatusStop: return Result(ExitKind::Stopped);
+                    default: Fatal("PoyoPC: unknown exit status %u", status);
+                }
+            }
+        }
+        // Back in C++ with no compiled frame of this activation on the stack.
+        switch (e.pending) {
+            case Pending::Stop: return Result(ExitKind::Stopped);
+            case Pending::HookExit: return Result(ExitKind::HookExit);
+            case Pending::Invalid: return Result(ExitKind::Invalid);
+            case Pending::RunIr:
+            case Pending::RunIrOriginal: {
+                RunResult r;
+                if (IrLoop(e, s, s.pc, e.pending == Pending::RunIrOriginal, &r, &next, &original)) return r;
+                break;
+            }
+            case Pending::None: break;
+        }
+    }
+}
+
+bool Runtime::IrLoop(Entry& e, State& s, uint32_t pc, bool original, RunResult* result, uint32_t* nativePc,
+                     bool* nativeOriginal) noexcept {
+    // The explicit guest call stack mirrors the native host return stack: a call pushes {caller, continuation,
+    // return pc}; a return to the top frame's pc pops it and resumes the continuation if its region is still valid
+    // (else dispatches to the return pc); any other return dispatches to its target and leaves the frame (stale, as
+    // natively); past the depth the host stack budget allows, the stack resets. Every frame and `cur` hold a
+    // reference to their region (Region::irRefs): a dead region is freed only once nobody holds it, whichever
+    // activation (also one suspended in a hook on another fiber) the frame belongs to.
+    struct Frame {
+        Region* region;
+        ir::BlockId cont;
+        uint32_t retPc;
+    };
+    std::vector<Frame> stack;
+    const size_t maxDepth = options_.hostStackBudget / 16 > 0 ? options_.hostStackBudget / 16 : 1;
+    ir::IrInterpOptions opts;
+    opts.maxSteps = ~uint64_t{0};
+    // ir::Op::RegionValid (checks around inlined calls): the running region's liveness, and for a poll no stop.
+    struct ValidCtx {
+        const Runtime* rt;
+        const Entry* e;
+        const Region* region;
+    } validCtx{this, &e, nullptr};
+    opts.valid = [](void* user, bool poll) {
+        const ValidCtx& c = *static_cast<const ValidCtx*>(user);
+        return c.region->alive.load(std::memory_order_acquire) != 0 && !(poll && c.rt->StopRequested(*c.e));
+    };
+    opts.validUser = &validCtx;
+
+    Region* cur = nullptr;
+    ir::BlockId start = 0;
+    const auto release = [](Region* r) { r->irRefs.fetch_sub(1, std::memory_order_release); };
+    const auto dropStack = [&] {
+        for (const Frame& f : stack) release(f.region);
+        stack.clear();
+    };
+    const auto finish = [&](ExitKind kind) {
+        dropStack();
+        e.current = kNil;
+        *result = Result(kind);
+        return true;
+    };
+    // A guest return to `target` (blr, or a hook's implicit one): resumes a matching frame or dispatches.
+    const auto doReturn = [&](uint32_t target) {
+        target &= ~3u;
+        if (!stack.empty() && stack.back().retPc == target) {
+            const Frame f = stack.back();
+            stack.pop_back();
+            if (f.region->alive.load(std::memory_order_acquire)) {
+                cur = f.region;  // the frame's reference moves to cur
+                start = f.cont;
+                return;
+            }
+            release(f.region);
+        }
+        pc = target;
+    };
+    const auto findOrBuild = [&](bool allowNative) {
+        return original ? FindOrBuildOriginalLocked(pc, allowNative) : FindOrBuildLocked(pc, allowNative);
+    };
+
+    for (;;) {
+        if (!cur) {
+            pc &= ~3u;
+            if (!guest::IsFetchable(pc)) {  // as natively (jit_abi.h "fetch exit"): an Invalid exit at pc
+                s.pc = pc;
+                return finish(ExitKind::Invalid);
+            }
+            const uint32_t canon = guest::Canonical(pc);
+            if (pc == abi::kSentinelPc) return finish(ExitKind::Returned);
+            if (StopRequested(e)) {
+                s.pc = pc;
+                return finish(ExitKind::Stopped);
+            }
+            HookEntry hook{nullptr, nullptr};
+            {
+                // No compiled code of this activation runs here (IR frames are C++ data holding references): a
+                // boundary, where a pending reclaim may run.
+                std::unique_lock<std::mutex> lock(mutex_);
+                WaitWorldLocked(lock);
+                if (reclaimPending_) {
+                    ReclaimWorldLocked(lock);
+                } else if (retired_.size() >= kRetiredLimit) {
+                    FreeRetiredLocked();
+                }
+                if (original && !FindHookLocked(canon)) original = false;  // cleared meanwhile: the guest code runs
+                if (const HookEntry* h = original ? nullptr : FindHookLocked(canon)) {
+                    hook = *h;
+                } else {
+                    if (backend_) GqrSyncLocked(s);  // sync before potentially compiling a native region
+                    Region* r = findOrBuild(backend_ != nullptr);
+                    if (!r) {  // the arena just filled up: reclaim it at this boundary
+                        ReclaimWorldLocked(lock);
+                        if (backend_) GqrSyncLocked(s);
+                        r = findOrBuild(true);
+                        if (!r) r = findOrBuild(false);
+                    }
+                    if (r->codeOffset != kNoCode) {
+                        dropStack();
+                        e.current = kNil;
+                        *nativePc = pc;
+                        *nativeOriginal = original;
+                        return false;
+                    }
+                    r->irRefs.fetch_add(1, std::memory_order_relaxed);
+                    cur = r;
+                    start = 0;
+                    original = false;
+                }
+            }
+            if (hook.fn) {
+                PipeDrain(e);
+                s.pc = pc;
+                const HookResult hr = hook.fn(s, hook.user);
+                isa::ApplyFpscr(s.fpscr);  // the hook may have changed FPSCR or run guest code that did
+                switch (hr) {
+                    case HookResult::Return: doReturn(s.lr); break;
+                    case HookResult::ContinueAt: pc = s.pc; break;
+                    case HookResult::RunOriginal: original = true; break;
+                    case HookResult::Exit: return finish(ExitKind::HookExit);
+                }
+                continue;
+            }
+        }
+        Region* const from = cur;
+        e.current = from->id;
+        validCtx.region = from;
+        const ir::IrResult r = ir::RunIr(*from->fn, s, e.bus, start, opts);
+        cur = nullptr;
+        switch (r.kind) {
+            case ir::IrExitKind::Exit:
+            case ir::IrExitKind::ExitIndirect:
+                release(from);
+                pc = r.target;
+                break;
+            case ir::IrExitKind::Return:
+                release(from);
+                doReturn(r.target);
+                break;
+            case ir::IrExitKind::Call:
+            case ir::IrExitKind::CallIndirect:
+                if (stack.size() >= maxDepth) dropStack();
+                stack.push_back({from, r.cont, r.retPc});  // from's reference moves to the frame
+                pc = r.target;
+                break;
+            case ir::IrExitKind::HostExit:
+                release(from);
+                return finish(MapReason(static_cast<uint64_t>(r.reason)));
+            case ir::IrExitKind::StepLimit: Fatal("PoyoPC: IR step limit at %08X", s.pc);
+        }
+    }
+}
+
+uint32_t Runtime::LookupLocked(std::unique_lock<std::mutex>& lock, Entry& e, State& s, uint32_t pc,
+                               bool fromDrive) noexcept {
+    pc &= ~3u;
+    // Only [0x80000000, 0xA0000000) is fetchable (guest_map.h IsFetchable); a region is keyed by canonical pc and
+    // computes absolute pcs from the view it was built for, so no other view may reach one. Compiled code checks its
+    // own dispatches; this covers entries from C++ (Run / Call, hook results).
+    if (!guest::IsFetchable(pc)) return ExitWith(e, s, Pending::Invalid, pc);
+    const uint32_t canon = guest::Canonical(pc);
+    if (pc == abi::kSentinelPc) return stubs_.sentinelStub;
+    // Under the lock: RequestStop bumps the epoch before it unpublishes (under the lock), so either this lookup sees
+    // the new epoch or its publication below is undone by RequestStop.
+    if (StopRequested(e)) return ExitWith(e, s, Pending::Stop, pc);
+    // A Flush (or a full arena met by a Precompile install) asked for the memory: reclaim at this boundary.
+    if (reclaimPending_) ReclaimWorldLocked(lock);
+    // Sync State's GQRs under this lock hold (after any wait / reclaim, before FindOrBuildLocked and EnterCodeLocked)
+    // so there is no window between verifying GQRs and counting this activation in running_ (gqr.cpp).
+    GqrSyncLocked(s);
+    if (HookEntry* h = FindHookLocked(canon)) {
+        const uint32_t target = PublishHookLocked(canon, *h);
+        return fromDrive ? stubs_.hookStub : target;
+    }
+    Region* r = FindOrBuildLocked(pc, true);
+    if (!r) {
+        // The code arena is full: reclaim it here (every activation's frames included) and compile again.
+        ReclaimWorldLocked(lock);
+        GqrSyncLocked(s);  // ReclaimWorldLocked dropped lock while waiting for other running activations
+        r = FindOrBuildLocked(pc, true);
+        if (!r) r = FindOrBuildLocked(pc, false);  // cannot happen (an empty arena takes any region after shrinks)
+    }
+    if (r->codeOffset != kNoCode) {
+        PublishLocked(canon, r->codeOffset);
+        return r->codeOffset;
+    }
+    return ExitWith(e, s, Pending::RunIr, pc);
+}
+
+uint32_t Runtime::OriginalLocked(std::unique_lock<std::mutex>& lock, Entry& e, State& s, uint32_t pc) noexcept {
+    pc &= ~3u;
+    if (!FindHookLocked(guest::Canonical(pc))) return LookupLocked(lock, e, s, pc);  // cleared: the guest code runs
+    if (StopRequested(e)) return ExitWith(e, s, Pending::Stop, pc);
+    if (reclaimPending_) ReclaimWorldLocked(lock);
+    GqrSyncLocked(s);
+    Region* r = FindOrBuildOriginalLocked(pc, true);
+    if (!r) {
+        ReclaimWorldLocked(lock);
+        GqrSyncLocked(s);
+        r = FindOrBuildOriginalLocked(pc, true);
+        if (!r) r = FindOrBuildOriginalLocked(pc, false);
+    }
+    s.pc = pc;  // the hook stub continues with NPC = State::pc
+    if (r->codeOffset != kNoCode) return r->codeOffset;
+    return ExitWith(e, s, Pending::RunIrOriginal, pc);
+}
+
+uint32_t Runtime::LookupFromCode(Entry& e, State& s, uint32_t pc) noexcept {
+    // The frames' bounds first, then the lock: a reclaiming thread reads them once this activation stopped running.
+    e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
+    e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
+    std::unique_lock<std::mutex> lock(mutex_);
+    LeaveCodeLocked(lock, e);
+    const uint32_t offset = LookupLocked(lock, e, s, pc);
+    EnterCodeLocked(e);  // also for the exit stub: the frames exist until the trampoline returns
+    return offset;
+}
+
+uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
+    pc &= ~3u;
+    const uint32_t canon = guest::Canonical(pc);
+    HookEntry hook{nullptr, nullptr, false};
+    const HookSnapshot* snap = hookSnap_.load(std::memory_order_acquire);
+    if (snap && snap->Find(canon, &hook) && hook.leaf) {
+        // Pure leaf hook: cannot call into Engine, switch fibers, or modify GQR / FPSCR. Stays counted in running_
+        // when returning HookResult::Return, avoiding both seq_cst atomic RMWs, FPSCR reload and GQR verification.
+        if (pipe_ && reinterpret_cast<uint8_t*>(s.scratch[abi::kSlotPipeCursor]) != e.pipe) PipeDrain(e);
+        s.pc = pc;
+        const HookResult result = hook.fn(s, hook.user);
+        if (result == HookResult::Return) return 0;  // guest return
+        // Rare RunOriginal / ContinueAt / Exit fallback: leave code under the lock and resolve normally.
+        e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
+        e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
+        std::unique_lock<std::mutex> lock(mutex_);
+        LeaveCodeLocked(lock, e);
+        WaitWorldLocked(lock);
+        uint32_t offset = 0;
+        switch (result) {
+            case HookResult::Return: break;
+            case HookResult::ContinueAt: {
+                const uint32_t to = s.pc & ~3u;
+                offset = LookupLocked(lock, e, s, to);
+                if (e.pending == Pending::None) s.pc = to;
+                break;
+            }
+            case HookResult::RunOriginal: offset = OriginalLocked(lock, e, s, pc); break;
+            case HookResult::Exit:
+                e.pending = Pending::HookExit;
+                offset = stubs_.exitStub;
+                break;
+        }
+        EnterCodeLocked(e);
+        return offset;
+    }
+    e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
+    e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
+    // Lock-free leave of compiled code: Dekker handshake with ReclaimWorldLocked (seq_cst).
+    if (e.inCode) {
+        e.inCode = false;
+        if (running_.fetch_sub(1, std::memory_order_seq_cst) == 1 && reclaiming_.load(std::memory_order_seq_cst)) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (running_.load(std::memory_order_relaxed) == 0) worldCv_.notify_all();
+        }
+    }
+    if (!hook.fn) {
+        // Hook was cleared (or snapshot raced with SetHook): take the lock and resolve canonically.
+        std::unique_lock<std::mutex> lock(mutex_);
+        WaitWorldLocked(lock);
+        if (const HookEntry* h = FindHookLocked(canon)) {
+            hook = *h;
+        } else {
+            s.pc = pc;
+            const uint32_t offset = LookupLocked(lock, e, s, pc);
+            EnterCodeLocked(e);
+            return offset;
+        }
+    }
+    // Outside the lock and outside compiled code: the hook may run nested activations, switch fibers, set hooks and
+    // flush; any of them may reclaim code memory, after which this activation's frames return through dispatch.
+    if (pipe_ && reinterpret_cast<uint8_t*>(s.scratch[abi::kSlotPipeCursor]) != e.pipe) PipeDrain(e);
+    s.pc = pc;
+    const HookResult result = hook.fn(s, hook.user);
+    isa::ApplyFpscr(s.fpscr);
+    // Lock-free return fast path: Dekker handshake with ReclaimWorldLocked + seqlock GQR verification.
+    if (result == HookResult::Return) {
+        running_.fetch_add(1, std::memory_order_seq_cst);
+        if (!reclaiming_.load(std::memory_order_seq_cst) && GqrFastMatches(s)) {
+            e.inCode = true;
+            return 0;  // guest return
+        }
+        if (running_.fetch_sub(1, std::memory_order_seq_cst) == 1 && reclaiming_.load(std::memory_order_seq_cst)) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (running_.load(std::memory_order_relaxed) == 0) worldCv_.notify_all();
+        }
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    WaitWorldLocked(lock);
+    uint32_t offset = 0;  // a guest return
+    switch (result) {
+        case HookResult::Return:
+            // Sync under the same lock hold as EnterCodeLocked: the hook (or another fiber while suspended) may have
+            // changed State's GQRs or gqr_ (gqr.cpp).
+            GqrSyncLocked(s);
+            break;
+        case HookResult::ContinueAt: {
+            const uint32_t to = s.pc & ~3u;
+            offset = LookupLocked(lock, e, s, to);
+            if (e.pending == Pending::None) s.pc = to;  // the hook stub continues with NPC = State::pc
+            break;
+        }
+        case HookResult::RunOriginal: offset = OriginalLocked(lock, e, s, pc); break;
+        case HookResult::Exit:
+            e.pending = Pending::HookExit;
+            offset = stubs_.exitStub;
+            break;
+    }
+    EnterCodeLocked(e);
+    return offset;
+}
+
+uint32_t Runtime::LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint32_t hookResult) noexcept {
+    e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
+    e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
+    std::unique_lock<std::mutex> lock(mutex_);
+    LeaveCodeLocked(lock, e);
+    WaitWorldLocked(lock);
+    uint32_t offset = 0;
+    switch (static_cast<HookResult>(hookResult)) {
+        case HookResult::Return: break;
+        case HookResult::ContinueAt: {
+            const uint32_t to = s.pc & ~3u;
+            offset = LookupLocked(lock, e, s, to);
+            if (e.pending == Pending::None) s.pc = to;
+            break;
+        }
+        case HookResult::RunOriginal: offset = OriginalLocked(lock, e, s, pc & ~3u); break;
+        case HookResult::Exit:
+            e.pending = Pending::HookExit;
+            offset = stubs_.exitStub;
+            break;
+    }
+    EnterCodeLocked(e);
+    return offset;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Reclamation (jit_abi.h "Reclamation")
+
+void Runtime::RegisterActivationLocked(Entry& e) noexcept {
+    e.prevActive = nullptr;
+    e.nextActive = activations_;
+    if (activations_) activations_->prevActive = &e;
+    activations_ = &e;
+}
+
+void Runtime::UnregisterActivationLocked(Entry& e) noexcept {
+    (e.prevActive ? e.prevActive->nextActive : activations_) = e.nextActive;
+    if (e.nextActive) e.nextActive->prevActive = e.prevActive;
+    e.prevActive = e.nextActive = nullptr;
+}
+
+void Runtime::LeaveCodeLocked(std::unique_lock<std::mutex>& lock, Entry& e) noexcept {
+    if (e.inCode) {
+        e.inCode = false;
+        if (running_.fetch_sub(1, std::memory_order_seq_cst) == 1 && reclaiming_.load(std::memory_order_seq_cst))
+            worldCv_.notify_all();
+    }
+    WaitWorldLocked(lock);
+}
+
+void Runtime::EnterCodeLocked(Entry& e) noexcept {
+    if (e.inCode) return;
+    e.inCode = true;
+    running_.fetch_add(1, std::memory_order_seq_cst);
+}
+
+void Runtime::WaitWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
+    worldCv_.wait(lock, [&] { return !reclaiming_.load(std::memory_order_seq_cst); });
+}
+
+void Runtime::ReclaimWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
+    WaitWorldLocked(lock);  // callers reach here after their own wait, so this returns at once
+    const auto t0 = std::chrono::steady_clock::now();
+    // Every activation of every thread stops at its next C++ boundary (or is out of compiled code already). Fibers
+    // suspended in hooks are at one: they do not count as running. The lock is released while waiting; threads that
+    // take it meanwhile see reclaiming_ and wait before they touch the arenas or go back into compiled code.
+    reclaiming_.store(true, std::memory_order_seq_cst);
+    // Unpublished entries and cleared validity bytes send running code to the compile stub at its next dispatch or
+    // call return (a boundary). Code looping inside one region without either delays the stop until it does, as for
+    // RequestStop.
+    KillAllLocked();
+    worldCv_.wait(lock, [&] { return running_.load(std::memory_order_seq_cst) == 0; });
+    uint64_t frames = 0;
+    bool any = false;
+    for (const Entry* a = activations_; a; a = a->nextActive) {
+        any = true;
+        if (a->hasFrames && exec_) frames += RewriteFramesLocked(*a);
+    }
+    ReclaimLocked();
+    reclaiming_.store(false, std::memory_order_seq_cst);
+    worldCv_.notify_all();
+    if (any) {
+        const uint64_t ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        ++counters_.worldStops;
+        counters_.framesRewritten += frames;
+        counters_.lastWorldStopNs = ns;
+        counters_.maxWorldStopNs = std::max(counters_.maxWorldStopNs, ns);
+    }
+}
+
+// Reads and writes another activation's host stack (maybe another fiber's or thread's, stopped at a boundary): plain
+// memory the sanitizers may know nothing about (the frames were pushed by compiled code).
+__attribute__((no_sanitize("address"))) uint64_t Runtime::RewriteFramesLocked(const Entry& a) noexcept {
+#if defined(POYO_HOST_X64)
+    constexpr uint32_t kSlot = abi::kFrameHostReturnX64;
+#else
+    constexpr uint32_t kSlot = abi::kFrameHostReturnA64;
+#endif
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exec_->codeBase());
+    const uintptr_t lo = base + stubs_.end, hi = base + exec_->codeUsed();
+    const uintptr_t stale = base + stubs_.staleReturnStub;
+    if (a.topSp > a.resetSp || (a.resetSp - a.topSp) % abi::kFrameBytes != 0 ||
+        a.resetSp - a.topSp > options_.hostStackBudget + 4 * abi::kFrameBytes)
+        Fatal("PoyoPC: an activation's guest frames are not walkable (top %p, sentinel %p)",
+              reinterpret_cast<void*>(a.topSp), reinterpret_cast<void*>(a.resetSp));
+    uint64_t n = 0;
+    for (uintptr_t sp = a.topSp; sp < a.resetSp; sp += abi::kFrameBytes) {
+        uintptr_t ret;
+        std::memcpy(&ret, reinterpret_cast<const void*>(sp + kSlot), sizeof ret);
+        if (ret >= lo && ret < hi) {
+            std::memcpy(reinterpret_cast<void*>(sp + kSlot), &stale, sizeof stale);
+            ++n;
+        }
+    }
+    return n;
+}
+
+}  // namespace poyopc::rt
+
+extern "C" {
+
+uint32_t PoyoRtLookup(poyopc::State* s, uint32_t pc) noexcept {
+    auto* e = reinterpret_cast<poyopc::rt::Entry*>(s->scratch[poyopc::abi::kSlotRuntime]);
+    return e->rt->LookupFromCode(*e, *s, pc);
+}
+
+uint32_t PoyoRtHook(poyopc::State* s, uint32_t pc) noexcept {
+    auto* e = reinterpret_cast<poyopc::rt::Entry*>(s->scratch[poyopc::abi::kSlotRuntime]);
+    return e->rt->HookFromCode(*e, *s, pc);
+}
+
+uint32_t PoyoRtHookFallback(poyopc::State* s, uint32_t pc, uint32_t hookResult) noexcept {
+    auto* e = reinterpret_cast<poyopc::rt::Entry*>(s->scratch[poyopc::abi::kSlotRuntime]);
+    return e->rt->LeafHookFallbackFromCode(*e, *s, pc, hookResult);
+}
+
+}  // extern "C"
