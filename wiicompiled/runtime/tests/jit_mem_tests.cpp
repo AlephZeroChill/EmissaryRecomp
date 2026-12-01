@@ -938,7 +938,7 @@ void FaultsFromThreads() {
         if (g_codeNext + 64 >= kCodeLimit) g_codeNext = kCodeBase;
         entries[t] = g_codeNext;
         g_codeNext += 64;
-        starts[t] = kFlaggedChunk + 0x4000u + 0x400u * static_cast<uint32_t>(t);
+        starts[t] = kFlaggedChunk + 0x400u * static_cast<uint32_t>(t);  // in the 4 KiB code page: only it is read-only
         const uint32_t words[] = {mtctr(7), D(37, 5, 3, 4), 0x38A50001u, bdnz(-8), kBlr};  // stwu r5, 4(r3); addi r5, r5, 1
         for (size_t i = 0; i < 5; ++i) Memory::Write32(entries[t] + 4u * static_cast<uint32_t>(i), words[i]);
     }
@@ -1040,7 +1040,7 @@ void ForeignFaults() {
     if (uint8_t* const page = NoAccessPage()) targets.push_back(page + 0x10);
     // the cached copy of the store view over the flagged chunk is read-only: in the span the JIT's handler looks at
     if (LeanWindow::g_storeView)
-        targets.push_back(MemoryInline::g_leanBase + LeanWindow::kStoreViewOffset + (kFlaggedChunk + 0xFF00u));
+        targets.push_back(MemoryInline::g_leanBase + LeanWindow::kStoreViewOffset + (kFlaggedChunk + 0xF00u));
     const uint64_t faultsBefore = PpcInterpreter::detail::JitX64GetFaultStats().faults;
     for (uint8_t* const at : targets) {
         g_foreignAt.store(0);
