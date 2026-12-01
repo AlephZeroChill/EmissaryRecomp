@@ -111,19 +111,16 @@ extern "C" void GX__SetViewportJitter_HLE(float l, float t, float w, float h, fl
     KeepViewportInGuest(l, f == 0 ? t - 0.5f : t, w, h, nz, fz);  // the SDK keeps the even field's top half a line up
     GXSetViewportJitter(l, t, w, h, nz, fz, f);
 }
-PPC_NATIVE_OVERRIDE_VOID(801F5448, GX__SetViewportJitter_HLE, (float l, float t, float w, float h, float nz, float fz, uint32_t f), (l, t, w, h, nz, fz, f));
 
 extern "C" void GX__SetViewport_HLE(float l, float t, float w, float h, float nz, float fz) {
     g_viewportState[0]=l; g_viewportState[1]=t; g_viewportState[2]=w; g_viewportState[3]=h; g_viewportState[4]=nz; g_viewportState[5]=fz;
     KeepViewportInGuest(l, t, w, h, nz, fz);
     GXSetViewport(l, t, w, h, nz, fz);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f5484, GX__SetViewport_HLE, (float l, float t, float w, float h, float nz, float fz), (l, t, w, h, nz, fz));
 
 extern "C" void GX__GetViewportv_HLE(uint32_t oa) {
     if (!oa) return; for(int i=0; i<6; ++i) WriteGuestFloat(oa + i*4, g_viewportState[i]);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f54b0, GX__GetViewportv_HLE, (uint32_t oa), (oa));
 
 extern "C" void GX__SetZScaleOffset_80173400(float s, float o) {
     GXSetZScaleOffset(s, o);
@@ -145,7 +142,6 @@ extern "C" void GX__SetScissorBoxOffset_HLE(int32_t xo, int32_t yo) {
         if (gd) Memory::Write16(gd + 2, 0);
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(801f55b0, GX__SetScissorBoxOffset_HLE, (int32_t xo, int32_t yo), (xo, yo));
 
 // ============================================================================
 // Scissor
@@ -165,7 +161,6 @@ extern "C" void GX__SetScissor_HLE(uint32_t l, uint32_t t, uint32_t w, uint32_t 
     // so re-issuing the current viewport would be duplicate work.
     GXSetScissor(l, t, w, h);
 }
-PPC_NATIVE_OVERRIDE_VOID(801F5500, GX__SetScissor_HLE, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
 // ============================================================================
 // Projection
@@ -220,7 +215,6 @@ extern "C" void GX__SetProjection_HLE(uint32_t ma, uint32_t pt) {
     UpdateProjectionVectorFromMatrix(m, (GXProjectionType)pt);
     KeepProjectionInGuest((GXProjectionType)pt, g_projectionVector + 1);
 }
-PPC_NATIVE_OVERRIDE_VOID(801F50EC, GX__SetProjection_HLE, (uint32_t ma, uint32_t pt), (ma, pt));
 
 extern "C" void GX__SetProjectionv_HLE(uint32_t pa) {
     const uint32_t* raw=(const uint32_t*)GuestToHostPtr(pa, 28); float v[7];
@@ -273,7 +267,6 @@ extern "C" void GX__SetProjectionv_HLE(uint32_t pa) {
     UpdateProjectionVectorFromProjV(v);
     KeepProjectionInGuest(pt, v + 1);
 }
-PPC_NATIVE_OVERRIDE_VOID(801F5150, GX__SetProjectionv_HLE, (uint32_t pa), (pa));
 
 extern "C" void GX__GetProjectionv_HLE(uint32_t pa) {
     GX_HLE_SyncGuestProjection();  // the SDK reads the GX state's: what was changed there since the set too
@@ -282,7 +275,6 @@ extern "C" void GX__GetProjectionv_HLE(uint32_t pa) {
         BigEndian::WriteFloat32(out + i * sizeof(float), g_projectionVector[i]);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801F519C, GX__GetProjectionv_HLE, (uint32_t pa), (pa));
 
 // ============================================================================
 // Matrix Loading
@@ -367,7 +359,6 @@ extern "C" void GX__LoadPosMtxImm_HLE(uint32_t ma, uint32_t id) {
     SwapBeF32ArrayToHost(raw, m, 12);
     GX_HLE_LoadPosMtxImmHost(m, id);
 }
-PPC_NATIVE_OVERRIDE_VOID(801F51DC, GX__LoadPosMtxImm_HLE, (uint32_t ma, uint32_t id), (ma, id));
 
 extern "C" void GX__LoadPosMtxIndx_8017315c(uint32_t mi, uint32_t id) {
     GX_HLE_MaterializeIfPending();  // reads the HLE vertex arrays (gx_internal.h, the vertex-state carry)
@@ -385,7 +376,6 @@ extern "C" void GX__LoadNrmMtxImm_HLE(uint32_t ma, uint32_t id) {
     const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma, 48); float m[12];
     SwapBeF32ArrayToHost(raw, m, 12); GX_HLE_LoadNrmMtxImmHost(m, id);
 }
-PPC_NATIVE_OVERRIDE_VOID(801F5258, GX__LoadNrmMtxImm_HLE, (uint32_t ma, uint32_t id), (ma, id));
 
 extern "C" void GX__LoadNrmMtxIndx3x3_801731e0(uint32_t mi, uint32_t id) {
     GX_HLE_MaterializeIfPending();  // reads the HLE vertex arrays (gx_internal.h, the vertex-state carry)
@@ -459,7 +449,5 @@ extern "C" void GX__LoadTexMtxImm_HLE(uint32_t ma, uint32_t id, uint32_t t) {
                                 std::memcmp(d::sBufferData + d::sBufferSize - packetSize, packet, packetSize) == 0);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801F5304, GX__LoadTexMtxImm_HLE, (uint32_t ma, uint32_t id, uint32_t t), (ma, id, t));
 
 extern "C" void GX__SetCurrentMtx_HLE(uint32_t id) { g_currentPnMtx = id / 3u; GXSetCurrentMtx(id); }
-PPC_NATIVE_OVERRIDE_VOID(801F52E4, GX__SetCurrentMtx_HLE, (uint32_t id), (id));

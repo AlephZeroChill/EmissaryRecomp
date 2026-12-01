@@ -361,6 +361,9 @@ void EndDisplayListRecording();
 
 // --- Helper Functions ---
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes);
+extern "C" void GX_HLE_FlushDirectFifo();
+extern "C" void aurora_submit_guest_fifo(const uint8_t* data, uint32_t size);
+extern "C" void aurora_flush_guest_fifo();
 void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
 void EnsureAuroraFrameActive();
 // A thread_local with a constant initializer, declared so: other translation units then access it directly instead

@@ -263,7 +263,6 @@ extern "C" void GX__InitTexObj_HLE(uint32_t oa, uint32_t da, uint32_t w, uint32_
     // Also write to guest memory so reads work
     WriteGuestTexObj(oa, canonicalDataAddr, (u16)w, (u16)h, f, ws, wt, m != 0, false, 0);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f28f0, GX__InitTexObj_HLE, (uint32_t oa, uint32_t da, uint32_t w, uint32_t h, uint32_t f, uint32_t ws, uint32_t wt, uint32_t m), (oa, da, w, h, f, ws, wt, m));
 
 extern "C" void GX__InitTexObj_switch_80170938(uint32_t oa, uint32_t da, uint32_t w, uint32_t h, uint32_t f, uint32_t ws, uint32_t wt, uint32_t m) { GX__InitTexObj_HLE(oa, da, w, h, f, ws, wt, m); }
 
@@ -304,7 +303,6 @@ extern "C" void GX__InitTexObjCI_HLE(uint32_t oa, uint32_t da, uint32_t w, uint3
     } catch (...) {
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801f2afc, GX__InitTexObjCI_HLE, (uint32_t oa, uint32_t da, uint32_t w, uint32_t h, uint32_t f, uint32_t ws, uint32_t wt, uint32_t m, uint32_t tl), (oa, da, w, h, f, ws, wt, m, tl));
 
 extern "C" void GX__InitTexObjLOD_HLE(uint32_t oa, uint32_t mif, uint32_t maf, float mil, float mal, float lb, uint32_t bc, uint32_t el, uint32_t ma) {
     std::lock_guard<GuestThreadGuard> guard(g_texObjGuard); GXTexObj* obj = GetHostTexObj(oa);
@@ -315,7 +313,6 @@ extern "C" void GX__InitTexObjLOD_HLE(uint32_t oa, uint32_t mif, uint32_t maf, f
     // Also write LOD info to guest memory
     WriteGuestTexObjLOD(oa, mif, maf, fmil, fmal, lb, bc != 0, el != 0, ma);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f2b44, GX__InitTexObjLOD_HLE, (uint32_t oa, uint32_t mif, uint32_t maf, float mil, float mal, float lb, uint32_t bc, uint32_t el, uint32_t ma), (oa, mif, maf, mil, mal, lb, bc, el, ma));
 
 extern "C" void GX__InitTexObjWrapMode_HLE(uint32_t oa, uint32_t ws, uint32_t wt) {
     std::lock_guard<GuestThreadGuard> guard(g_texObjGuard);
@@ -331,7 +328,6 @@ extern "C" void GX__InitTexObjWrapMode_HLE(uint32_t oa, uint32_t ws, uint32_t wt
     }
     GXInitTexObjWrapMode(obj, (GXTexWrapMode)ws, (GXTexWrapMode)wt);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f2c58, GX__InitTexObjWrapMode_HLE, (uint32_t oa, uint32_t ws, uint32_t wt), (oa, ws, wt));
 
 extern "C" void GX__InitTexObjTlut_HLE(uint32_t oa, uint32_t tl) {
     std::lock_guard<GuestThreadGuard> guard(g_texObjGuard);
@@ -345,7 +341,6 @@ extern "C" void GX__InitTexObjTlut_HLE(uint32_t oa, uint32_t tl) {
     } catch (...) {
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801f2c6c, GX__InitTexObjTlut_HLE, (uint32_t oa, uint32_t tl), (oa, tl));
 
 // GXInitTexObjFilter - sets mag/min filter modes
 extern "C" void GX__InitTexObjFilter_HLE(uint32_t oa, uint32_t minFilter, uint32_t magFilter) {
@@ -373,7 +368,6 @@ extern "C" void GX__InitTexObjFilter_HLE(uint32_t oa, uint32_t minFilter, uint32
                            (GXAnisotropy)meta.maxAniso);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801f2c74, GX__InitTexObjFilter_HLE, (uint32_t oa, uint32_t minFilter, uint32_t magFilter), (oa, minFilter, magFilter));
 
 // GXInitTexObjLODBias - sets LOD bias value
 extern "C" void GX__InitTexObjLODBias_80170b94(uint32_t oa, float bias) {
@@ -937,7 +931,6 @@ extern "C" void GX__LoadTexObj_HLE(uint32_t oa, uint32_t tid) {
     if (!RunTexLoadPlan(plan, oa, tid, plan.obj)) return;
     WriteTexLoadGuestEffects();
 }
-PPC_NATIVE_OVERRIDE_VOID(801f2fb0, GX__LoadTexObj_HLE, (uint32_t oa, uint32_t tid), (oa, tid));
 
 // A deferred native draw's texture load (g3d_native.cpp), as GX__LoadTexObj_HLE in two places. The game thread, when it
 // records the load: the table half, the guest writes (where the inline load makes them: a load that reaches Aurora; a
@@ -983,7 +976,6 @@ extern "C" void GX_HLE_LogTexPlanStats(double frames) {
 // GXLoadTexObjPreLoaded(obj, region, id): the map id is the THIRD argument; the region (r4) only
 // describes TMEM placement, which Aurora does not model.
 extern "C" void GX__LoadTexObjPreLoaded_HLE(uint32_t oa, uint32_t /*region*/, uint32_t tid) { GX__LoadTexObj_HLE(oa, tid); }
-PPC_NATIVE_OVERRIDE_VOID(801f2e4c, GX__LoadTexObjPreLoaded_HLE, (uint32_t oa, uint32_t region, uint32_t tid), (oa, region, tid));
 
 // ============================================================================
 // Texture Object Getters
@@ -1037,7 +1029,6 @@ extern "C" void GX__InitTlutObj_HLE(uint32_t oa, uint32_t da, uint32_t f, uint32
     GxGuestWrite::NoteTrackedRange(da, static_cast<uint32_t>((u16)e) * 2u);
     GXInitTlutObj(obj, GuestToHostPtr(da), (GXTlutFmt)f, (u16)e); MarkHostTlutObjConstructed(oa);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f3004, GX__InitTlutObj_HLE, (uint32_t oa, uint32_t da, uint32_t f, uint32_t e), (oa, da, f, e));
 
 // A TLUT object the game built without GXInitTlutObj (Brawl's NW4R G3D fills it inline): read the hardware layout
 // {u32 tlut (format in bits 10-11), u32 loadTlut0 (address >> 5), u16 numEntries}. The hardware layout carries the
@@ -1086,7 +1077,6 @@ extern "C" void GX__LoadTlut_HLE(uint32_t oa, uint32_t tl) {
     GXLoadTlut(obj, (GXTlut)tl);
     WriteTlutLoadGuestEffects();
 }
-PPC_NATIVE_OVERRIDE_VOID(801f302c, GX__LoadTlut_HLE, (uint32_t oa, uint32_t tl), (oa, tl));
 
 // A deferred native draw's TLUT load (g3d_native.cpp), as GX__LoadTexObj's job pair above: the game thread plans it and
 // makes its guest write when it records it, the plan carrying a copy of the host object; the draw worker loads the copy.
@@ -1122,7 +1112,6 @@ extern "C" void GX__InvalidateTexAll_HLE() {
     // revalidates reused guest buffers before serving cached texture handles.
     GXInvalidateTexAll();
 }
-PPC_NATIVE_OVERRIDE_VOID(801F3194, GX__InvalidateTexAll_HLE, (), ());
 
 extern "C" void GX__SetTexCoordScaleManually_80171180(uint32_t c, uint32_t en, uint32_t ss, uint32_t ts) { GXSetTexCoordScaleManually((GXTexCoordID)c, (GXBool)en, (u16)ss, (u16)ts); try{ uint32_t gd=Memory::Read32(kGXDataPtrAddr); if(gd){ Memory::Write32(gd+0x5E4u, (Memory::Read32(gd+0x5E4u)&~(1u<<c))|((en&1u)<<c)); if(en){ uint32_t sa=gd+0x108u+c*4u, ta=gd+0x128u+c*4u; Memory::Write32(sa, (Memory::Read32(sa)&0xFFFF0000u)|((ss-1)&0xFFFFu)); Memory::Write32(ta, (Memory::Read32(ta)&0xFFFF0000u)|((ts-1)&0xFFFFu)); Memory::Write16(gd+2, 0); } } }catch(...){} }
 
@@ -1146,4 +1135,3 @@ extern "C" void GX__InitTexObjData_SPM(uint32_t oa, uint32_t da) {
     } catch (const Memory::AccessViolation&) {
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801F2C48, GX__InitTexObjData_SPM, (uint32_t oa, uint32_t da), (oa, da));

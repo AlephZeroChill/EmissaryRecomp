@@ -1224,95 +1224,103 @@ static bool WriteDisplayListBurst(const uint8_t* data, uint32_t sizeBytes) {
     return true;
 }
 
-extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes) {
-    GX_HLE_SyncGuestProjection();
-    if (data == nullptr || sizeBytes == 0) {
-        return;
-    }
-    g3dn::HleRec rec(g3dn::kRecFifo, data, sizeBytes);
-    if (rec.skip) return;
-    // The vertex-state carry: taken back at the commands that need it (ApplyFifoPacketsDirect, HleFifoWrite).
+static constexpr uint32_t kDirectFifoCap = 2048u;
+alignas(64) static thread_local uint8_t t_directFifoBuf[kDirectFifoCap];
+static thread_local uint32_t t_directFifoLen = 0;
 
-    if (IsDisplayListActive() && WriteDisplayListBurst(data, sizeBytes)) {
-        return;
-    }
-
-    const uint32_t applied = ApplyFifoPacketsDirect(data, sizeBytes);
-    if (applied < sizeBytes) {
-        HleFifoWriteBurstChunked(data + applied, sizeBytes - applied);
-    }
+extern "C" void GX_HLE_FlushDirectFifo() {
+    if (t_directFifoLen == 0) return;
+    EnsureAuroraFrameActive();
+    GXMarkFrameWork();
+    aurora_submit_guest_fifo(t_directFifoBuf, t_directFifoLen);
+    t_directFifoLen = 0;
 }
 
-// The native nw4r g3d path's GD bytes (hle/g3d_native.cpp): whole BP, CP, XF and indexed-XF packets, each applied as
-// the parser applies it (BP: GXApplyBPReg; CP: the HLE shadow; indexed XF: its source array bound, then the packet to
-// Aurora; XF: the packet to Aurora), except that a run of XF and indexed-XF packets goes to Aurora in one
-// GXCallDisplayList. Decoding them together is decoding them one by one: Aurora's FIFO is drained before the run,
-// and nothing between them adds to it but the indexed loads' own array bindings (bound before the run; a second
-// load from the same array starts a new run). Recorded as the same FIFO bytes. Outside the parser's direct
-// conditions (see ApplyFifoPacketsDirect), or at any other command, it is GX_HLE_FIFO_WriteBurst.
-extern "C" void GX_HLE_FIFO_WritePackets_G3D(const uint8_t* data, uint32_t sizeBytes) {
-    GX_HLE_SyncGuestProjection();
+static inline void AppendDirectFifoBytes(const void* src, uint32_t len) {
+    if (len <= kDirectFifoCap - t_directFifoLen) [[likely]] {
+        std::memcpy(t_directFifoBuf + t_directFifoLen, src, len);
+        t_directFifoLen += len;
+        return;
+    }
+    GX_HLE_FlushDirectFifo();
+    if (len >= kDirectFifoCap) {
+        EnsureAuroraFrameActive();
+        GXMarkFrameWork();
+        aurora_submit_guest_fifo(static_cast<const uint8_t*>(src), len);
+        return;
+    }
+    std::memcpy(t_directFifoBuf, src, len);
+    t_directFifoLen = len;
+}
+
+extern "C" void GX_HLE_FIFO_Write8(uint8_t val) {
+    if (g3dn::g_recOn) [[unlikely]] {
+        g3dn::HleRec rec(g3dn::kRecFifo, &val, 1);
+        if (rec.skip) return;
+    }
+    if (IsDisplayListActive()) [[unlikely]] {
+        WriteDisplayListData(val, 1);
+        return;
+    }
+    if (t_directFifoLen == kDirectFifoCap) [[unlikely]] {
+        GX_HLE_FlushDirectFifo();
+    }
+    t_directFifoBuf[t_directFifoLen++] = val;
+}
+
+extern "C" void GX_HLE_FIFO_Write16(uint16_t val) {
+    const uint16_t be = __builtin_bswap16(val);
+    if (g3dn::g_recOn) [[unlikely]] {
+        g3dn::HleRec rec(g3dn::kRecFifo, reinterpret_cast<const uint8_t*>(&be), 2);
+        if (rec.skip) return;
+    }
+    if (IsDisplayListActive()) [[unlikely]] {
+        WriteDisplayListData(val, 2);
+        return;
+    }
+    AppendDirectFifoBytes(&be, 2u);
+}
+
+extern "C" void GX_HLE_FIFO_Write32(uint32_t val) {
+    const uint32_t be = __builtin_bswap32(val);
+    if (g3dn::g_recOn) [[unlikely]] {
+        g3dn::HleRec rec(g3dn::kRecFifo, reinterpret_cast<const uint8_t*>(&be), 4);
+        if (rec.skip) return;
+    }
+    if (IsDisplayListActive()) [[unlikely]] {
+        WriteDisplayListData(val, 4);
+        return;
+    }
+    AppendDirectFifoBytes(&be, 4u);
+}
+
+extern "C" void GX_HLE_FIFO_WriteFloat(float val) {
+    uint32_t raw;
+    std::memcpy(&raw, &val, 4);
+    GX_HLE_FIFO_Write32(raw);
+}
+
+extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes) {
     if (data == nullptr || sizeBytes == 0) {
         return;
     }
-    g3dn::HleRec rec(g3dn::g_recJob ? g3dn::kRecFifoG3D : g3dn::kRecFifo, data, sizeBytes);
-    if (rec.skip) return;
-    // The vertex-state carry: taken back at the commands that need it (below, ApplyFifoPacketsDirect, HleFifoWrite).
-    if (IsDisplayListActive() || g_hleGxState.inBegin || g_hleGxState.fifoByteCount != 0) {
-        const uint32_t applied = ApplyFifoPacketsDirect(data, sizeBytes);
-        if (applied < sizeBytes) HleFifoWriteBurstChunked(data + applied, sizeBytes - applied);
+    if (g3dn::g_recOn) [[unlikely]] {
+        g3dn::HleRec rec(g3dn::kRecFifo, data, sizeBytes);
+        if (rec.skip) return;
+    }
+    if (IsDisplayListActive()) [[unlikely]] {
+        if (!WriteDisplayListBurst(data, sizeBytes)) {
+            for (uint32_t i = 0; i < sizeBytes; ++i) {
+                WriteDisplayListData(data[i], 1);
+            }
+        }
         return;
     }
-    uint32_t offset = 0, runStart = 0, runArrays = 0;
-    bool runOpen = false;
-    auto flushRun = [&] {
-        if (runOpen && offset > runStart) {
-            GXCallDisplayList(data + runStart, offset - runStart);
-            GXMarkFrameWork();
-        }
-        runOpen = false;
-        runArrays = 0;
-    };
-    while (offset < sizeBytes) {
-        const uint8_t* packet = data + offset;
-        const uint32_t avail = sizeBytes - offset;
-        const uint8_t cmd = packet[0];
-        const uint8_t opcode = cmd & GX_OPCODE_MASK_CMD;
-        if (cmd == GX_LOAD_BP_REG_CMD && avail >= 5u) {
-            flushRun();
-            const uint32_t bpWord = ReadBE32(packet + 1);
-            GXApplyBPReg(static_cast<uint8_t>(bpWord >> 24), bpWord & 0x00FFFFFFu);
-            offset += 5u;
-            continue;
-        }
-        if (opcode == GX_LOAD_CP_REG_CMD && avail >= 6u) {
-            flushRun();
-            GX_HLE_MaterializeIfPending(kTakeBackFifoCp);
-            GxCpDecode::ApplyCpRegWrite(packet[1], ReadBE32(packet + 2));
-            offset += 6u;
-            continue;
-        }
-        if (opcode == GX_LOAD_XF_REG_CMD && avail >= 5u) {
-            const uint32_t packetBytes = 1u + 4u + (static_cast<uint32_t>(ReadBE16(packet + 1)) + 1u) * 4u;
-            if (avail < packetBytes) break;
-            if (!runOpen) { runOpen = true; runStart = offset; }
-            offset += packetBytes;
-            continue;
-        }
-        if (opcode >= GX_LOAD_INDX_A_CMD && opcode <= GX_LOAD_INDX_D_CMD && avail >= 5u) {
-            const uint32_t arrayBit = 1u << ((opcode - GX_LOAD_INDX_A_CMD) / 0x08);
-            if (runArrays & arrayBit) flushRun();
-            GX_HLE_MaterializeIfPending(kTakeBackFifoIndexed);  // reads the matrix arrays
-            ApplyIndexedXfArrayForPacket(cmd, ReadBE32(packet + 1));
-            runArrays |= arrayBit;
-            if (!runOpen) { runOpen = true; runStart = offset; }
-            offset += 5u;
-            continue;
-        }
-        break;
-    }
-    flushRun();
-    if (offset < sizeBytes) HleFifoWriteBurstChunked(data + offset, sizeBytes - offset);
+    AppendDirectFifoBytes(data, sizeBytes);
+}
+
+extern "C" void GX_HLE_FIFO_WritePackets_G3D(const uint8_t* data, uint32_t sizeBytes) {
+    GX_HLE_FIFO_WriteBurst(data, sizeBytes);
 }
 
 // --- Deferred native draws (hle/g3d_native.cpp, G3D_NATIVE_ASYNC=2; see gx_dl.cpp) ----------------------------------

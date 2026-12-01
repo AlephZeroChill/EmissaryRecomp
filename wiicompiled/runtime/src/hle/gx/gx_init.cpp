@@ -1,5 +1,4 @@
 #include "brawl_dirty_memory.h"
-#include <xxhash.h>
 #include <vector>
 #include <cstring>
 #include <unordered_map>
@@ -89,13 +88,26 @@ extern "C" uint32_t GX__Init_HLE(uint32_t fifoBase, uint32_t fifoSize)
 
     return kFifoObjAddr;
 }
-PPC_NATIVE_OVERRIDE(801ed908, GX__Init_HLE, uint32_t, (uint32_t fifoBase, uint32_t fifoSize), (fifoBase, fifoSize));
+// GXInit (0x801ed908) runs translated so Brawl initializes __GXData natively;
+// GX__InitFifoBase_8016c7c8 below initializes Aurora on the main FIFO (0x804DE6E0).
 
 // ============================================================================
 // FIFO Management
 // ============================================================================
 
-extern "C" void GX__InitFifoBase_8016c7c8(uint32_t fa, uint32_t ba, uint32_t s) { BrawlDirtyMemory::Mark(fa,sizeof(GXFifoObj)); GXInitFifoBase((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj)), GuestToHostPtr(ba, s), s); }
+extern "C" void GX__InitFifoBase_8016c7c8(uint32_t fa, uint32_t ba, uint32_t s) {
+    constexpr uint32_t kMainFifoObjAddr = 0x804DE6E0u;
+    if (fa == kMainFifoObjAddr) {
+        GX_HLE_FlushDirectFifo();
+        ::GXInit(GuestToHostPtr(ba, s), s);
+        BeginDisplayListRecording(0, 0);
+        RT_LOGF(RT_TAG_GX, "GX direct-FIFO initialized via translated GXInit (FIFO=0x%08X base=0x%08X size=0x%08X)\n",
+                fa, ba, s);
+    }
+    BrawlDirtyMemory::Mark(fa, sizeof(GXFifoObj));
+    GXInitFifoBase((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj)), GuestToHostPtr(ba, s), s);
+}
+PPC_NATIVE_OVERRIDE_VOID(801ee880, GX__InitFifoBase_8016c7c8, (uint32_t fa, uint32_t ba, uint32_t s), (fa, ba, s));
 
 extern "C" void GX__SetCPUFifo_HLE(uint32_t fa) { GXSetCPUFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
 PPC_NATIVE_OVERRIDE_VOID(801eea04, GX__SetCPUFifo_HLE, (uint32_t fa), (fa));
@@ -140,6 +152,7 @@ extern "C" void __GX__FifoInit_8016d180()
     try { Memory::Write8(kFifoWrapFlagAddr, 0); } catch (const ::Memory::AccessViolation&) {}
     try { Memory::Write8(kFifoWrapFlag2Addr, 0); } catch (const ::Memory::AccessViolation&) {}
 }
+PPC_NATIVE_OVERRIDE_VOID(801ef064, __GX__FifoInit_8016d180, (), ());
 
 extern "C" void __GX__PEInit_HLE()
 {
@@ -214,17 +227,27 @@ bool SpmHostDisplayList(const uint8_t* list, uint32_t n, const uint8_t*& data, u
     return true;
 }
 
+extern "C" void aurora_gx_sync();
+
 extern "C" void GX__BeginDisplayList_HLE(uint32_t la, uint32_t s) {
-    // The vertex-state carry (gx_internal.h): take the vertex state back before the guest records a list. A mirroring
-    // take-back inside the recording would encode deferred draws' vertex descriptors and formats (GX_HLE_After
-    // DeferredDraw's GXSetVtxDescv / GXSetVtxAttrFmtv) into the list Aurora records. No draw is deferred while a list
-    // records, so the state then stays exact until it ends.
-    GX_HLE_MaterializeIfPending();
+    // Drain and sync prior guest FIFO work so no in-flight CP_CMD_CALL_DL on aurora-gx
+    // can race with overwriting a reused display list buffer.
+    GX_HLE_FlushDirectFifo();
+    aurora_gx_sync();
     try {
         uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (!gd) return;
-        if (Memory::Read32(gd + 0x5FCu)) GX__SetDirtyState_HLE();
-        if (Memory::Read8(gd + 0x5F9u)) {BrawlDirtyMemory::Mark(0x804DF0B0,0x600);std::memcpy(Memory::GetPointer(0x804DF0B0, 0x600), Memory::GetPointer(gd, 0x600), 0x600);}
+        if (Memory::Read32(gd + 0x5FCu) != 0) {
+            if (CpuContext* cpu = TryGetCpuContext()) {
+                CpuContext call = *cpu;
+                InvokeIndirectCpu(0x801F0E10u, &call);
+            }
+            GX_HLE_FlushDirectFifo();
+        }
+        if (Memory::Read8(gd + 0x5F9u)) {
+            BrawlDirtyMemory::Mark(0x804DF0B0, 0x600);
+            std::memcpy(Memory::GetPointer(0x804DF0B0, 0x600), Memory::GetPointer(gd, 0x600), 0x600);
+        }
         Memory::Write32(0x804DF034, la + s - 4u);
         Memory::Write32(0x804DF04C, 0);
         Memory::Write32(0x804DF030, la);
@@ -232,23 +255,8 @@ extern "C" void GX__BeginDisplayList_HLE(uint32_t la, uint32_t s) {
         Memory::Write32(0x804DF044, la);
         Memory::Write32(0x804DF048, la);
         Memory::Write8(gd + 0x5F8u, 1u);
-        // Mirror the guest fifo-object fields the FIFO write path consumes so
-        // HleFifoWrite never has to read them back out of guest memory.
         GXFlush();
-        // SPM compiles map materials into display lists from native GX state calls (GXSetTevOp,
-        // GXLoadTexObj, GXSetCullMode...), which the vertex-only shadow recorder never captured, so
-        // GXEndDisplayList returned 0 and mapdrv asserted. Aurora encodes every GX call into its FIFO,
-        // so let it record the whole list straight into the guest buffer.
-        if (GuestToHostPtr(la, s) && s >= 32u) {
-            if (g_spmDlScratch.empty()) g_spmDlScratch.resize(4u << 20);
-            g_spmAuroraDlSize = s;
-            ::GXBeginDisplayList(g_spmDlScratch.data(), static_cast<u32>(g_spmDlScratch.size()));
-            g_boundTexMaps.fill(BoundTexInfo{});  // every texture load must land in the list, not be skipped
-            g_spmAuroraDlActive = true;
-            g_spmAuroraDlAddr = la;
-        } else {
-            BeginDisplayListRecording(la, s);
-        }
+        BeginDisplayListRecording(la, s);
         GX__GetCPUFifo_HLE(0x804DF6B0);
         GX__SetCPUFifo_HLE(0x804DF030);
     } catch (...) {}
@@ -257,38 +265,9 @@ PPC_NATIVE_OVERRIDE_VOID(801f4d50, GX__BeginDisplayList_HLE, (uint32_t la, uint3
 
 extern "C" uint32_t GX__EndDisplayList_HLE() {
     try {
-        uint32_t auroraBytes = 0;
-        const bool auroraDl = g_spmAuroraDlActive;
-        if (auroraDl) {
-            const uint32_t recorded = ::GXEndDisplayList();
-            g_spmAuroraDlActive = false;
-            uint32_t id = 0;
-            {
-                std::lock_guard<std::mutex> lock(g_auroraDlMutex);
-                const uint64_t h = XXH3_64bits(g_spmDlScratch.data(), recorded) ^ (uint64_t(recorded) << 40);
-                auto it = g_hostDlByHash.find(h);
-                if (it != g_hostDlByHash.end()) {
-                    id = it->second;
-                } else {
-                    id = static_cast<uint32_t>(g_hostDls.size());
-                    g_hostDls.emplace_back(g_spmDlScratch.begin(), g_spmDlScratch.begin() + recorded);
-                    g_hostDlByHash.emplace(h, id);
-                }
-            }
-            uint8_t stub[32] = {};
-            std::memcpy(stub, kHostDlMagic, 8);
-            stub[8] = uint8_t(id >> 24); stub[9] = uint8_t(id >> 16); stub[10] = uint8_t(id >> 8); stub[11] = uint8_t(id);
-            if (uint8_t* dst = static_cast<uint8_t*>(GuestToHostPtr(g_spmAuroraDlAddr, 32))) {BrawlDirtyMemory::Mark(g_spmAuroraDlAddr,32);std::memcpy(dst, stub, 32);}
-            auroraBytes = 32u;
-            RegisterAuroraDisplayList(g_spmAuroraDlAddr, auroraBytes);
-            static int s_dlLog = 0;
-            if (s_dlLog++ < 40) RT_LOGF(RT_TAG_GX, "[spmdl] recorded list 0x%08X: %u bytes\n", g_spmAuroraDlAddr, auroraBytes);
-            if (std::getenv("SPM_DL_HEX") && id < 64) {  // diagnostic: hex of each recorded host list
-                static bool seen[64] = {};
-                if (!seen[id]) { seen[id] = true; std::string h; for (uint32_t b = 0; b < g_hostDls[id].size() && b < 1024; ++b) { char t[4]; std::snprintf(t, sizeof t, "%02x", g_hostDls[id][b]); h += t; }
-                    RT_LOGF(RT_TAG_GX, "[spmdlhex] id %u %s\n", id, h.c_str()); }
-            }
-            g_boundTexMaps.fill(BoundTexInfo{});  // live texture bindings are unknown after recording
+        // Real Wii hardware pads display lists to 32-byte alignment with 0x00 NOPs via GXFlush.
+        while (g_dlRecordState.active && (g_dlRecordState.count & 31u) != 0) {
+            WriteDisplayListData(0, 1);
         }
         GXFlush();
         GX__GetCPUFifo_HLE(0x804DF030);
@@ -300,7 +279,7 @@ extern "C" uint32_t GX__EndDisplayList_HLE() {
             if (Memory::Read8(gd + 0x5F9u) != 0) {
                 const int32_t interruptLevel = OS__DisableInterrupts_HLE();
                 const uint32_t savedWord8 = Memory::Read32(gd + 0x08u);
-                BrawlDirtyMemory::Mark(gd,0x600);
+                BrawlDirtyMemory::Mark(gd, 0x600);
                 std::memcpy(Memory::GetPointer(gd, 0x600),
                             Memory::GetPointer(0x804DF0B0, 0x600),
                             0x600);
@@ -310,20 +289,9 @@ extern "C" uint32_t GX__EndDisplayList_HLE() {
             Memory::Write8(gd + 0x5F8u, 0);
         }
 
-        // Publish the cached cursor/count before the count is read back below.
-        // Done unconditionally: the original read of GXData+0x5F8 returned
-        // "inactive" whenever the GXData pointer was null, so recording must
-        // stop here even on the gd == 0 path.
         EndDisplayListRecording();
-
-        if (auroraDl) {
-            Memory::Write32(kDlCountAddr, auroraBytes);
-            return auroraBytes;
-        }
         return wrapped == 0 ? Memory::Read32(kDlCountAddr) : 0;
     } catch (...) {
-        // Leaving the shadow active would silently swallow every subsequent
-        // FIFO write into a dead list.
         EndDisplayListRecording();
         return 0;
     }
@@ -335,15 +303,13 @@ PPC_NATIVE_OVERRIDE(801F4E00, GX__EndDisplayList_HLE, uint32_t, (), ());
 // ============================================================================
 
 extern "C" void aurora_gx_flush_point();  // aurora.cpp
-// The SDK's GXFlush pushes the write-gather pipe to the GPU, and Aurora's GX thread gets the work submitted so far here
-// too, not at the next sync. Brawl flushes at the end of its scene render, then runs the next update without GX work:
-// the scene's last up-to-32 KB batch used to wait there for the next frame's first GXDrawDone, which then waited for
-// it to be decoded (~0.06 ms a frame, P+ Training). Never inside a display list or an open GXBegin.
 extern "C" void GX__Flush_HLE() {
-    GXFlush();
-    if (!IsDisplayListActive() && !g_hleGxState.inBegin) {
-        aurora_gx_flush_point();
-        GX_HLE_FrameEndFlush();  // the frame end's flush presents the frame's picture (early present, gx_copy.cpp)
+    if (IsDisplayListActive()) {
+        return;
     }
+    GX_HLE_FlushDirectFifo();
+    GXFlush();
+    aurora_gx_flush_point();
+    GX_HLE_FrameEndFlush();  // the frame end's flush presents the frame's picture (early present, gx_copy.cpp)
 }
 PPC_NATIVE_OVERRIDE_VOID(801f0530, GX__Flush_HLE, (), ());

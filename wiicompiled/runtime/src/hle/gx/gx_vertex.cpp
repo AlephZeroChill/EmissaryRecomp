@@ -117,7 +117,6 @@ extern "C" void GX__ClearVtxDesc_HLE() {
     }
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__ClearVtxDesc_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801efb10, GX__ClearVtxDesc_HLE, (), ());
 
 extern "C" void GX__SetVtxDesc_HLE(uint32_t a, uint32_t t) {
     const bool rewriting = GxCarryRewriting();
@@ -138,7 +137,6 @@ extern "C" void GX__SetVtxDesc_HLE(uint32_t a, uint32_t t) {
     if (rewriting) GxCarryLogDesc(a, auroraType);
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__SetVtxDesc_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801ef280, GX__SetVtxDesc_HLE, (uint32_t a, uint32_t t), (a, t));
 
 extern "C" void GX__SetVtxDescv_HLE(uint32_t la) {
     if(!la) return; uint32_t p=la;
@@ -150,7 +148,6 @@ extern "C" void GX__SetVtxDescv_HLE(uint32_t la) {
     }
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__SetVtxDescv_HLE);  // GX__SetVtxDesc_HLE per entry
-PPC_NATIVE_OVERRIDE_VOID(801ef4e4, GX__SetVtxDescv_HLE, (uint32_t la), (la));
 
 extern "C" void GX__GetVtxDesc_HLE(uint32_t a, uint32_t tp) {
     GXAttrType type = GX_NONE;
@@ -162,7 +159,6 @@ extern "C" void GX__GetVtxDesc_HLE(uint32_t a, uint32_t tp) {
         Memory::Write32(tp, static_cast<uint32_t>(type));
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801ef8cc, GX__GetVtxDesc_HLE, (uint32_t a, uint32_t tp), (a, tp));
 
 extern "C" void GX__GetVtxDescv_HLE(uint32_t la) {
     if (!la) {
@@ -180,7 +176,6 @@ extern "C" void GX__GetVtxDescv_HLE(uint32_t la) {
     p += 8;
     Memory::Write32(p, GX_VA_NULL);
 }
-PPC_NATIVE_OVERRIDE_VOID(801efa80, GX__GetVtxDescv_HLE, (uint32_t la), (la));
 
 // ============================================================================
 // Vertex Attribute Format
@@ -210,7 +205,6 @@ extern "C" void GX__SetVtxAttrFmt_HLE(uint32_t vf, uint32_t a, uint32_t c, uint3
     if (rewriting) GxCarryLogFmt(vf, a, c, t, fr);
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__SetVtxAttrFmt_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801efb44, GX__SetVtxAttrFmt_HLE, (uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr), (vf, a, c, t, fr));
 
 extern "C" void GX__SetVtxAttrFmtv_HLE(uint32_t vf, uint32_t la) {
     if(!la) return; uint32_t p=la;
@@ -222,7 +216,6 @@ extern "C" void GX__SetVtxAttrFmtv_HLE(uint32_t vf, uint32_t la) {
     }
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__SetVtxAttrFmtv_HLE);  // GX__SetVtxAttrFmt_HLE per entry
-PPC_NATIVE_OVERRIDE_VOID(801efce4, GX__SetVtxAttrFmtv_HLE, (uint32_t vf, uint32_t la), (vf, la));
 
 extern "C" void GX__GetVtxAttrFmt_HLE(uint32_t vf, uint32_t a, uint32_t cp, uint32_t tp, uint32_t fp) {
     VtxAttrFmt fmt{};
@@ -240,7 +233,6 @@ extern "C" void GX__GetVtxAttrFmt_HLE(uint32_t vf, uint32_t a, uint32_t cp, uint
         Memory::Write8(fp, fmt.frac);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801eff28, GX__GetVtxAttrFmt_HLE, (uint32_t vf, uint32_t a, uint32_t cp, uint32_t tp, uint32_t fp), (vf, a, cp, tp, fp));
 
 extern "C" void GX__GetVtxAttrFmtv_HLE(uint32_t vf, uint32_t la) {
     if (!la) {
@@ -261,7 +253,6 @@ extern "C" void GX__GetVtxAttrFmtv_HLE(uint32_t vf, uint32_t la) {
     }
     Memory::Write32(p, GX_VA_NULL);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f0194, GX__GetVtxAttrFmtv_HLE, (uint32_t vf, uint32_t la), (vf, la));
 
 // ============================================================================
 // Vertex Arrays
@@ -273,7 +264,6 @@ extern "C" void GX__SetArray_HLE(uint32_t a, uint32_t ba, uint32_t str) {
     if (SpmDumpFrame()) RT_LOGF(RT_TAG_GX, "[drawdump] setarray %u base 0x%08X stride %u\n", attr, ba, str);
     if(attr<26){ g_hleGxState.vtxArray[attr].base=ba; g_hleGxState.vtxArray[attr].stride=str; }
 }
-PPC_NATIVE_OVERRIDE_VOID(801f0208, GX__SetArray_HLE, (uint32_t a, uint32_t ba, uint32_t str), (a, ba, str));
 
 // Switch-artifact entry point for the same SDK function; forwards rather than
 // repeating the body.
@@ -292,7 +282,6 @@ extern "C" void GX__SetNumTexGens_HLE(uint32_t n) {
     GXSetNumTexGens((u8)n);
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__SetNumTexGens_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801f0480, GX__SetNumTexGens_HLE, (uint32_t n), (n));
 
 extern "C" void GX__SetTexCoordGen2_HLE(uint32_t dc, uint32_t f, uint32_t sp, uint32_t m, uint32_t n, uint32_t pm) {
     if (sp >= static_cast<uint32_t>(GX_MAX_TEXGENSRC)) {
@@ -309,7 +298,6 @@ extern "C" void GX__SetTexCoordGen2_HLE(uint32_t dc, uint32_t f, uint32_t sp, ui
     GXSetTexCoordGen2((GXTexCoordID)dc, (GXTexGenType)f, (GXTexGenSrc)sp, m, (GXBool)n, pm);
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__SetTexCoordGen2_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801f0258, GX__SetTexCoordGen2_HLE, (uint32_t dc, uint32_t f, uint32_t sp, uint32_t m, uint32_t n, uint32_t pm), (dc, f, sp, m, n, pm));
 
 extern "C" void GX__EnableTexOffsets_HLE(uint32_t coord, uint32_t lineEnable, uint32_t pointEnable) {
     GXEnableTexOffsets(static_cast<GXTexCoordID>(coord),
@@ -317,19 +305,16 @@ extern "C" void GX__EnableTexOffsets_HLE(uint32_t coord, uint32_t lineEnable, ui
                        pointEnable ? GX_TRUE : GX_FALSE);
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__EnableTexOffsets_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801f1330, GX__EnableTexOffsets_HLE, (uint32_t coord, uint32_t lineEnable, uint32_t pointEnable), (coord, lineEnable, pointEnable));
 
 extern "C" void GX__SetLineWidth_HLE(uint32_t width, uint32_t texOffsets) {
     GXSetLineWidth(static_cast<u8>(width), static_cast<GXTexOffset>(texOffsets));
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__SetLineWidth_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801f12ac, GX__SetLineWidth_HLE, (uint32_t width, uint32_t texOffsets), (width, texOffsets));
 
 extern "C" void GX__SetPointSize_HLE(uint32_t pointSize, uint32_t texOffsets) {
     GXSetPointSize(static_cast<u8>(pointSize), static_cast<GXTexOffset>(texOffsets));
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__SetPointSize_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801f12fc, GX__SetPointSize_HLE, (uint32_t pointSize, uint32_t texOffsets), (pointSize, texOffsets));
 
 // ============================================================================
 // Begin/End Drawing
@@ -452,7 +437,6 @@ extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv) {
     g_hleGxState.fifoByteCount=0; g_hleGxState.ResetVertex();
 }
 GX_THUNK_SKIPS_TAKEBACK(GX__Begin_HLE);
-PPC_NATIVE_OVERRIDE_VOID(801f1088, GX__Begin_HLE, (uint32_t t, uint32_t vf, uint32_t nv), (t, vf, nv));
 
 extern "C" void GX__End_80044b30() { g_hleGxState.inBegin=false; GXEnd(); }
 
@@ -561,6 +545,5 @@ extern "C" void GX__DrawSphere_HLE(uint32_t numMajor, uint32_t numMinor) {
         GX__SetVtxAttrFmt_HLE(GX_VTXFMT3, attr, static_cast<uint32_t>(fmt.cnt), static_cast<uint32_t>(fmt.type), fmt.frac);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801f4980, GX__DrawSphere_HLE, (uint32_t numMajor, uint32_t numMinor), (numMajor, numMinor));
 
 #include "gx_vertex_state_overrides_end.h"  // pairs with the include at the top (unity build)

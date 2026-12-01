@@ -52,7 +52,6 @@ extern "C" __attribute__((visibility("hidden"))) MkwNativeHookFn g_mkwNativeHook
 // GX HLE entry points (hle/gx): what the translated nw4r code reaches.
 extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
 extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes);
-extern "C" void GX_HLE_SyncGuestProjection();  // gx_transform.cpp
 // Their shortcuts for this path's own calls (G3D_NATIVE_FAST, default on): the same effects, less parsing and probing.
 extern "C" void GX_HLE_FIFO_WritePackets_G3D(const uint8_t* data, uint32_t sizeBytes);  // gx_fifo.cpp
 extern "C" void GX__CallRegisterDisplayList_G3D(uint32_t listAddr, uint32_t nbytes);     // gx_dl.cpp
@@ -508,24 +507,23 @@ private:
     // primitive list.
     enum class List { kMaterial, kShape };
     void CallDL(uint32_t addr, uint32_t size, List kind) {
-        fifo_.Flush();
-        const bool reg = s_fast && kind == List::kMaterial;
-        const bool shape = !reg && s_fast && s_shape;
-        if (RecDirect()) {
-            // The entry's event (GX__CallDisplayList_HLE records the FIFO tag); like the entries, nothing for a list
-            // with no address or size.
-            if (addr != 0 && size != 0) RecListCall(reg ? kRecRegDL : shape ? kRecShapeDL : kRecFifo, addr, size);
-        } else if (reg) {
-            GX__CallRegisterDisplayList_G3D(addr, size);
-        } else if (shape) {
-            GX__CallShapeDisplayList_G3D(addr, size);
-        } else {
-            GX__CallDisplayList_HLE(addr, size);
+        (void)kind;
+        if (addr == 0 || size == 0) return;
+        const uint32_t gd = R32(0x805A37B0u);
+        if (gd != 0 && R32(gd + 0x5FCu) != 0) [[unlikely]] {
+            fifo_.Flush();
+            CpuContext call = *ctx_;
+            InvokeIndirectCpu(0x801F0E10u, &call);
         }
+        fifo_.U8(0x40);
+        fifo_.U32(addr);
+        fifo_.U32(size);
     }
 
     void SetArray(uint32_t attr, uint32_t base, uint32_t stride) {  // GXSetArray
-        if (!RecWords(kRecSetArray, attr, base, stride)) GX__SetArray_HLE(attr, base, stride);
+        const uint32_t idx = (attr == 25u) ? 1u : (attr - 9u);
+        fifo_.CP(static_cast<uint8_t>(0xA0u + idx), base & 0x1FFFFFFFu);
+        fifo_.CP(static_cast<uint8_t>(0xB0u + idx), stride);
     }
     void LoadFog(int id);
     void LoadResMatMisc(uint32_t misc);
@@ -614,7 +612,9 @@ void Drawer::LoadResMatMisc(uint32_t misc) {  // Misc::GXSetZCompLoc
         W32(kMiscFlag, flag | 1);
         W8(kMiscZComp, beforeTex);
         fifo_.Flush();
-        if (!RecWords(kRecSetZCompLoc, beforeTex)) GX__SetZCompLoc_HLE(beforeTex);
+        CpuContext call = *ctx_;
+        call.gpr[3] = beforeTex;
+        InvokeIndirectCpu(0x801F47A8u, &call);
         SyncSet();
     }
 }
@@ -633,7 +633,12 @@ void Drawer::LoadResTlutObj(uint32_t tlut) {  // TlutState::LoadResTlutObj
             W32(cached + 4, a1);
             W32(cached + 8, a2);
             fifo_.Flush();
-            if (!RecWords(kRecLoadTlut, obj, i)) GX__LoadTlut_HLE(obj, i);
+            {
+                CpuContext call = *ctx_;
+                call.gpr[3] = obj;
+                call.gpr[4] = i;
+                InvokeIndirectCpu(0x801F302Cu, &call);
+            }
             W8(kTex + 0x100, R8(kTex + 0x100) & uint8_t(~(1u << i)));  // TexState::Invalidate(map i)
         }
     }
@@ -653,7 +658,12 @@ void Drawer::LoadResTexObj(uint32_t tex) {  // TexState::LoadResTexObj
             W8(kTex + 0x100, valid | mask);
             for (uint32_t w = 0; w < 8; ++w) W32(cached + 4 * w, R32(obj + 4 * w));
             fifo_.Flush();
-            if (!RecWords(kRecLoadTexObj, obj, i)) GX__LoadTexObj_HLE(obj, i);
+            {
+                CpuContext call = *ctx_;
+                call.gpr[3] = obj;
+                call.gpr[4] = i;
+                InvokeIndirectCpu(0x801F2FB0u, &call);
+            }
             // TexCoordScaleState::UpdateTexMapSize: GXGetTexObjWidth/Height from image0.
             const uint32_t image0 = R32(obj + 8);
             W16(kTcs + 4 + i * 4, uint16_t((image0 & 0x3FF) + 1));
@@ -763,7 +773,12 @@ void Drawer::LoadLightSet(int id, uint32_t masks[4], uint32_t& amb) {  // LightS
                 slot = j;
             }
             fifo_.Flush();
-            if (!RecWords(kRecLoadLightObj, obj + 4, 1u << slot)) GX__LoadLightObjImm_HLE(obj + 4, 1u << slot);
+            {
+                CpuContext call = *ctx_;
+                call.gpr[3] = obj + 4;
+                call.gpr[4] = 1u << slot;
+                InvokeIndirectCpu(0x801F2418u, &call);
+            }
             W8(kLoaded + uint32_t(slot), uint8_t(lightId));
         }
         const uint32_t idFlag = 1u << slot;
@@ -881,11 +896,9 @@ void Drawer::LoadResTexSrt(uint32_t srt) {
         if (!(post & (1u << i))) {
             post |= 1u << i;
             W32(kPostTexMtx, post);
-            // GXLoadTexMtxImm(identity, GX_PTTEXMTX0 + 3i, GX_MTX3x4): the matrix in guest memory, as the guest's.
-            const uint32_t m = frame_.Scratch(16);
-            for (uint32_t w = 0; w < 12; ++w) W32(m + 4 * w, (w == 0 || w == 5 || w == 10) ? 0x3F800000u : 0u);
-            fifo_.Flush();
-            GX__LoadTexMtxImm_HLE(m, 64 + 3 * i, 0);
+            // GXLoadTexMtxImm(identity, GX_PTTEXMTX0 + 3i, GX_MTX3x4): direct XF 0x500 + 12*i.
+            fifo_.XFHdr(static_cast<uint16_t>(0x500u + 12u * i), 12u);
+            for (uint32_t w = 0; w < 12; ++w) fifo_.U32((w == 0 || w == 5 || w == 10) ? 0x3F800000u : 0u);
         }
     }
 }
@@ -1291,7 +1304,7 @@ bool s_compiled = true;  // G3D_NATIVE_COMPILED (default on)
 // makes the same calls in the same order. 1: replayed at once on the game thread (checks that the recording is
 // complete: frames must be identical to G3D_NATIVE_ASYNC=0).
 // ---------------------------------------------------------------------------------------------------------------
-int s_async = 2;  // G3D_NATIVE_ASYNC (default 2 = draw worker + vertex-state carry, the verified/timed mode; 0 = inline)
+int s_async = 0;  // Direct guest FIFO writes inline without needing the draw worker thread.
 bool s_carry = true;  // G3D_NATIVE_CARRY (async 2): the worker carries the vertex state (0: the game thread mirrors it)
 bool s_takeBackMirror = true;  // G3D_NATIVE_TAKEBACK: mirror (default) or wait (MaterializeVertexState)
 uint64_t s_pendingFirst = 0;   // game thread: the first deferred job since it last took the vertex state back
@@ -1983,9 +1996,7 @@ uint32_t s_sceneChangesSeen = 0;
 std::atomic<bool> s_drawSuppressed{false};  // SetDrawSuppressed
 
 bool DrawResMdlDirectlyHook(CpuContext* ctx) {
-    // The projection the model is drawn with: what code (Brawl Online's plugin, around a HUD model's draw) left in the
-    // GX state since GXSetProjection, before the draw is recorded or deferred to the worker (gx_transform.cpp).
-    GX_HLE_SyncGuestProjection();
+    // Translated GXSetProjection + __GXSetDirtyState handle Brawl Online's guest projection edits natively.
     if (const uint32_t n = s_sceneChanges.load(std::memory_order_relaxed); n != s_sceneChangesSeen) {
         s_sceneChangesSeen = n;
         s_models.clear();

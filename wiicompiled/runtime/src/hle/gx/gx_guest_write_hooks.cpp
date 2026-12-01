@@ -45,6 +45,14 @@ uint64_t GuestWriteGenerationHook(const void* hostPtr, size_t size) noexcept {
     return GenerationForRange(addr, static_cast<uint32_t>(size));
 }
 
+uint64_t GuestFineWriteGenerationHook(const void* hostPtr, size_t size) noexcept {
+    uint32_t addr = 0;
+    if (TooLargeForGuestRange(size) || !HostToGuest(hostPtr, size, addr)) {
+        return kUntracked;
+    }
+    return FineGenerationForRange(addr, static_cast<uint32_t>(size));
+}
+
 void GuestWriteNotifyHook(const void* hostPtr, size_t size) noexcept {
     uint32_t addr = 0;
     if (TooLargeForGuestRange(size) || !HostToGuest(hostPtr, size, addr)) {
@@ -94,6 +102,9 @@ void InstallAuroraHooks() {
         return;
     }
     aurora_set_guest_write_hooks(&GuestWriteGenerationHook, &GuestWriteNotifyHook);
+    aurora_set_guest_fine_write_hook(&GuestFineWriteGenerationHook);
+    aurora_set_guest_ram_banks(g_aliases[0].hostBase, static_cast<uint32_t>(g_aliases[0].size),
+                               g_aliases[1].hostBase, static_cast<uint32_t>(g_aliases[1].size));
 }
 
 } // namespace GxGuestWrite

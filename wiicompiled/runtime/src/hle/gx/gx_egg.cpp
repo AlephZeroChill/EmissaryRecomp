@@ -2,6 +2,7 @@
 #include "gx_internal.h"
 
 // Vertex helper declarations not used by the direct-call catalog.
+extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv);
 extern "C" void GX__SetArray_HLE(uint32_t a, uint32_t ba, uint32_t str);
 extern "C" void GX_HLE_FIFO_WriteFloat(float val);
 extern "C" void GX_HLE_FIFO_Write8(uint8_t val);

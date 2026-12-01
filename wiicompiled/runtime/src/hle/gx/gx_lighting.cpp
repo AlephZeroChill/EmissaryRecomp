@@ -106,7 +106,6 @@ extern "C" void GX__LoadLightObjImm_HLE(uint32_t la, uint32_t lid) {
                                std::memcmp(d::sBufferData + d::sBufferSize - sizeof packet, packet, sizeof packet) == 0);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(801F2418, GX__LoadLightObjImm_HLE, (uint32_t la, uint32_t lid), (la, lid));
 
 // ============================================================================
 // Channel Control
@@ -117,19 +116,15 @@ extern "C" void GX__SetChanAmbColor_HLE(uint32_t c, uint32_t cp) {
     GXColor color = DecodeGxColor(Memory::Read32(cp));
     GXSetChanAmbColor((GXChannelID)c, color);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f2494, GX__SetChanAmbColor_HLE, (uint32_t c, uint32_t cp), (c, cp));
 
 extern "C" void GX__SetChanMatColor_HLE(uint32_t c, uint32_t cp) {
     EnsureAuroraFrameActive();
     GXColor color = DecodeGxColor(Memory::Read32(cp));
     GXSetChanMatColor((GXChannelID)c, color);
 }
-PPC_NATIVE_OVERRIDE_VOID(801F256C, GX__SetChanMatColor_HLE, (uint32_t c, uint32_t cp), (c, cp));
 
 extern "C" void GX__SetNumChans_HLE(uint32_t n) { GXSetNumChans((u8)n); }
-PPC_NATIVE_OVERRIDE_VOID(801f2644, GX__SetNumChans_HLE, (uint32_t n), (n));
 
 extern "C" void GX__SetChanCtrl_HLE(uint32_t ch, uint32_t en, uint32_t as, uint32_t ms, uint32_t lm, uint32_t df, uint32_t af) {
     GXSetChanCtrl((GXChannelID)ch, en!=0, (GXColorSrc)as, (GXColorSrc)ms, lm, (GXDiffuseFn)df, (GXAttnFn)af);
 }
-PPC_NATIVE_OVERRIDE_VOID(801F2668, GX__SetChanCtrl_HLE, (uint32_t ch, uint32_t en, uint32_t as, uint32_t ms, uint32_t lm, uint32_t df, uint32_t af), (ch, en, as, ms, lm, df, af));

@@ -1776,7 +1776,7 @@ extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes) {
     } catch (...) {}
 }
 
-PPC_NATIVE_OVERRIDE_VOID(801F4EAC, GX__CallDisplayList_HLE, (uint32_t listAddr, uint32_t nbytes), (listAddr, nbytes));
+// GXCallDisplayList (0x801F4EAC) runs translated and emits hardware CP_CMD_CALL_DL (0x40) directly.
 
 // The native nw4r g3d path's shape lists (hle/g3d_native.cpp): a shape's pre-primitive list (its vertex descriptor,
 // formats and array bases, as CP writes) and its primitive list (its draws and, for a skinned shape, the matrix loads
