@@ -39,7 +39,8 @@ Rendered at 4K (shown here at 1080p).
 - Every gamepad is a GameCube controller, with its buttons remappable in the game (Nintendo or by-position
   layouts); keyboard and mouse for any player, with a B0XX layout option (Mod X / Mod Y angles as in HayBox's
   Project M mode); real Wii Remotes over Bluetooth
-- Installs from your own disc image (.iso, .ciso, .wbfs) or an already extracted game folder, and updates itself
+- Plays your own disc image where it is (.iso, .ciso, .wbfs, or Dolphin's .rvz, .wia and .gcz; nothing is
+  extracted, so keep the image where you chose it), or an already extracted game folder, and updates itself
 - Saves in `UserData\NAND`, compatible in layout with a Wii's
 - A virtual SD card (`UserData\SD`), so the game's own SD features and SD-based mods work
 - Gecko codes and Project+-style mods (see below)
@@ -128,18 +129,37 @@ sudo apt install cmake python3 git clang lld ninja-build build-essential pkg-con
 Then, on Linux or Windows:
 
 ```sh
-cmake -DDISC=/absolute/path/to/brawl.iso -P extract.cmake   # once: extracts the disc to Disc/DATA
-cmake -P build.cmake
+cmake -DDISC=/absolute/path/to/brawl.iso -P build.cmake
 ```
 
-ISO, CISO and split WBFS images work; keep `.wbf1`, `.wbf2`, etc. beside the `.wbfs`. The build downloads what it
-needs (so the first one needs internet access), keeps everything it makes in `build/`, and produces
-`build/native/WiiCompiled` (`WiiCompiled.exe` on Windows), set up to use the extracted disc, with its settings and
-saves in `build/native/UserData`. Rerun it to resume. Options for `build.cmake`:
+The build takes only the game's code from the image (`sys/main.dol` and `files/module/*.rel`, about 25 MB, kept in
+`build/disc`), downloads what else it needs (so the first one needs internet access), keeps everything it makes in
+`build/`, and produces `build/native/WiiCompiled` (`WiiCompiled.exe` on Windows), set up to play the image itself,
+with its settings and saves in `build/native/UserData`. The game reads the image every time it runs: keep it where it
+is (if you move it, build again with the new path or change `dvd_root` in `build/native/UserData/Config.toml`).
+Rerun the build to resume. ISO, CISO and split WBFS images work for building; keep `.wbf1`, `.wbf2`, etc. beside the
+`.wbfs`.
+
+The game also plays `.gcz`, `.wia` and `.rvz` images (WIA/RVZ compressed with bzip2 or LZMA are not supported:
+convert those to RVZ with zstd, or to ISO), but the build can't take the code out of them: convert such an image to
+ISO with Dolphin (right-click the game, Convert File) to build, or build from an extracted disc (below) and then set
+`dvd_root` under `[paths]` in `Config.toml` to the image. `WiiCompiled --probe-disc <image>` prints whether an
+image can be read.
+
+An extracted disc (Dolphin's Extract Entire Disc: a folder holding `sys` and `files`) works as before: put it in
+`Disc/DATA` and run `cmake -P build.cmake`, or pass `-DGAME=<folder>`. `cmake -DDISC=<image> -P extract.cmake`
+still extracts a whole image (about 7 GB) to `Disc/DATA` for that.
+
+Saves follow the game, not its form: an image and any extraction of it (with or without the `ticket.bin`, `tmd.bin`,
+`cert.bin`, `h3.bin` and `disc/` that Dolphin's extraction adds) share one save folder, so switching from a folder to
+its image keeps your saves (`wiicompiled/runtime/include/save_key.h` has the rules).
+
+Options for `build.cmake`:
 
 - `-DJOBS=2` uses less memory (the default is 4 jobs)
 - `-DBUILD_DIR=<folder>` builds somewhere other than `build/`
-- `-DGAME=<folder>` uses an extracted disc other than `Disc/DATA` (give it to `extract.cmake` too)
+- `-DDISC=<image>` builds from and plays a disc image (above); `-DGAME=<folder>` uses an extracted disc other than
+  `Disc/DATA` (give it to `extract.cmake` too)
 - `-DCMAKE_BUILD_TYPE=Debug` or `RelWithDebInfo` builds with debug symbols (the default is `Release`)
 - `-DMKW_HOST_ISA=v1` (SSE2) or `v2` (SSE4.2) builds for x86-64 processors older than the default `v3` (AVX2)
 - `-DMKW_FLAT_MEMORY=ON` uses a fixed 4 GiB address range with page protections instead of the default lean window
@@ -190,10 +210,10 @@ The translator's tests are described in [`wiicompiled/translator/tests/README.md
 
 ### Release packaging
 
-After `extract.cmake`, `tools\build-brawl.ps1` builds the Windows release into `Play\` (`-OldCpu` adds the build for
-processors without AVX2). The release (`Brawl Recompiled.exe` plus a hidden `engine\` folder) is made by
-`tools\build-launcher.ps1` (the launcher, Windows and Linux) and `tools\package-brawl.ps1 -Zip`;
-`tools/package-linux.sh` makes the Linux download from a `build.cmake` build on Linux.
+`tools\build-brawl.ps1 -Disc <image>` (or `-Game <extracted disc>`, default `Disc\DATA`) builds the Windows release
+into `Play\` (`-OldCpu` adds the build for processors without AVX2). The release (`Brawl Recompiled.exe` plus a
+hidden `engine\` folder) is made by `tools\build-launcher.ps1` (the launcher, Windows and Linux) and
+`tools\package-brawl.ps1 -Zip`; `tools/package-linux.sh` makes the Linux download from a `build.cmake` build on Linux.
 
 ### Brawl Online releases
 

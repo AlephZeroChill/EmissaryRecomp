@@ -1,5 +1,6 @@
 #include "game_folder.h"
 
+#include "dvd_root.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 
@@ -31,12 +32,11 @@ constexpr const wchar_t* kTitle = L"Super Smash Bros. Brawl";
 #endif
 
 constexpr const wchar_t* kSteps =
-    L"This port runs your own copy of Super Smash Bros. Brawl (USA, RSBE01, revision 1 or 2). "
-    L"Extract it once with Dolphin:\n\n"
-    L"1. Open Dolphin on this computer and find Super Smash Bros. Brawl in the game list.\n"
-    L"2. Right-click it, choose Properties, then the Filesystem tab.\n"
-    L"3. Right-click the disc at the top and choose Extract Entire Disc, then pick an empty folder.\n"
-    L"4. Click OK here and choose that folder. Keep it: the game reads it every time.\n\n"
+    L"This port runs your own copy of Super Smash Bros. Brawl (USA, RSBE01, revision 1 or 2): its disc image "
+    L"(.iso, .ciso, .wbfs, .gcz, .wia or .rvz), or a folder Dolphin extracted it to (right-click the game, "
+    L"Properties, Filesystem tab, right-click the disc, Extract Entire Disc).\n\n"
+    L"Click Yes to choose the disc image, or No to choose an extracted folder. Keep it where it is: the game "
+    L"reads it every time.\n\n"
     L"(Dolphin shows the revision under Properties > Info. Or put the extracted folder next to this "
     L"program and name it \"game\".)";
 
@@ -46,16 +46,27 @@ fs::path ProgramDirectory() {
     return fs::path(exe).parent_path();
 }
 
-// The Windows folder picker; empty when cancelled.
-fs::path PickFolder() {
+// The Windows file picker, for a disc image or (image false) an extracted folder; empty when cancelled.
+fs::path PickGame(bool image) {
     fs::path result;
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     IFileOpenDialog* dialog = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
         DWORD options = 0;
         dialog->GetOptions(&options);
-        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        dialog->SetTitle(L"Choose the folder Dolphin extracted Super Smash Bros. Brawl to");
+        options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        if (image) {
+            const COMDLG_FILTERSPEC types[] = {
+                {L"Disc images", L"*.iso;*.ciso;*.wbfs;*.gcz;*.wia;*.rvz"},
+                {L"All files", L"*.*"},
+            };
+            dialog->SetFileTypes(2, types);
+            dialog->SetOptions(options | FOS_FILEMUSTEXIST);
+            dialog->SetTitle(L"Choose your Super Smash Bros. Brawl disc image");
+        } else {
+            dialog->SetOptions(options | FOS_PICKFOLDERS);
+            dialog->SetTitle(L"Choose the folder Dolphin extracted Super Smash Bros. Brawl to");
+        }
         if (SUCCEEDED(dialog->Show(nullptr))) {
             IShellItem* item = nullptr;
             if (SUCCEEDED(dialog->GetResult(&item))) {
@@ -89,6 +100,9 @@ fs::path Find(const fs::path& path) {
     if (path.empty()) {
         return {};
     }
+    if (DvdRoot::IsImage(path)) {
+        return path;
+    }
     if (IsExtractedDisc(path)) {
         return path;
     }
@@ -99,14 +113,26 @@ fs::path Find(const fs::path& path) {
 }
 
 std::string Problem(const fs::path& root) {
-    if (!IsExtractedDisc(root)) {
-        return "That folder isn't an extracted game: it needs the files and sys folders Dolphin's Extract "
-               "Entire Disc makes.";
-    }
-    std::ifstream boot(root / "sys" / "boot.bin", std::ios::binary);
     char header[8] = {};
-    if (!boot.read(header, sizeof(header))) {
-        return "That folder has no sys/boot.bin, so the game can't be identified.";
+    if (DvdRoot::IsImage(root)) {
+        std::string message;
+        const auto disc = DvdRoot::OpenImage(root, &message);
+        if (!disc) {
+            return "That file isn't a disc image the game can read (" + message + ").";
+        }
+        const DiscImage::DiscFile* boot = disc->Find("sys/boot.bin");
+        if (!boot || !disc->Read(*boot, 0, sizeof(header), reinterpret_cast<uint8_t*>(header))) {
+            return "That disc image's boot.bin can't be read, so the game can't be identified.";
+        }
+    } else {
+        if (!IsExtractedDisc(root)) {
+            return "That folder isn't an extracted game: it needs the files and sys folders Dolphin's Extract "
+                   "Entire Disc makes.";
+        }
+        std::ifstream boot(root / "sys" / "boot.bin", std::ios::binary);
+        if (!boot.read(header, sizeof(header))) {
+            return "That folder has no sys/boot.bin, so the game can't be identified.";
+        }
     }
     const std::string id(header, 6);
     const int revision = static_cast<unsigned char>(header[7]);
@@ -146,12 +172,16 @@ bool EnsureConfigured() {
     std::wstring message = kSteps;
     if (!configured.empty()) {
         message = Widen(Problem(configured)) + L"\n\n" + message;
+    } else if (const fs::path missing = RuntimeConfigFile::ResolvedDvdRoot(); !missing.empty()) {
+        message = L"The game isn't at " + missing.wstring() +
+                  L" any more (moved, renamed, or on a drive that isn't connected).\n\n" + message;
     }
     for (;;) {
-        if (MessageBoxW(nullptr, message.c_str(), kTitle, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) {
+        const int answer = MessageBoxW(nullptr, message.c_str(), kTitle, MB_YESNOCANCEL | MB_ICONINFORMATION);
+        if (answer != IDYES && answer != IDNO) {
             return false;
         }
-        const fs::path picked = PickFolder();
+        const fs::path picked = PickGame(answer == IDYES);
         if (picked.empty()) {
             continue;
         }

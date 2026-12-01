@@ -18,9 +18,9 @@
     <ApplicationIcon>../wiicompiled/runtime/assets/icon/brawl.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
-    <!-- linux\ is its own project -->
-    <Compile Remove="linux/**" />
-    <None Remove="linux/**" />
+    <!-- linux\ and tests\ are their own projects -->
+    <Compile Remove="linux/**;tests/**" />
+    <None Remove="linux/**;tests/**" />
     <!-- tools/make_launcher_art.py: fighter portraits, the Smash Ball and the game's title font, from the game's files -->
     <EmbeddedResource Include="art/*.png;art/*.txt" LogicalName="art.%(Filename)%(Extension)" />
   </ItemGroup>

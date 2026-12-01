@@ -29,7 +29,7 @@ sealed class MainForm : Form
     readonly GameConfig config;
     readonly Panel content = new() { Dock = DockStyle.Fill };
     readonly List<(Button button, Control page)> pages = new();
-    Label playStatus = null!, dumpHelp = null!, gameNote = null!, sdStatus = null!;
+    Label playStatus = null!, dumpHelp = null!, gameNote = null!, sdStatus = null!, imageNote = null!;
     ListView modList = null!;
     Func<bool>? cancelPadCapture;  // the Controls page's gamepad capture: Escape ends it
 
@@ -173,8 +173,8 @@ sealed class MainForm : Form
         return (start.FullName, Path.Combine(start.FullName, "engine"), Path.Combine(start.FullName, "engine", EngineExe));
     }
 
-    // This disc's save folder (per extracted disc, as the game keeps them).
-    string SaveDataDir() => WiiSave.DataDir(userData, DiscStatus().path, WiiDisc.Game);
+    // This disc's save folder, as the game keeps them (it is asked: save_key.h).
+    string SaveDataDir() => DiscSetup.SaveDataDir(gameExe, userData, DiscStatus().path);
 
     // The packaged defaults: borderless 1080p, the game's own 16:9, 120 fps frame interpolation (shown on screens faster
     // than 60 Hz). Keys the user already has are left alone.
@@ -1015,61 +1015,39 @@ sealed class MainForm : Form
     };
 
     // ----- Game disc (part of the Play page) -----
-    // One button sets the disc up (or changes it later); extraction progress shows under it, and the dump
-    // instructions only while no disc is set up.
+    // One button sets the disc up (or changes it later): the game plays the image where it is, or (when only the
+    // launcher can read it) the launcher extracts it with progress under the button. The dump instructions show only
+    // while no disc is set up.
     void AddDiscSetup(FlowLayoutPanel body)
     {
         var progress = new ProgressBar { Size = S(640, 22), Margin = S(0, 6, 0, 2), Visible = false };
         var progressText = Note("");
         progressText.Visible = false;
         progressText.TextChanged += (_, _) => progressText.Visible = progressText.Text.Length > 0;  // no empty gap
-        var choose = chooseDisc = Btn("Choose disc image (.iso, .ciso, .wbfs)...", null!);
+        var choose = chooseDisc = Btn("Choose disc image...", null!);
         choose.AutoSizeMode = AutoSizeMode.GrowAndShrink;  // "Change disc..." is shorter
         choose.Click += async (_, _) =>
         {
-            using var dialog = new OpenFileDialog { Title = "Choose your Super Smash Bros. Brawl disc image", Filter = "Wii disc images (*.iso;*.ciso;*.wbfs)|*.iso;*.ciso;*.wbfs|All files|*.*" };
-            if (dialog.ShowDialog(this) != DialogResult.OK) return;
-            WiiDisc disc;
-            bool extracted = false;
-            try { disc = WiiDisc.Open(dialog.FileName); }
-            catch (Exception ex) { progressText.Text = "Could not read that image: " + ex.Message; return; }
-            using (disc)
+            using var dialog = new OpenFileDialog
             {
-                if (disc.Problem() is { Length: > 0 } problem) { progressText.Text = problem; return; }
-                choose.Enabled = false;
-                progress.Visible = true;
-                var staging = discDir + ".new";
-                try
-                {
-                    if (Directory.Exists(staging)) Directory.Delete(staging, true);
-                    var report = new Progress<(int done, int total, string name)>(p =>
-                    {
-                        progress.Maximum = p.total;
-                        progress.Value = Math.Min(p.done, p.total);
-                        progressText.Text = $"Extracting {p.done}/{p.total}  {p.name}";
-                    });
-                    await Task.Run(() => disc.Extract(staging, (d, t, n) => ((IProgress<(int, int, string)>)report).Report((d, t, n))));
-                    if (disc.Holes > 0) throw new InvalidDataException("the image is incomplete (blocks missing); dump the disc again.");
-                    if (Directory.Exists(discDir)) Directory.Delete(discDir, true);
-                    Directory.Move(staging, discDir);
-                    config.SetString("paths", "dvd_root", "../../Disc/DATA");  // relative to <game folder>\UserData (one level below the root in both layouts), so the folder can move
-                    config.Save();
-                    progressText.Text = "Done. The disc is extracted and ready.";
-                    extracted = true;
-                }
-                catch (Exception ex)
-                {
-                    progressText.Text = "Extraction failed: " + ex.Message;
-                }
-                finally
-                {
-                    choose.Enabled = true;
-                    progress.Visible = false;
-                    RefreshStatus();
-                }
-            }
+                Title = "Choose your Super Smash Bros. Brawl disc image",
+                Filter = DiscSetup.ImageTypes + "|" + string.Join(";", DiscSetup.ImageExtensions.Select(e => "*" + e)) + "|All files|*.*",
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            string image = dialog.FileName;
+            choose.Enabled = false;
+            progressText.Text = "Checking the image...";
+            var decision = await Task.Run(() => DiscSetup.Decide(image, i => DiscSetup.RunProbe(gameExe, i)));
+            choose.Enabled = true;
+            progressText.Text = decision.Message;
+            bool ready = decision.Action switch
+            {
+                DiscSetup.Action.UseImage => await UseImage(image, progressText),
+                DiscSetup.Action.Extract => await ExtractImage(image, progress, progressText, choose),
+                _ => false,
+            };
             // First start: the disc is ready, so on to the game.
-            if (extracted && !selfTest && TryStartGame()) Close();
+            if (ready && !selfTest && TryStartGame()) Close();
         };
         body.Controls.Add(choose);
         // #20: a disc already extracted (by Dolphin, or an earlier install) is used where it is, no image needed.
@@ -1093,30 +1071,111 @@ sealed class MainForm : Form
         }, Card));
         body.Controls.Add(progress);
         body.Controls.Add(progressText);
+        body.Controls.Add(imageNote = Note("The game is playing the copy of your disc extracted into Disc\\DATA (about 7 GB). It can play straight " +
+            "from your disc image instead: choose the image with Change disc..., and you will be asked whether to delete the extracted copy."));
         body.Controls.Add(dumpHelp = Note(
             "This port runs your own copy of Super Smash Bros. Brawl (USA, RSBE01). It needs a disc image of the disc you own, " +
-            "which the launcher decrypts and extracts once into its Disc folder (about 7 GB; the disc is dual-layer, so give it a few minutes).\n\n" +
+            "which the game reads where it is: keep the image there (moving, renaming or deleting it means choosing it again).\n\n" +
             "Making a legal image of your disc (Wii or Wii U consoles can read the disc; PC drives can't):\n" +
             "1. On a Wii with the Homebrew Channel, run CleanRip (or USB Loader GX's install option).\n" +
             "2. Insert Super Smash Bros. Brawl and dump it to an SD card or USB drive. CleanRip writes a .iso " +
             "(it may be split into .part files: join them with  copy /b  on the PC); USB Loader GX writes a .wbfs.\n" +
-            "3. Copy the file to this PC and choose it with the button above. .iso, .ciso and .wbfs all work.\n" +
+            "3. Copy the file to this PC and choose it with the button above. .iso, .ciso, .wbfs (keep any .wbf1, .wbf2 beside it), " +
+            "and Dolphin's .rvz, .wia and .gcz all work.\n" +
             "The USA release, revision 1, works (the European and Japanese discs do not). " +
-            "A Dolphin-extracted folder also works: put it in Disc\\DATA next to the launcher."));
+            "A Dolphin-extracted folder also works: put it in Disc\\DATA next to the launcher, or choose it with the button above."));
+    }
+
+    // dvd_root -> the picked image, played in place. When it replaces another copy of the game, the game is asked where
+    // the saves are before and after: a different place (another copy of the game) is said before switching.
+    async Task<bool> UseImage(string image, Label progressText)
+    {
+        string? before = config.Get("paths", "dvd_root");
+        string? savesBefore = DiscStatus().ok ? await Task.Run(() => DiscSetup.RuntimeSaveDir(gameExe)) : null;
+        config.SetString("paths", "dvd_root", DiscSetup.RootValue(image, root, userData));
+        config.Save();
+        var (ok, text, _) = DiscStatus();
+        string? savesAfter = ok && savesBefore != null ? await Task.Run(() => DiscSetup.RuntimeSaveDir(gameExe)) : null;
+        if (!ok || (savesAfter != null && !DiscSetup.SamePath(savesBefore!, savesAfter) &&
+            MessageBox.Show(this, $"With this image the game keeps its saves in\n{savesAfter}\ninstead of\n{savesBefore}\n\n" +
+                "It counts as a different copy of the game, so your current saves won't show up with it. Use this image anyway?",
+                "Change disc", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK))
+        {
+            if (before == null) config.Remove("paths", "dvd_root"); else config.SetString("paths", "dvd_root", before);
+            config.Save();
+            if (!ok) progressText.Text = text;
+            RefreshStatus();
+            return false;
+        }
+        OfferToDeleteExtraction();
+        RefreshStatus();
+        return true;
+    }
+
+    // An existing install's Disc\DATA, once the game plays an image instead: deleted only if the player says so.
+    void OfferToDeleteExtraction()
+    {
+        if (!DiscSetup.CanDeleteExtraction(DiscStatus().path, discDir)) return;
+        string size = DiscSetup.Size(DiscSetup.FolderSize(discDir));
+        if (MessageBox.Show(this, $"The game now plays your disc image, so the copy of the disc extracted into\n{discDir}\nisn't needed any more.\n\n" +
+                $"Delete it to free {size}? Your saves, settings and mods are not in it. Keep the disc image where it is: the game reads it every time.",
+                "Delete the extracted disc?", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        try { DiscSetup.DeleteExtraction(discDir); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, "Not all of it could be deleted (" + e.Message + "). You can delete the folder yourself:\n" + discDir,
+                "Delete the extracted disc", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    // The fallback for an image only the launcher reads: extracted into Disc\DATA, as earlier versions always did.
+    async Task<bool> ExtractImage(string image, ProgressBar progress, Label progressText, Button choose)
+    {
+        WiiDisc disc;
+        try { disc = WiiDisc.Open(image); }
+        catch (Exception ex) { progressText.Text = "Could not read that image: " + ex.Message; return false; }
+        using (disc)
+        {
+            if (disc.Problem() is { Length: > 0 } problem) { progressText.Text = problem; return false; }
+            choose.Enabled = false;
+            progress.Visible = true;
+            var staging = discDir + ".new";
+            try
+            {
+                if (Directory.Exists(staging)) Directory.Delete(staging, true);
+                var report = new Progress<(int done, int total, string name)>(p =>
+                {
+                    progress.Maximum = p.total;
+                    progress.Value = Math.Min(p.done, p.total);
+                    progressText.Text = $"Extracting {p.done}/{p.total}  {p.name}";
+                });
+                await Task.Run(() => disc.Extract(staging, (d, t, n) => ((IProgress<(int, int, string)>)report).Report((d, t, n))));
+                if (disc.Holes > 0) throw new InvalidDataException("the image is incomplete (blocks missing); dump the disc again.");
+                if (Directory.Exists(discDir)) Directory.Delete(discDir, true);
+                Directory.Move(staging, discDir);
+                config.SetString("paths", "dvd_root", DiscSetup.ExtractedRoot);
+                config.Save();
+                progressText.Text = "Done. The disc is extracted and ready.";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                progressText.Text = "Extraction failed: " + ex.Message;
+                return false;
+            }
+            finally
+            {
+                choose.Enabled = true;
+                progress.Visible = false;
+                RefreshStatus();
+            }
+        }
     }
 
     (bool ok, string text, string path) DiscStatus()
     {
-        string? configured = config.Get("paths", "dvd_root");
-        string path = configured == null ? discDir : Path.GetFullPath(Path.Combine(userData, configured));
-        if (!File.Exists(Path.Combine(path, "sys", "boot.bin")))
-            return (false, "No game disc set up yet. Choose your Super Smash Bros. Brawl disc image below; the launcher extracts it into its Disc folder.", path);
-        var header = new byte[8];
-        using (var f = File.OpenRead(Path.Combine(path, "sys", "boot.bin"))) f.ReadExactly(header, 0, 8);
-        string id = System.Text.Encoding.ASCII.GetString(header, 0, 6);
-        if (id != WiiDisc.Game || header[7] != WiiDisc.GameRevision)
-            return (false, $"The disc folder holds {id} revision {header[7]}, not Super Smash Bros. Brawl USA revision {WiiDisc.GameRevision}: {path}", path);
-        return (true, "Super Smash Bros. Brawl (USA) is ready: " + path, path);
+        var status = DiscSetup.Check(userData, config.Get("paths", "dvd_root"), discDir);
+        return (status.Ok, status.Text, status.Path);
     }
 
     void RefreshStatus()
@@ -1124,10 +1183,11 @@ sealed class MainForm : Form
         var (ok, text, _) = DiscStatus();
         playStatus.Text = ok ? "Disc: ready.  SD card: " + SdNames() + ".  Mods: " + ModNames() : text;
         playStatus.ForeColor = ok ? Snow : Orange;
-        chooseDisc.Text = ok ? "Change disc..." : "Choose disc image (.iso, .ciso, .wbfs)...";
+        chooseDisc.Text = ok ? "Change disc..." : "Choose disc image...";
         chooseDisc.BackColor = ok ? Card : Orange;
         chooseDisc.ForeColor = ok ? Snow : Night;
         dumpHelp.Visible = !ok;
+        imageNote.Visible = ok && DiscSetup.SamePath(DiscStatus().path, discDir);
         gameNote.Visible = ok;
         if (sdStatus != null) sdStatus.Text = "On the card now: " + SdNames() + ".";
     }

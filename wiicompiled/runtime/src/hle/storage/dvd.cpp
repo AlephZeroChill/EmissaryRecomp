@@ -10,6 +10,7 @@
 // layer's caches must be notified explicitly that these bytes changed.
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include "hle/storage/riivolution.h"
+#include "dvd_root.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
 #include "runtime_config.h"
@@ -54,6 +55,11 @@ namespace fs = std::filesystem;
 // it is never embedded into or copied by the public runtime.
 static fs::path g_dvdRoot;
 static std::once_flag g_dvdRootOnce;
+// Or a disc image, read in place (dvd_root.h). Its files get host paths as if extracted beside it
+// (<image>/files/...), which no real file can have, and g_imageFiles maps those back to the image.
+// Built by DVDInit before the first read and read-only after; the game thread owns g_image.
+static std::unique_ptr<DiscImage::FileSystem> g_image;
+static std::unordered_map<fs::path::string_type, const DiscImage::DiscFile*> g_imageFiles;
 
 static uint32_t CurrentDiscGameCode() {
     return RuntimeHle::CurrentGameCode(0x52534245u); // SMNE (NSMBW) fallback
@@ -132,6 +138,35 @@ FileBytes CachedFile(const fs::path& path) {
     return it != g_readCache.end() ? it->second : nullptr;
 }
 
+const DiscImage::DiscFile* ImageFile(const fs::path& path) {
+    if (g_imageFiles.empty()) {
+        return nullptr;
+    }
+    const auto it = g_imageFiles.find(path.native());
+    return it != g_imageFiles.end() ? it->second : nullptr;
+}
+
+// DvdReadContract::ReadExact's checks, on a file inside the image.
+bool ReadImageExtent(const DiscImage::DiscFile& file, uint64_t offset, uint32_t length,
+                     std::vector<uint8_t>& destination, DvdReadContract::HostReadFailure& failure) {
+    failure = DvdReadContract::HostReadFailure::None;
+    if (offset >= file.size) {
+        failure = DvdReadContract::HostReadFailure::BadOffset;
+        return false;
+    }
+    if (length > file.size - offset) {
+        failure = DvdReadContract::HostReadFailure::ShortRead;
+        return false;
+    }
+    std::vector<uint8_t> staged(length);
+    if (!g_image->Read(file, offset, length, staged.data())) {
+        failure = DvdReadContract::HostReadFailure::ShortRead;
+        return false;
+    }
+    destination = std::move(staged);
+    return true;
+}
+
 bool ReadHostFile(const fs::path& path, uint64_t offset, uint32_t length, std::vector<uint8_t>& destination,
                   DvdReadContract::HostReadFailure& failure) {
     const auto start = std::chrono::steady_clock::now();
@@ -147,6 +182,8 @@ bool ReadHostFile(const fs::path& path, uint64_t offset, uint32_t length, std::v
                                bytes->begin() + static_cast<std::ptrdiff_t>(offset + length));
             ok = true;
         }
+    } else if (const DiscImage::DiscFile* file = ImageFile(path)) {
+        ok = ReadImageExtent(*file, offset, length, destination, failure);
     } else {
         ok = DvdReadContract::ReadExact(path, offset, length, destination, failure);
     }
@@ -162,25 +199,40 @@ void StartReadCachePreload() {
 #if defined(_WIN32)
     constexpr uint64_t kCacheLimitBytes = 1ull << 30;  // mods can be larger than the disc; stop at 1 GiB
     std::vector<fs::path> paths;
+    // Files inside an image: read through the preloader's own reader (readers are per thread).
+    std::vector<DiscImage::DiscFile> imageFiles;
     for (const DVDFileEntry& entry : g_fileEntries) {
         if (!entry.isDirectory && entry.size > 0) {
             paths.push_back(entry.hostPath);
+            const DiscImage::DiscFile* file = ImageFile(entry.hostPath);
+            imageFiles.push_back(file ? *file : DiscImage::DiscFile{});
         }
     }
-    std::thread([paths = std::move(paths)] {
+    const fs::path image = g_image ? g_dvdRoot : fs::path{};
+    std::thread([paths = std::move(paths), imageFiles = std::move(imageFiles), image] {
         ::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         const auto start = std::chrono::steady_clock::now();
+        const std::unique_ptr<DiscImage::FileSystem> reader = image.empty() ? nullptr : DvdRoot::OpenImage(image);
+        if (reader) {
+            reader->AllowWorkers(false);
+        }
         uint64_t total = 0;
         size_t files = 0;
-        for (const fs::path& path : paths) {
+        for (size_t i = 0; i < paths.size(); ++i) {
+            const fs::path& path = paths[i];
+            const bool inImage = reader && !imageFiles[i].path.empty();
             std::error_code ec;
-            const uint64_t size = fs::file_size(path, ec);
+            const uint64_t size = inImage ? imageFiles[i].size : fs::file_size(path, ec);
             if (ec || size == 0 || total + size > kCacheLimitBytes || CachedFile(path)) {
                 continue;
             }
-            std::ifstream file(path, std::ios::binary);
             auto bytes = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(size));
-            if (!file.read(reinterpret_cast<char*>(bytes->data()), static_cast<std::streamsize>(size))) {
+            if (inImage) {
+                if (!reader->Read(imageFiles[i], 0, static_cast<size_t>(size), bytes->data())) {
+                    continue;
+                }
+            } else if (std::ifstream file(path, std::ios::binary);
+                       !file.read(reinterpret_cast<char*>(bytes->data()), static_cast<std::streamsize>(size))) {
                 continue;
             }
             {
@@ -284,15 +336,15 @@ static bool IsDvdDataRoot(const fs::path& path) {
         std::fprintf(stderr, ": %s", HostPathText(path).c_str());
     }
     std::fprintf(stderr,
-                 "\n[dvd] Set [paths] dvd_root in Config.toml to your Super Smash Bros. Brawl, "
-                 "extracted with Dolphin's Extract Entire Disc.\n");
+                 "\n[dvd] Set [paths] dvd_root in Config.toml to your Super Smash Bros. Brawl disc image, "
+                 "or the folder Dolphin's Extract Entire Disc made from it.\n");
     std::string details = source ? source : "The configured DVD root could not be opened.";
     if (!path.empty()) {
         details += "\n\nPath: ";
         details += HostPathText(path);
     }
     details += "\n\nSet [paths] dvd_root in Config.toml to your Super Smash Bros. Brawl "
-               "(RSBE01 revision 1 or 2), extracted with Dolphin's Extract Entire Disc.";
+               "(RSBE01 revision 1 or 2) disc image, or the folder Dolphin's Extract Entire Disc made from it.";
     FailDvd("dvd_root", "DVD data is unavailable", details);
 }
 
@@ -301,6 +353,18 @@ static const fs::path& GetDvdRoot() {
         const fs::path path = RuntimeConfigFile::ResolvedDvdRoot();
         if (path.empty()) {
             FailDvdRoot("No DVD root is configured");
+        }
+        if (DvdRoot::IsImage(path)) {
+            std::string message;
+            g_image = DvdRoot::OpenImage(path, &message);
+            if (!g_image) {
+                FailDvdRoot(("Configured DVD root is a disc image that can't be read: " + message).c_str(), path);
+            }
+            RT_LOG(RT_TAG_DVD) << "disc image: " << DiscImage::FormatName(g_image->format()) << " "
+                               << g_image->GameId() << " revision " << g_image->Revision() << ", "
+                               << g_image->Files().size() << " files" << std::endl;
+            g_dvdRoot = path;
+            return;
         }
         if (!IsDvdDataRoot(path)) {
             FailDvdRoot("Configured DVD root is not an extracted DATA directory", path);
@@ -424,23 +488,31 @@ static void LoadFstIndex() {
     }
     g_fstLoaded = true;
 
-    const fs::path fstPath = GetDvdRoot() / "sys" / "fst.bin";
-    std::ifstream fstFile(fstPath, std::ios::binary);
-    if (!fstFile.is_open()) {
-        return;
-    }
+    std::vector<uint8_t> data;
+    if (g_image) {
+        const DiscImage::DiscFile* fst = g_image->Find("sys/fst.bin");
+        if (!fst || fst->size < 12 || !g_image->ReadAll(*fst, data)) {
+            return;
+        }
+    } else {
+        const fs::path fstPath = GetDvdRoot() / "sys" / "fst.bin";
+        std::ifstream fstFile(fstPath, std::ios::binary);
+        if (!fstFile.is_open()) {
+            return;
+        }
 
-    fstFile.seekg(0, std::ios::end);
-    const std::streamsize size = fstFile.tellg();
-    fstFile.seekg(0, std::ios::beg);
-    if (size < 12) {
-        return;
-    }
+        fstFile.seekg(0, std::ios::end);
+        const std::streamsize size = fstFile.tellg();
+        fstFile.seekg(0, std::ios::beg);
+        if (size < 12) {
+            return;
+        }
 
-    std::vector<uint8_t> data(static_cast<size_t>(size));
-    fstFile.read(reinterpret_cast<char*>(data.data()), size);
-    if (!fstFile) {
-        return;
+        data.resize(static_cast<size_t>(size));
+        fstFile.read(reinterpret_cast<char*>(data.data()), size);
+        if (!fstFile) {
+            return;
+        }
     }
 
     const uint32_t entryCount = BigEndian::Read32(&data[8]);
@@ -696,6 +768,21 @@ static void ScanDirectory(const fs::path& root, const std::string& virtualPrefix
     };
 
     WalkDirectory(root, recursive, /*announceErrors=*/true, registerEntry);
+}
+
+// The image's files/ tree, as ScanDirectory registers an extracted one.
+static void RegisterImageFiles(const fs::path& imagePath) {
+    constexpr std::string_view kFiles = "files/";
+    for (const DiscImage::DiscFile& file : g_image->Files()) {
+        if (file.path.compare(0, kFiles.size(), kFiles) != 0) {
+            continue;
+        }
+        const std::string relative = file.path.substr(kFiles.size());
+        fs::path hostPath = imagePath / RuntimeConfigFile::PathFromUtf8(file.path);
+        hostPath.make_preferred();
+        g_imageFiles[hostPath.native()] = &file;
+        RegisterFileEntry("/" + relative, hostPath, file.size);
+    }
 }
 
 // Riivolution <folder> without a disc path: replace disc files that share a
@@ -998,21 +1085,30 @@ extern "C" void DVDInit_HLE()
     // The disc ID (game code, maker, disc number, revision, ...) from the extracted boot.bin: games compare it with
     // their own copy (Brawl's gfErrorCheck shows "Please insert the ... Game Disc." on any difference).
     uint32_t diskHeader = 0x80000000;
-    if (std::ifstream boot(rootPath / "sys" / "boot.bin", std::ios::binary); boot) {
-        char id[0x20] = {};
-        if (boot.read(id, sizeof(id))) {
-            // Brawl revision 2 differs from revision 1 only in this byte and the matching operand of main.dol's
-            // revision check (0x8001BC9F). This build runs revision 1's main.dol, so it gets revision 1's disc ID:
-            // its RAM is then the same as on a revision 1 disc.
-            if (std::memcmp(id, "RSBE01", 6) == 0 && id[7] == 2) id[7] = 1;
-            for (uint32_t i = 0; i < sizeof(id); ++i) Memory::Write8(diskHeader + i, static_cast<uint8_t>(id[i]));
-        }
+    uint8_t id[0x20] = {};
+    bool haveId = false;
+    if (g_image) {
+        const DiscImage::DiscFile* boot = g_image->Find("sys/boot.bin");
+        haveId = boot && g_image->Read(*boot, 0, sizeof(id), id);
+    } else if (std::ifstream boot(rootPath / "sys" / "boot.bin", std::ios::binary); boot) {
+        haveId = static_cast<bool>(boot.read(reinterpret_cast<char*>(id), sizeof(id)));
+    }
+    if (haveId) {
+        // Brawl revision 2 differs from revision 1 only in this byte and the matching operand of main.dol's
+        // revision check (0x8001BC9F). This build runs revision 1's main.dol, so it gets revision 1's disc ID:
+        // its RAM is then the same as on a revision 1 disc.
+        if (std::memcmp(id, "RSBE01", 6) == 0 && id[7] == 2) id[7] = 1;
+        for (uint32_t i = 0; i < sizeof(id); ++i) Memory::Write8(diskHeader + i, id[i]);
     }
     Memory::Write32(diskHeader + 0x00, CurrentDiscGameCode());
     
     // Map "<dvd_root>/files" -> "/". The disc's sys files are not in its file system, so not in the FST either:
     // the FST stays the disc's own, at the console's address (BuildAndPublishRuntimeFst).
-    ScanDirectory(rootPath / "files", "/");
+    if (g_image) {
+        RegisterImageFiles(rootPath);
+    } else {
+        ScanDirectory(rootPath / "files", "/");
+    }
 
     const auto& overlays = RuntimeRiivolution::Overlays();
     // RegisterFileEntry lets the last registration win, so apply the roots in

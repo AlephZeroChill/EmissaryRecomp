@@ -71,6 +71,24 @@ The runtime's Riivolution patch handling is a port of Dolphin's
 (both marked `SPDX-License-Identifier: GPL-2.0-or-later`).
 Source: <https://github.com/dolphin-emu/dolphin>
 
+### Dolphin Emulator WIA/RVZ reading - GPL-2.0-or-later
+
+Copyright (c) 2020 Dolphin Emulator Project.
+The runtime reads WIA and RVZ disc images as Dolphin's `Source/Core/DiscIO/WIABlob.cpp`,
+`WIACompression.cpp` and `LaggedFibonacciGenerator.cpp` do (format description in Dolphin's
+`docs/WiaAndRvz.md`), reduced to the decrypted game partition, in `runtime/src/disc/wia_reader.cpp`
+(marked `SPDX-License-Identifier: GPL-2.0-or-later`).
+Source: <https://github.com/dolphin-emu/dolphin>
+
+### zstd decoder 1.5.8 - BSD-3-Clause
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+RVZ images are decompressed with zstd's single-file decoder, vendored in `runtime/third_party/zstd`:
+`zstddeclib.c` generated from zstd 1.5.8's `lib/` with upstream's
+`build/single_file_libs/create_single_file_decoder.sh`, plus `zstd.h` and `zstd_errors.h`; license text at
+`runtime/third_party/zstd/LICENSE`.
+Source: <https://github.com/facebook/zstd>
+
 ### pugixml - MIT
 
 Copyright (c) 2006-2025 Arseny Kapoulkine.
@@ -175,6 +193,8 @@ trees themselves (fetched by `Launcher/Prepare-Dependencies.ps1`) so end-user bu
 
   > Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org).
   > All rights reserved.
+
+- **zstd** is offered under the BSD-3-Clause license or GPL-2.0. **This project elects BSD-3-Clause.**
 
 ## Windows development toolkit
 

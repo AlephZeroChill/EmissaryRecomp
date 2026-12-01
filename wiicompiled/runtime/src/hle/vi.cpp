@@ -10,6 +10,7 @@
 #include "det_clock.h"
 #include "hle_stubs.h"
 #include "runtime_config.h"
+#include "dvd_root.h"
 #include "memory.h"
 #include "abi_bridge.h"
 #include "guest_interrupt_context.h"
@@ -1043,8 +1044,13 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace, bool atDisplayCo
         // SPM bring-up: with drawdump.txt present, report any guest write into the DOL's
         // read-only sections (.rodata/.sdata2) once the game has been running a while.
         if (s_presentedXfbFrames.load(std::memory_order_relaxed) == 3000u && std::ifstream("drawdump.txt").good()) {
-            std::ifstream dol(RuntimeConfigFile::ResolvedDvdRoot() / "sys" / "main.dol", std::ios::binary);
-            std::vector<uint8_t> d((std::istreambuf_iterator<char>(dol)), {});
+            std::vector<uint8_t> d;
+            if (const auto root = RuntimeConfigFile::ResolvedDvdRoot(); DvdRoot::IsImage(root)) {
+                DvdRoot::ReadImageFile(root, "sys/main.dol", d);
+            } else {
+                std::ifstream dol(root / "sys" / "main.dol", std::ios::binary);
+                d.assign(std::istreambuf_iterator<char>(dol), {});
+            }
             auto be = [&](size_t o) { return (uint32_t(d[o]) << 24) | (uint32_t(d[o + 1]) << 16) | (uint32_t(d[o + 2]) << 8) | d[o + 3]; };
             for (int sec = 7; d.size() > 0xE4 && sec < 18; ++sec) {
                 const uint32_t off = be(sec * 4), addr = be(0x48 + sec * 4), size = be(0x90 + sec * 4);

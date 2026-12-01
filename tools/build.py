@@ -67,6 +67,10 @@ def main():
     parser.add_argument('--game', type=Path, default=ROOT / 'Disc/DATA',  # where the launchers extract too
                         help='extracted disc: built from, and played')
     parser.add_argument('--extract', type=Path, help='disc image to extract to --game, instead of building')
+    parser.add_argument('--disc', type=Path,
+                        help='disc image (.iso, .ciso, .wbfs) to build from and play instead of --game: only the code '
+                             'the build translates is extracted (into the build directory); the game reads the rest '
+                             'from the image, which has to stay where it is')
     parser.add_argument('--build-dir', type=Path, default=ROOT / 'build')
     parser.add_argument('--cmake', required=True)
     parser.add_argument('--jobs', type=int, default=4)
@@ -112,6 +116,8 @@ def main():
     if args.release_version and not re.fullmatch(r'v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?', args.release_version):
         parser.error('--release-version must look like v1.2.3 or v1.2.3-rc.1')
     game, build = args.game.resolve(), args.build_dir.resolve()
+    if args.disc and not args.extract:
+        args.disc = args.disc.resolve(strict=True)
     if build == ROOT or ROOT.is_relative_to(build):
         parser.error('build directory must not contain the source checkout')
     build.mkdir(parents=True, exist_ok=True)
@@ -146,6 +152,37 @@ def brawl_online_args(args):
         if not (core / 'core/standalone/CMakeLists.txt').is_file():
             raise RuntimeError(f'--brawl-online={choice}: not a brawlonline.net checkout (no core/standalone)')
     return [f'-DBRAWL_ONLINE_ROOT={core.as_posix()}', f'-DBRAWL_ONLINE_APP_VERSION={app_version}']
+
+
+# What the build reads from the disc (and tools/ci/game_code.py packs): the executable and the code modules.
+CODE_FILES = ('sys/main.dol', 'files/module/')
+
+
+def extract_code(image, dotnet, work, build):
+    """The disc's code (CODE_FILES) from an image, into <build>/disc; extracted again when the image changes."""
+    with image.open('rb') as stream:
+        magic = stream.read(4)
+    compressed = {b'RVZ\x01': 'RVZ', b'WIA\x01': 'WIA', b'\x01\xc0\x0b\xb1': 'GCZ'}.get(magic)
+    if compressed:
+        raise RuntimeError(
+            f'{image} is in the {compressed} format. The build reads the game\'s code from .iso, .ciso and .wbfs images: '
+            f'convert this one to ISO (Dolphin: right-click the game, Convert File), or build from an extracted disc '
+            f'with -DGAME=<folder>. The built game plays {compressed} images too: point [paths] dvd_root in its '
+            f'UserData/Config.toml at this one afterwards.')
+    inputs, stamp = build / 'disc', build / 'disc.json'
+    status = image.stat()
+    identity = json.dumps([str(image), status.st_size, status.st_mtime_ns])
+    if stamp.exists() and stamp.read_text() == identity and (inputs / 'sys/main.dol').is_file():
+        return inputs
+    stamp.unlink(missing_ok=True)
+    partial = build / 'disc.partial'
+    for folder in (inputs, partial):
+        if folder.exists():
+            shutil.rmtree(folder)
+    run(dotnet, work / 'tools/disc-extract/bin/Release/net8.0/DiscExtract.dll', image, partial, '--only', *CODE_FILES)
+    partial.rename(inputs)
+    stamp.write_text(identity)
+    return inputs
 
 
 def build_game(args, game, build):
@@ -201,8 +238,10 @@ def build_game(args, game, build):
     source_stamp.write_text(json.dumps(current, sort_keys=True))
     fingerprint = translation_fingerprint(current)
     wc = work / 'wiicompiled'
-    tool = 'tools/disc-extract/DiscExtract' if args.extract else 'wiicompiled/translator/src/Translator.Cli/Translator.Cli'
-    run(dotnet, 'build', work / f'{tool}.csproj', '-c', 'Release', '--nologo', '--disable-build-servers')
+    tools = (['tools/disc-extract/DiscExtract'] if args.extract or args.disc else []) + \
+        ([] if args.extract else ['wiicompiled/translator/src/Translator.Cli/Translator.Cli'])
+    for tool in tools:
+        run(dotnet, 'build', work / f'{tool}.csproj', '-c', 'Release', '--nologo', '--disable-build-servers')
     if args.extract:
         if game.exists():
             raise RuntimeError(f'{game} already exists; delete it to extract again')
@@ -211,6 +250,9 @@ def build_game(args, game, build):
         partial.rename(game)
         print(f'Extracted: {game}', flush=True)
         return
+    play = game  # what the built game reads: the extracted disc, or the image the code came from
+    if args.disc:
+        play, game = args.disc, extract_code(args.disc, dotnet, work, build)
     translator = wc / 'translator/src/Translator.Cli/bin/Release/net8.0/Translator.Cli.dll'
     dol = game / 'sys/main.dol'
     if not dol.is_file():
@@ -285,12 +327,12 @@ def build_game(args, game, build):
     config = build / 'native/UserData/Config.toml'
     config.parent.mkdir(exist_ok=True)
     text = config.read_text() if config.exists() else ''
-    setting = f'dvd_root = {json.dumps(str(game))}'  # the build owns this one setting: -DGAME changes it
+    setting = f'dvd_root = {json.dumps(str(play))}'  # the build owns this one setting: -DGAME or -DDISC changes it
     text, found = re.subn(r'(?m)^dvd_root\s*=.*$', lambda _: setting, text)
     if not found:
         text, found = re.subn(r'(?m)^\[paths\]\s*$', lambda _: f'[paths]\n{setting}', text, count=1)
     config.write_text(text if found else f'{text}\n[paths]\n{setting}\n')
-    print(f'Built: {build / "native/WiiCompiled"}, playing {game}', flush=True)
+    print(f'Built: {build / "native/WiiCompiled"}, playing {play}', flush=True)
 
 
 if __name__ == '__main__':

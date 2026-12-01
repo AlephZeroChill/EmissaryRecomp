@@ -4,7 +4,9 @@ using System.Security.Cryptography;
 namespace BrawlRecompiled;
 
 // A Wii disc image (.iso, .ciso or .wbfs): decodes the container, decrypts the data partition and extracts it
-// to the Dolphin layout the game reads (sys/ and files/). Port of tools/extract_wbfs.py.
+// to the Dolphin layout the game reads (sys/ and files/). Port of tools/extract_wbfs.py. The game reads these images
+// (and .rvz, .wia, .gcz) itself; extraction is what the launcher falls back on when it can't, and how the build gets
+// the game's code (tools/disc-extract).
 sealed class WiiDisc : IDisposable
 {
     // Retail Wii common key (index 0), as in tools/extract_wbfs.py.
@@ -21,6 +23,7 @@ sealed class WiiDisc : IDisposable
     public int Revision { get; }
     public string Title { get; }
     public int Holes => disc.Holes;
+    public string Format => disc switch { Wbfs => "wbfs", Ciso => "ciso", _ => "iso" };
 
     public static WiiDisc Open(string path) => new(path);
 
@@ -65,17 +68,21 @@ sealed class WiiDisc : IDisposable
     public const int GameRevision = 1;
 
     // "" when this is the disc the game runs, else why not.
-    public string Problem()
+    public string Problem() => ProblemOf(GameId, Revision, Title);
+
+    public static string ProblemOf(string gameId, int revision, string title)
     {
-        if (GameId != Game)
-            return $"That is {GameId} ({Title}), not Super Smash Bros. Brawl for the USA (RSBE01). Only that disc works.";
-        if (Revision != GameRevision)
-            return $"That is Super Smash Bros. Brawl USA revision {Revision}; only revision {GameRevision} works.";
+        if (gameId != Game)
+            return $"That is {gameId} ({title}), not Super Smash Bros. Brawl for the USA (RSBE01). Only that disc works.";
+        if (revision != GameRevision)
+            return $"That is Super Smash Bros. Brawl USA revision {revision}; only revision {GameRevision} works.";
         return "";
     }
 
-    // Writes sys/ and files/ under outDir. Returns the number of files written.
-    public int Extract(string outDir, Action<int, int, string>? progress = null, CancellationToken cancel = default)
+    // Writes sys/ and files/ under outDir (only the files `include` accepts, by their path with '/' separators, when
+    // given). Returns the number of files written.
+    public int Extract(string outDir, Action<int, int, string>? progress = null, CancellationToken cancel = default,
+                       Func<string, bool>? include = null)
     {
         var boot = ReadData(0, 0x440);
         long dolOff = (long)U32(boot, 0x420) << 2, fstOff = (long)U32(boot, 0x424) << 2, fstSize = (long)U32(boot, 0x428) << 2;
@@ -118,10 +125,12 @@ sealed class WiiDisc : IDisposable
         }
         Walk(1, entries, "files", 0);
 
-        int total = files.Count + 5, done = 0;
+        if (include != null) files.RemoveAll(f => !include(f.path.Replace('\\', '/')));
+        int total = files.Count + (include == null ? 5 : new[] { "boot.bin", "bi2.bin", "apploader.img", "main.dol", "fst.bin" }.Count(n => include("sys/" + n))), done = 0;
         void Put(string rel, long off, long size)
         {
             cancel.ThrowIfCancellationRequested();
+            if (include != null && !include(rel.Replace('\\', '/'))) return;
             progress?.Invoke(done, total, rel);
             var root = Path.GetFullPath(outDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             var path = Path.GetFullPath(Path.Combine(outDir, rel));
