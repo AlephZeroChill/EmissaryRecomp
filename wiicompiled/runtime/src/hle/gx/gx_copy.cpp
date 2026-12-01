@@ -289,14 +289,13 @@ void PresentFrame(bool atDisplayCopy) {
 bool GX_HLE_PresentsAtFrameEnd() { return EarlyPresentOn(); }
 
 void GX_HLE_NoteDrawSyncToken(uint32_t bpWord) {
-    if ((bpWord >> 24) == kBpPeTokenInt && (bpWord & 0xFFFFu) == kFrameEndToken && !t_gxDrawWorker &&
-        EarlyPresentOn()) {
+    if ((bpWord >> 24) == kBpPeTokenInt && (bpWord & 0xFFFFu) == kFrameEndToken && EarlyPresentOn()) {
         s_frameEndTokenSeen = true;
     }
 }
 
 void GX_HLE_FrameEndFlush() {
-    if (t_gxDrawWorker || !s_frameEndTokenSeen) return;
+    if (!s_frameEndTokenSeen) return;
     s_frameEndTokenSeen = false;
     if (!s_copyAwaitsFrameEnd) return;
     s_copyAwaitsFrameEnd = false;

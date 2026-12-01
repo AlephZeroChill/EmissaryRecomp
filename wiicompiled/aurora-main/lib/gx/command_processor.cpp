@@ -1869,46 +1869,6 @@ extern "C" void GXApplyBPReg(u8 reg, u32 value) {
   apply_bp_word(word);
 }
 
-// A display list of BP and CP register writes and NOP padding only (big-endian; the native nw4r g3d path's material
-// lists: TEV, pixel, TEV colour, indirect matrix; a shape's vertex formats), each write applied exactly as process()
-// applies it (handle_bp, handle_cp), without process()'s renderer lock and per-command dispatch, as the runtime applies
-// the guest FIFO's BP writes (GXApplyBPReg): state writes of the decoded GX state only (the caller's lists hold no
-// copy or clear trigger). GXCallStateDisplayList calls it after GXCallDisplayList's prelude (the FIFO drained first, so
-// the order stays the same).
-void apply_state_display_list(const u8* data, u32 size) {
-  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
-    note_decode_off_gx_thread("state display list");
-  }
-  ProcessTimer timer;
-  struct ReplayScope {  // as process_display_list (handle_bp reads it)
-    bool prev = g_replayingDisplayList;
-    ReplayScope() { g_replayingDisplayList = true; }
-    ~ReplayScope() { g_replayingDisplayList = prev; }
-  } replayScope;
-  u32 pos = 0;
-  while (pos < size) {
-    const u8 cmd = data[pos++];
-    const u8 opcode = cmd & CP_OPCODE_MASK;
-    if (opcode == CP_CMD_NOP) continue;
-    if (opcode == CP_CMD_LOAD_CP_REG) {
-      CHECK(pos + 5 <= size, "CP reg read overrun");
-      const u8 addr = data[pos++];
-      const u32 value = read_u32(data + pos, true);
-      pos += 4;
-      const bool wasDirty = g_gxState.stateDirty;
-      handle_cp(addr, value, true);
-      if (MergeSuspectsOn()) note_write(1, addr, value, wasDirty);
-      continue;
-    }
-    CHECK(opcode == CP_CMD_LOAD_BP_REG && pos + 4 <= size, "state display list: command 0x{:02X}", cmd);
-    const u32 value = read_u32(data + pos, true);
-    pos += 4;
-    const bool wasDirty = g_gxState.stateDirty;
-    handle_bp(value, true);
-    if (MergeSuspectsOn()) note_write(0, value >> 24, value & 0xFFFFFF, wasDirty);
-  }
-}
-
 static bool cacheable_cp_register(u8 addr) {
   return addr == 0x30 || addr == 0x40 || addr == 0x50 || addr == 0x60 || (addr >= 0x70 && addr <= 0x97);
 }
@@ -3964,7 +3924,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Compiled draw lists, for the native nw4r g3d path (runtime hle/g3d_native.cpp, through GXCallDisplayListCompiled):
+// Compiled draw lists, for guest display lists (CP_CMD_CALL_DL):
 // a model shape's primitive display list holds draw commands and, for a skinned (envelope) shape, groups of indexed XF
 // loads (its matrix palette) between them. process() handles each command by itself (handle_draw: vertex size,
 // zfreeze capture, merge test, a vertex push and an index push). Compiled, the list is runs: a group of loads, then
@@ -3975,8 +3935,8 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
 // found newest first, solved at once); the counters as process() makes them. A run that does not fit the staging
 // batch, or would take the draw command it joins past 65536 vertices, goes draw by draw (submit_compiled_strip), as
 // process() splits it. Anything it does not reproduce exactly (diagnostics, interpolation, CULL_ALL, lines or points,
-// more than one vertex format, other commands) is left to process(). Entries are keyed by list address and checked
-// against the caller's digest; clear_compiled_draw_lists drops them all (the runtime calls it on a scene change).
+// more than one vertex format, other commands) is left to process(). Entries are keyed by list address and validated
+// against guest write generations; clear_compiled_draw_lists drops them all (the runtime calls it on a scene change).
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 struct CompiledStrip {
@@ -3997,7 +3957,6 @@ struct CompiledRun {
   u32 firstIndexCount = 0, firstIndexEntries = 0;
 };
 struct CompiledDrawList {
-  u64 digest = 0;
   u64 fineGen = aurora::kGuestWriteUntracked;
   u64 vtxLayoutHash = 0;
   u32 size = 0;
@@ -4073,9 +4032,8 @@ static u64 vtx_layout_hash(GXVtxFmt fmt) noexcept {
   return h;
 }
 
-static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64 digest, u64 fineGen) {
+static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64 fineGen) {
   c = CompiledDrawList{};
-  c.digest = digest;
   c.fineGen = fineGen;
   c.size = size;
   c.runs.emplace_back();
@@ -4410,35 +4368,12 @@ static bool submit_compiled_draw_list_guest(std::unique_lock<std::recursive_mute
   if (c.fineGen == fineGen && c.size == size) {
     if (c.hasNonDrawCmd) return false;
     if (!c.ok || c.vtxLayoutHash != vtx_layout_hash(c.fmt)) {
-      compile_draw_list(c, data, size, 0, fineGen);
+      compile_draw_list(c, data, size, fineGen);
     }
   } else {
-    compile_draw_list(c, data, size, 0, fineGen);
+    compile_draw_list(c, data, size, fineGen);
   }
   if (!c.ok || c.completeStrips == 0 || (c.hasQuad4 && g_spmProjWiden != 1.f)) return false;
-  execute_compiled_draw_list(gpuLock, c);
-  return true;
-}
-
-bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* key) {
-  if (compiled_draw_lists_disabled()) return false;
-  if (const u32 clears = s_compiledListClears.load(std::memory_order_relaxed); clears != s_compiledListClearsSeen) {
-    s_compiledLists.clear();
-    s_compiledListClearsSeen = clears;
-  }
-  auto& c = s_compiledLists[key != nullptr ? key : data];
-  // The format's current vertex size: calculate_last_vtx_size's cached one when it holds this format (every vertex
-  // descriptor or format write drops that cache, clearVtxSizeCache), else the 21-attribute sum.
-  const auto currentVtxSize = [](GXVtxFmt fmt) {
-    return g_gxState.lastVtxFmt == fmt ? u32{g_gxState.lastVtxSize} : vtx_size_pure(fmt);
-  };
-  if (c.digest != digest || c.size != size || (c.ok && c.vtxSize != currentVtxSize(c.fmt)))
-    compile_draw_list(c, data, size, digest, aurora::kGuestWriteUntracked);
-  if (!c.ok || c.completeStrips == 0 || (c.hasQuad4 && g_spmProjWiden != 1.f)) return false;
-
-  ProcessTimer timer;
-  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);  // as process()
-  acquire_gpu_lock_timed(gpuLock);
   execute_compiled_draw_list(gpuLock, c);
   return true;
 }

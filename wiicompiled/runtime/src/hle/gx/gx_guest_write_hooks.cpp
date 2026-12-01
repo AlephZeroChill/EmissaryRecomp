@@ -108,3 +108,24 @@ void InstallAuroraHooks() {
 }
 
 } // namespace GxGuestWrite
+
+bool EfbCopyPagesTouched(uint32_t addr, uint32_t size);
+void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size);
+
+// Single entry point for DMA-class and data-cache host writes into guest RAM (DVD, SDIO, OS cache,
+// locked-cache DMA). Retires overlapping GPU-only EFB copy destinations, bumps write-generation
+// counters for tracked pages (textures and compiled guest display lists), and marks dirty pages for
+// rollback snapshots.
+extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
+    if (size == 0) {
+        return;
+    }
+    if (EfbCopyPagesTouched(addr, size)) {
+        InvalidateEfbCopyDestinationsForRange(addr, size);
+    }
+    if (GxGuestWrite::AnyTracked(addr, size)) {
+        GxGuestWrite::NotifyWrite(addr, size);
+    } else {
+        BrawlDirtyMemory::Mark(addr, size);
+    }
+}
