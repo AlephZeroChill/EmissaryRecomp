@@ -29,6 +29,11 @@
 extern "C" void func_801DD964(CpuContext* ctx);  // Link(module, bss, fixed), translated
 extern "C" void func_801DD6A4(CpuContext* ctx);  // Relocate(imported-from or null for main, importer), translated
 extern "C" uint32_t g_dvdFstReservedBase;         // system_bridge.cpp
+// The embedded data the loader copies into guest memory at boot (generated data_sections_init_blobs.S, read-only):
+// the resident modules' pre-linked images as one DOL text section from the lowest of them, and every other module's
+// in the synthetic REL at kHomeBase (projects/brawl/tools/build_modules.py).
+extern "C" const uint8_t kData_text2[];
+extern "C" const uint8_t kData_brawl_modules[];
 
 namespace {
 
@@ -51,7 +56,21 @@ constexpr uint32_t kModuleListHead = 0x800030C8u;  // __OSModuleInfoList.head
 constexpr uint32_t kModuleListTail = 0x800030CCu;
 
 std::mutex g_modulesMutex;
-std::vector<uint8_t> g_pristine[sizeof(kModules) / sizeof(kModules[0])];  // each pre-linked image, from boot
+constexpr uint32_t kHomeBase = 0x94000000u;  // build_modules.py HOME_BASE: where kData_brawl_modules loads
+
+// A module's pre-linked image as it was at boot: the embedded data's own bytes where guest memory held exactly
+// those (no second copy of 15 MiB), else a copy of guest memory.
+struct PristineImage {
+    const uint8_t* bytes = nullptr;
+    size_t length = 0;
+    std::vector<uint8_t> copy;
+
+    const uint8_t* data() const { return bytes; }
+    size_t size() const { return length; }
+    bool empty() const { return length == 0; }
+    uint8_t operator[](size_t at) const { return bytes[at]; }
+};
+PristineImage g_pristine[sizeof(kModules) / sizeof(kModules[0])];  // each pre-linked image, from boot
 
 uint32_t Crc32(uint32_t address, uint32_t size) {
     static uint32_t table[256];
@@ -82,7 +101,7 @@ const BrawlModule* FindModule(uint32_t id, size_t* index) {
 // The executable sections of a module's pre-linked image: (offset from the image, size).
 std::vector<std::pair<uint32_t, uint32_t>> HomeCodeSections(size_t index) {
     const BrawlModule& m = kModules[index];
-    const std::vector<uint8_t>& image = g_pristine[index];
+    const PristineImage& image = g_pristine[index];
     auto read32 = [&](uint32_t at) {
         return at + 4 <= image.size() ? (uint32_t{image[at]} << 24 | uint32_t{image[at + 1]} << 16 |
                                          uint32_t{image[at + 2]} << 8 | image[at + 3])
@@ -308,10 +327,27 @@ void BrawlModulesSnapshotImages() {
         homesEnd = std::max(homesEnd, code->address + 16u);
     if (homesEnd > g_dvdFstReservedBase)
         throw std::runtime_error("the Brawl module homes run into the FST reservation: Memory::kMem2Size is too small");
+    uint32_t residentBase = 0xFFFFFFFFu;  // where kData_text2 loads: the lowest resident image
+    for (const BrawlModule& m : kModules)
+        if (m.resident) residentBase = std::min(residentBase, m.image);
+    size_t copied = 0;
     for (size_t i = 0; i < sizeof(kModules) / sizeof(kModules[0]); ++i) {
-        const auto* image = static_cast<const uint8_t*>(Memory::GetPointer(kModules[i].image, kModules[i].fixSize));
-        g_pristine[i].assign(image, image + kModules[i].fixSize);
+        const BrawlModule& m = kModules[i];
+        const auto* image = static_cast<const uint8_t*>(Memory::GetPointer(m.image, m.fixSize));
+        const uint8_t* embedded = m.resident ? kData_text2 + (m.image - residentBase)
+                                  : m.image >= kHomeBase ? kData_brawl_modules + (m.image - kHomeBase) : nullptr;
+        PristineImage& pristine = g_pristine[i];
+        pristine.copy = {};
+        if (embedded != nullptr && std::memcmp(embedded, image, m.fixSize) == 0) {
+            pristine.bytes = embedded;
+        } else {
+            pristine.copy.assign(image, image + m.fixSize);
+            pristine.bytes = pristine.copy.data();
+            ++copied;
+        }
+        pristine.length = m.fixSize;
     }
+    if (copied != 0) RT_LOGF(RT_TAG_OS, "REL modules: %zu pristine images differ from the embedded data, copied\n", copied);
 }
 
 // After the code handler's boot pass (Gecko::Install): what it wrote into the resident modules' pre-linked images,

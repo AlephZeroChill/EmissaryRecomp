@@ -457,14 +457,17 @@ int LeanAliasViews(uint64_t offset, uint64_t objectOffset, uint64_t length, Lean
     return n;
 }
 
-void BackLeanWindow(uint64_t offset, uint64_t size) {
+// Returns whether every chunk of the range was backed by this call: memory no one has written, which reads zero.
+bool BackLeanWindow(uint64_t offset, uint64_t size) {
     constexpr uint32_t kShift = MemoryInline::kLeanChunkShift;  // backing granularity: 64 KiB
     uint8_t* const backed = g_leanChunkBacked;
     const uint64_t end = (offset + size + (uint64_t{1} << kShift) - 1) >> kShift;
+    bool allNew = true;
     for (uint64_t first = offset >> kShift; first < end;) {
         uint64_t last = first;
         while (last < end && !backed[last]) ++last;
         if (last == first) {
+            allNew = false;
             ++first;
             continue;
         }
@@ -490,6 +493,7 @@ void BackLeanWindow(uint64_t offset, uint64_t size) {
         StoreViewProtectNew(first << kShift, bytes);
         first = last;
     }
+    return allNew;
 }
 #endif
 
@@ -692,9 +696,15 @@ void MapLeanBanks(const std::vector<LeanBankCopies>& banks, uint8_t* window) {
     constexpr uint64_t kChunk = uint64_t{1} << kShift;
     const auto backPrivately = [&](const LeanBankCopies& bank) {
         for (const uint64_t offset : bank.offsets) {
-            BackLeanWindow(offset, bank.size);
+            // Newly backed memory is the system's zero pages. Clearing it would make every page of the bank the
+            // process's own for good, the ones the game never writes included (the 12 MiB of MEM2 that are IOS's,
+            // the end of the module homes). Horizon's backing is its heap's pages, which hold what was there.
+            bool zero = BackLeanWindow(offset, bank.size);
+#if defined(__SWITCH__)
+            zero = false;
+#endif
             BackLeanWindow(MemoryInline::kLeanDirtyOffset + (offset >> 6), ((bank.size - 1) >> 6) + 2);
-            std::memset(window + offset, 0, bank.size);
+            if (!zero) std::memset(window + offset, 0, bank.size);
         }
     };
     const auto unbacked = [&](uint64_t offset, uint64_t size) {

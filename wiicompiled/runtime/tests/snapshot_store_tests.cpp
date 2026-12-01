@@ -1,5 +1,6 @@
 #include "brawl_snapshot_store.h"
 #include "brawl_write_watch.h"
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 #include <random>
@@ -32,6 +33,53 @@ static void TestOnlyLaterWritesNeedRestoring() {
 }
 
 // One block in `density` is written per step; sparse writes leave most blocks' newest copy in the base image.
+// The base image holds a page of one value as that value (the game's 0xCC fill, zeroes): restores read such a page's
+// blocks, evictions write into it, and a write of the same value leaves it as it is.
+static void TestUniformBasePages() {
+    constexpr size_t kPage = 4096, kBlock = SnapshotStore::BlockSize;
+    SnapshotStore store;
+    std::vector<uint8_t> live(6 * kPage + 100);
+    std::fill(live.begin() + kPage, live.begin() + 2 * kPage, uint8_t{0xCC});
+    for (size_t i = 2 * kPage; i < 3 * kPage; ++i) live[i] = static_cast<uint8_t>(i * 7);
+    std::fill(live.begin() + 3 * kPage, live.begin() + 5 * kPage, uint8_t{0xCC});
+    live[4 * kPage + 1000] = 1;
+    const auto read = [&](size_t at, uint8_t* out, size_t size) { std::memcpy(out, live.data() + at, size); };
+    const auto write = [&](size_t at, const uint8_t* in, size_t size) { std::memcpy(live.data() + at, in, size); };
+    store.Save(0, live.size(), read);
+    assert(store.Materialize(0) == live);
+    // Pages 0, 1, 3 and 5 are one value each; 2, 4 and the last, partial one are held as bytes.
+    {
+        SnapshotStore other;
+        std::vector<uint8_t> mixed(live.size());
+        for (size_t i = 0; i < mixed.size(); ++i) mixed[i] = static_cast<uint8_t>(i * 13 + i / 251);
+        other.Save(0, mixed.size(), [&](size_t at, uint8_t* out, size_t size) { std::memcpy(out, mixed.data() + at, size); });
+        assert(store.ResidentBytes() + 4 * kPage == other.ResidentBytes());
+    }
+    std::vector<std::pair<int, std::vector<uint8_t>>> history{{0, live}};
+    const uint32_t inZero = 3, inFill = uint32_t(kPage / kBlock) + 5, inFillLater = uint32_t(3 * kPage / kBlock) + 9;
+    for (int frame = 1; frame <= 40; ++frame) {
+        std::vector<uint32_t> dirty{inZero, inFill};
+        live[inZero * kBlock] = 0;                                         // rewritten with the page's value
+        live[inFill * kBlock + 2] = frame < 20 ? 0xCC : uint8_t(frame);    // the same value, later another
+        if (frame >= 30) {
+            dirty.push_back(inFillLater);
+            live[inFillLater * kBlock + 63] = uint8_t(frame);
+        }
+        store.Save(frame, live.size(), read, &dirty, frame - 1);
+        history.emplace_back(frame, live);
+        assert(store.Materialize(frame) == live);
+        if (history.size() > SnapshotStore::Capacity) history.erase(history.begin());
+    }
+    // Back to the oldest retained frame: page 3's block was first written after it, so its bytes come from the base,
+    // where that page is still one value; page 1's come from the base's bytes (evicted writes) or the deltas.
+    live[inFillLater * kBlock] ^= 0x55;
+    const auto oldest = history.front();
+    assert(oldest.first < 30);
+    store.Restore(oldest.first, 40, {inFillLater}, read, write);
+    assert(live == oldest.second);
+    assert(store.Materialize(oldest.first) == live);
+}
+
 static void TestHistoryAgainstFullImages(unsigned density, uint32_t seed) {
     SnapshotStore store;
     std::mt19937 random(seed);
@@ -227,6 +275,7 @@ int main() {
     TestBatchCallbacksAndFailures();
     TestEvictedSourcesAndSlotReuse();
     TestOnlyLaterWritesNeedRestoring();
+    TestUniformBasePages();
     TestHistoryAgainstFullImages(9, 0x70a11bac);
     TestHistoryAgainstFullImages(61, 0x5ca77e2);
     TestConsumedMarksAcrossSnapshotBoundaries();

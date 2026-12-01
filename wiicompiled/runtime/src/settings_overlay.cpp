@@ -1433,7 +1433,7 @@ public:
         widthPx = std::min(widthPx, m_w);
         // A new copy when the size changes by more than an eighth (a few window resizes while the card shows; the
         // ones before stay with the GPU, so at most a few).
-        if (!m_sized || (std::abs(widthPx - m_sizedW) * 8 > m_sizedW && m_copies < 6)) {
+        if ((!m_sized || (std::abs(widthPx - m_sizedW) * 8 > m_sizedW && m_copies < 6)) && Pixels()) {
             const int h = std::max(1, static_cast<int>(std::lround(static_cast<double>(m_h) * widthPx / m_w)));
             const std::vector<uint8_t> rgba = Resample(m_rgba, m_w, m_h, widthPx, h);
             m_sized = aurora_imgui_add_texture(widthPx, h, rgba.data());
@@ -1448,7 +1448,7 @@ public:
     // Its shape in white, blurred, on a margin of `kGlowPad` of its width each side: a glow behind it.
     ImTextureID Glow() {
         if (!Load()) return ImTextureID{};
-        if (!m_glow) {
+        if (!m_glow && Pixels()) {
             const int w = std::max(8, m_w / 12), h = std::max(8, static_cast<int>(std::lround(double(m_h) * w / m_w)));
             const int pad = static_cast<int>(std::lround(w * kGlowPad));
             const std::vector<uint8_t> small = Resample(m_rgba, m_w, m_h, w, h);
@@ -1479,22 +1479,43 @@ public:
     }
     static constexpr float kGlowPad = 0.08f;
 
+    // Frees the full-size pixels (megabytes), which only At and Glow use, when they make a texture: called at the end
+    // of each frame's drawing. They are read from the file again when a new copy is needed.
+    void Release() { std::vector<uint8_t>().swap(m_rgba); }
+
 private:
+    // The file can be read (asked once; its size stays known after Release).
     bool Load() {
-        if (m_tried) return !m_rgba.empty();
-        m_tried = true;
+        if (!m_tried) {
+            m_tried = true;
+            m_ok = Pixels();
+        }
+        return m_ok;
+    }
+
+    // The full-size pixels in m_rgba, read from the file unless they are there already. A file that stops being
+    // readable is not asked for again.
+    bool Pixels() {
+        if (!m_rgba.empty()) return true;
+        if (m_lost) return false;
         // Beside the program (beside Emissary.app on macOS, where SDL's base path is the bundle's Resources).
         const auto base = RuntimeConfigFile::ExecutableDirectory();
         const std::string path =
             RuntimeConfigFile::PathToUtf8((base ? *base : std::filesystem::path{}) / "Sys" / "Resources" / m_file);
         uint32_t w = 0, h = 0;
         if (uint8_t* rgba = aurora_load_png_rgba(path.c_str(), &w, &h)) {
-            m_rgba.assign(rgba, rgba + size_t(w) * h * 4);
+            // A file changed under the program keeps its first size, or is not used.
+            if (!m_ok || (static_cast<int>(w) == m_w && static_cast<int>(h) == m_h)) {
+                m_rgba.assign(rgba, rgba + size_t(w) * h * 4);
+                if (!m_ok) {
+                    m_w = static_cast<int>(w);
+                    m_h = static_cast<int>(h);
+                }
+            }
             std::free(rgba);
-            m_w = static_cast<int>(w);
-            m_h = static_cast<int>(h);
         }
-        return !m_rgba.empty();
+        m_lost = m_rgba.empty();
+        return !m_lost;
     }
 
     // Area average of straight-alpha RGBA from sw x sh down to dw x dh, weighted by alpha so transparent pixels'
@@ -1539,8 +1560,8 @@ private:
     }
 
     const char* m_file;
-    bool m_tried = false;
-    std::vector<uint8_t> m_rgba;
+    bool m_tried = false, m_ok = false, m_lost = false;
+    std::vector<uint8_t> m_rgba;  // only between a read and Release
     int m_w = 0, m_h = 0;
     ImTextureID m_sized{}, m_glow{};
     int m_sizedW = 0, m_copies = 0;
@@ -1595,6 +1616,12 @@ ImTextureID NightSky() {
 // for the text (none before it is read: the art alone).
 void DrawEmissaryTitle(const ImGuiViewport* viewport, const char* status, float progress, const GameLayout::Font* small) {
     static TitleArt mask("emissary_mask.png"), wordmark("emissary_wordmark.png");
+    struct ReleaseArt {
+        ~ReleaseArt() {
+            mask.Release();
+            wordmark.Release();
+        }
+    } releaseArt;
     constexpr const char* kCredit =
         "EmissaryRecomp by kalomaze, a fork of BrawlRecompiled by JosiahG, which is built on WiiCompiled by patchzyy";
     constexpr const char* kHint = "F10, Home or hold START = options";

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -45,12 +46,68 @@ private:
     static constexpr uint32_t Location(size_t slot,size_t index){return uint32_t(slot<<kIndexBits|index);}
     static constexpr size_t SlotOf(uint32_t at){return at>>kIndexBits;}
     static constexpr size_t IndexOf(uint32_t at){return at&((uint32_t{1}<<kIndexBits)-1);}
+    // The base image by 4 KiB page. A page whose bytes are all one value (the game's 0xCC arena fill, zeroes: a fifth
+    // of the image when a match starts) is held as that value until an eviction writes something else into it; its
+    // bytes are never touched, so the OS backs only the other pages.
+    class BaseImage {
+        static constexpr size_t Page=4096;
+        struct Free {void operator()(uint8_t* p) const {::operator delete[](p,std::align_val_t{Page});}};
+        std::unique_ptr<uint8_t[],Free> bytes;
+        std::vector<uint8_t> uniform,fill; // per page: whether it is one value, and the value
+        size_t length=0,held=0;
+        static const uint8_t* Filled(uint8_t value) {
+            struct Table {
+                uint8_t blocks[256][BlockSize];
+                Table(){for(size_t v=0;v<256;++v)std::memset(blocks[v],int(v),BlockSize);}
+            };
+            static const Table table;
+            return table.blocks[value];
+        }
+    public:
+        size_t size() const {return length;}
+        size_t ResidentBytes() const {return held*Page+uniform.capacity()+fill.capacity();}
+        template<class Reader> void Capture(size_t size,Reader& read) {
+            const size_t pages=(size+Page-1)/Page;
+            bytes.reset(new(std::align_val_t{Page}) uint8_t[pages*Page]);
+            uniform.assign(pages,0);fill.assign(pages,0);length=size;held=0;
+            uint8_t page[Page];
+            for(size_t p=0;p<pages;++p) {
+                const size_t offset=p*Page,count=std::min(Page,size-offset);
+                read(offset,page,count);
+                if(count==Page && !std::memcmp(page,page+1,Page-1)) {uniform[p]=1;fill[p]=page[0];continue;}
+                std::memcpy(bytes.get()+offset,page,count);++held;
+            }
+        }
+        // A block's bytes: `offset` is a multiple of BlockSize, so the block lies in one page.
+        const uint8_t* Block(size_t offset) const {
+            const size_t p=offset/Page;
+            return uniform[p]?Filled(fill[p]):bytes.get()+offset;
+        }
+        void Write(size_t offset,const uint8_t* source,size_t count) {
+            const size_t p=offset/Page;
+            if(uniform[p]) {
+                if(!std::memcmp(source,Filled(fill[p]),count))return;
+                std::memset(bytes.get()+p*Page,fill[p],Page);uniform[p]=0;++held;
+            }
+            std::memcpy(bytes.get()+offset,source,count);
+        }
+        std::vector<uint8_t> Copy() const {
+            std::vector<uint8_t> image(length);
+            for(size_t p=0;p<uniform.size();++p) {
+                const size_t offset=p*Page,count=std::min(Page,length-offset);
+                if(uniform[p])std::memset(image.data()+offset,fill[p],count);
+                else std::memcpy(image.data()+offset,bytes.get()+offset,count);
+            }
+            return image;
+        }
+    };
     struct Core {
         SnapshotJobs jobs;
         std::array<Delta,Capacity> slots;
         Delta evicted;
         job::Job* eviction=nullptr;
-        std::vector<uint8_t> base,scratch,needsSource;
+        BaseImage base;
+        std::vector<uint8_t> scratch,needsSource;
         std::vector<uint32_t> dirtyKeys,flagged;
         std::vector<uint32_t> flaggedSources;
         std::vector<uint32_t> latest;  // per block: its newest saved copy (a Location), or kNone (base only)
@@ -75,8 +132,14 @@ private:
                 std::memcpy(image.data()+offset,delta.bytes.get()+i*BlockSize,std::min(BlockSize,image.size()-offset));
             }
         }
+        static void Apply(BaseImage& image,const Delta& delta) {
+            for(size_t i=0;i<delta.count;++i) {
+                const size_t offset=size_t(delta.indices[i])*BlockSize;
+                image.Write(offset,delta.bytes.get()+i*BlockSize,std::min(BlockSize,image.size()-offset));
+            }
+        }
         size_t ResidentBytes() const {
-            size_t bytes=jobs.ResidentBytes()+base.capacity()+scratch.capacity()+needsSource.capacity();
+            size_t bytes=jobs.ResidentBytes()+base.ResidentBytes()+scratch.capacity()+needsSource.capacity();
             bytes+=(dirtyKeys.capacity()+flagged.capacity()+flaggedSources.capacity()+latest.capacity())*sizeof(uint32_t);
             bytes+=evicted.ResidentBytes();
             for(const auto& slot:slots)bytes+=slot.ResidentBytes();
@@ -118,7 +181,7 @@ public:
         if(!core)throw std::runtime_error("rollback: no snapshot");
         auto& c=*core;const size_t target=c.Find(frame);
         c.jobs.Wait(c.eviction);
-        auto image=c.base;
+        auto image=c.base.Copy();
         for(size_t n=0;n<c.count;++n) {
             const size_t slot=(c.Oldest()+n)%Capacity;
             Core::Apply(image,c.slots[slot]);
@@ -135,7 +198,7 @@ public:
         lastReadBytes=0;lastIndexNs=lastJobsNs=lastWorkerNs=lastFinishNs=lastEvictWaitNs=0;
         if(!core) {
             core=std::make_unique<Core>();auto& c=*core;
-            c.base.resize(size);read(0,c.base.data(),size);
+            c.base.Capture(size,read);
             c.needsSource.resize((size+BlockSize-1)/BlockSize);
             c.latest.assign(c.needsSource.size(),kNone);
             c.slots[0].frame=frame;c.count=1;c.next=1;
@@ -252,7 +315,7 @@ public:
                 if(!c.Valid(at,key,through))at=kNone;
                 c.needsSource[key]=0;c.latest[key]=at;
                 const size_t offset=size_t(key)*BlockSize,count=std::min(BlockSize,c.base.size()-offset);
-                const uint8_t* saved=at==kNone?c.base.data()+offset:c.slots[SlotOf(at)].bytes.get()+IndexOf(at)*BlockSize;
+                const uint8_t* saved=at==kNone?c.base.Block(offset):c.slots[SlotOf(at)].bytes.get()+IndexOf(at)*BlockSize;
                 uint8_t now[BlockSize];read(offset,now,count);examined+=count;
                 if(std::memcmp(now,saved,count)){write(offset,saved,count);written+=count;}
             }

@@ -30,6 +30,8 @@ extern "C" void* mkw_co_init(void* stackTop, void (*entry)(void*), void* argumen
 
 #include <cstdlib>
 #include <limits>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <unordered_map>
 #else
 #error "HostContext needs a supported cooperative-context backend"
@@ -318,6 +320,8 @@ struct Context {
     Entry entry = nullptr;
     void* argument = nullptr;
     bool ownsNative = false;
+    void* stack = nullptr;  // an owned context's stack (and libco's handle, at its start)
+    std::size_t stackBytes = 0;
 #if MKW_TSAN_FIBERS
     void* tsanFiber = nullptr;
 #endif
@@ -383,9 +387,19 @@ Handle Create(std::size_t stackSize, Entry entry, void* argument)
     auto* context = new Context();
     context->entry = entry;
     context->argument = argument;
-    context->native = co_create(static_cast<unsigned int>(stackSize), ContextEntry);
+    // The stack is pages from the OS, not a heap block: the part a fiber never reaches costs nothing, where a heap
+    // block of this size can lie on memory that freed allocations touched (8 MiB a guest thread).
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    context->stackBytes = (stackSize + pageSize - 1) / pageSize * pageSize;
+    context->stack = mmap(nullptr, context->stackBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (context->stack == MAP_FAILED) {
+        delete context;
+        return nullptr;
+    }
+    context->native = co_derive(context->stack, static_cast<unsigned int>(stackSize), ContextEntry);
     context->ownsNative = context->native != nullptr;
     if (!context->native) {
+        munmap(context->stack, context->stackBytes);
         delete context;
         return nullptr;
     }
@@ -406,7 +420,7 @@ void Destroy(Handle context)
 
     g_contexts.erase(nativeContext->native);
     if (nativeContext->ownsNative) {
-        co_delete(nativeContext->native);
+        munmap(nativeContext->stack, nativeContext->stackBytes);
 #if MKW_TSAN_FIBERS
         __tsan_destroy_fiber(nativeContext->tsanFiber);
 #endif

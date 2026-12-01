@@ -922,7 +922,9 @@ void initialize() {
       gpu::create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, StorageBufferSize, "Shared Storage Buffer");
   for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
     g_stagingBuffers[i] = gpu::create_transfer_buffer(true, StagingBufferSize);
-    g_uniformArenas[i] = std::make_unique<uint8_t[]>(UniformBufferSize);
+    // Not zeroed: a frame reads only the uniforms it pushed, and 3 x 24 MiB of zeroed pages would all be resident
+    // where a frame's few MiB are otherwise.
+    g_uniformArenas[i] = std::make_unique_for_overwrite<uint8_t[]>(UniformBufferSize);
   }
   currentStagingBuffer = 0;
   map_staging_buffer();
