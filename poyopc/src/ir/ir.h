@@ -14,6 +14,7 @@
 // either call that function or emit code proven equal to it by tests.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -248,7 +249,9 @@ inline constexpr uint8_t kFlagFusedAddr = 0x08;
 // backends may emit a plain cvtss2sd / fcvt without the signaling-NaN check or cold stub.
 inline constexpr uint8_t kFlagNoSnan = 0x10;
 // Whether op is a Load* / Store* whose operand `a` may be a fused address.
-bool IsPlainMemoryOp(Op op);
+inline bool IsPlainMemoryOp(Op op) noexcept {
+    return (op >= Op::Load8 && op <= Op::LoadRev64) || (op >= Op::Store8 && op <= Op::StoreRev64);
+}
 
 struct Inst {
     Op op = Op::Count;
@@ -262,8 +265,8 @@ static_assert(sizeof(Inst) == 24);
 // Grouped stores (StoreGuard / GStore*) and grouped loads (LoadGuard / GLoad*).
 inline constexpr uint32_t kMaxGuardSpan = 512;        // bytes: at most 2 pages and 9 dirty blocks per store guard
 inline constexpr uint32_t kMaxLoadGuardSpan = 4096;   // bytes: load cluster span (only wraparound checked)
-bool IsGroupedStore(Op op);                           // GStore8 .. GStoreRev64
-bool IsGroupedLoad(Op op);                            // GLoad8 .. GLoadRev64
+inline bool IsGroupedStore(Op op) noexcept { return op >= Op::GStore8 && op <= Op::GStoreRev64; }
+inline bool IsGroupedLoad(Op op) noexcept { return op >= Op::GLoad8 && op <= Op::GLoadRev64; }
 // Whether inst ends every store group: a barrier, CallHelper, Interp, Icbi, DcbFlush or terminator.
 bool BreaksStoreGroup(const Inst& inst);
 uint32_t StoreBytes(Op op);                           // bytes written by Store* / GStore* (0 for anything else)
@@ -304,15 +307,6 @@ struct Function {
     Inst& operator[](ValueId v) { return insts[v]; }
 };
 
-// Successors of a block, from its terminator (0, 1 or 2; a call's continuation counts). Branch: true, then false.
-uint32_t Successors(const Function& f, BlockId b, BlockId out[2]);
-bool IsTerminator(Op op);
-const char* OpName(Op op);
-
-// The value operands of an instruction among a, b, c (Phi arguments are in Function::phiArgs; Phi's `a`, Call's `a`
-// and CallIndirect's `b` are not values). Returns how many were written to `out`, in operand order.
-uint32_t ValueOperands(const Inst& inst, ValueId out[3]);
-
 // Per-op metadata (what the verifier checks and the passes rely on).
 enum class OperandKind : uint8_t {
     None,
@@ -345,6 +339,52 @@ struct OpInfo {
     Type result;               // when resultRule == Fixed
     uint8_t flags;             // kOp*
 };
-const OpInfo& GetOpInfo(Op op);
+extern const std::array<OpInfo, static_cast<uint32_t>(Op::Count) + 1> kOpInfoTable;
+
+inline const OpInfo& GetOpInfo(Op op) noexcept {
+    const uint32_t i = static_cast<uint32_t>(op);
+    constexpr uint32_t kCount = static_cast<uint32_t>(Op::Count);
+    return kOpInfoTable[i <= kCount ? i : kCount];
+}
+
+inline const char* OpName(Op op) noexcept { return GetOpInfo(op).name; }
+
+inline bool IsTerminator(Op op) noexcept { return (GetOpInfo(op).flags & kOpTerminator) != 0; }
+
+// Successors of a block, from its terminator (0, 1 or 2; a call's continuation counts). Branch: true, then false.
+inline uint32_t Successors(const Function& f, BlockId b, BlockId out[2]) noexcept {
+    const Block& block = f.blocks[b];
+    if (block.insts.empty()) return 0;
+    const Inst& t = f.insts[block.insts.back()];
+    switch (t.op) {
+        case Op::Jump: out[0] = static_cast<BlockId>(t.imm); return 1;
+        case Op::Branch:
+            out[0] = static_cast<BlockId>(t.imm & 0xFFFFFFFFu);
+            out[1] = static_cast<BlockId>(t.imm >> 32);
+            return 2;
+        case Op::Call: out[0] = t.a; return 1;
+        case Op::CallIndirect: out[0] = t.b; return 1;
+        default: return 0;
+    }
+}
+
+// The value operands of an instruction among a, b, c (Phi arguments are in Function::phiArgs; Phi's `a`, Call's `a`
+// and CallIndirect's `b` are not values). Returns how many were written to `out`, in operand order.
+inline uint32_t ValueOperands(const Inst& inst, ValueId out[3]) noexcept {
+    if (inst.op == Op::CallHelper) {
+        uint32_t n = 0;
+        if (inst.a != kNoValue) out[n++] = inst.a;
+        if (inst.b != kNoValue) out[n++] = inst.b;
+        if (inst.c != kNoValue) out[n++] = inst.c;
+        return n;
+    }
+    const OpInfo& info = GetOpInfo(inst.op);
+    uint32_t n = 0;
+    const uint8_t num = info.numOperands;
+    if (num >= 1 && info.operands[0] != OperandKind::Block) out[n++] = inst.a;
+    if (num >= 2 && info.operands[1] != OperandKind::Block) out[n++] = inst.b;
+    if (num >= 3 && info.operands[2] != OperandKind::Block) out[n++] = inst.c;
+    return n;
+}
 
 }  // namespace poyopc::ir

@@ -36,14 +36,6 @@ uint32_t RegStateOffset(Reg r) {
     return 0;
 }
 
-bool IsPlainMemoryOp(Op op) {
-    return (op >= Op::Load8 && op <= Op::LoadRev64) || (op >= Op::Store8 && op <= Op::StoreRev64);
-}
-
-bool IsGroupedStore(Op op) { return op >= Op::GStore8 && op <= Op::GStoreRev64; }
-
-bool IsGroupedLoad(Op op) { return op >= Op::GLoad8 && op <= Op::GLoadRev64; }
-
 bool BreaksStoreGroup(const Inst& inst) {
     // Helpers and the interpreter may do anything (an MMIO store, a cache flush); code invalidation is fine in itself
     // (it never adds a policy byte) but Icbi / DcbFlush may end the region, as terminators do.
@@ -330,49 +322,9 @@ constexpr std::array<OpInfo, kOpCount + 1> BuildTable() {
     for (uint32_t i = 0; i <= kOpCount; ++i) t[i] = Info(static_cast<Op>(i));
     return t;
 }
-constexpr std::array<OpInfo, kOpCount + 1> kTable = BuildTable();
 
 }  // namespace
 
-const OpInfo& GetOpInfo(Op op) {
-    const uint32_t i = static_cast<uint32_t>(op);
-    return kTable[i <= kOpCount ? i : kOpCount];
-}
-
-const char* OpName(Op op) { return GetOpInfo(op).name; }
-
-bool IsTerminator(Op op) { return (GetOpInfo(op).flags & kOpTerminator) != 0; }
-
-uint32_t ValueOperands(const Inst& inst, ValueId out[3]) {
-    const OpInfo& info = GetOpInfo(inst.op);
-    uint32_t n = 0;
-    if (inst.op == Op::CallHelper) {
-        // Helper arguments are the leading non-kNoValue operands.
-        if (inst.a != kNoValue) out[n++] = inst.a;
-        if (inst.b != kNoValue) out[n++] = inst.b;
-        if (inst.c != kNoValue) out[n++] = inst.c;
-        return n;
-    }
-    const ValueId fields[3] = {inst.a, inst.b, inst.c};
-    for (uint32_t i = 0; i < info.numOperands; ++i)
-        if (info.operands[i] != OperandKind::Block) out[n++] = fields[i];
-    return n;
-}
-
-uint32_t Successors(const Function& f, BlockId b, BlockId out[2]) {
-    const Block& block = f.blocks[b];
-    if (block.insts.empty()) return 0;
-    const Inst& t = f.insts[block.insts.back()];
-    switch (t.op) {
-        case Op::Jump: out[0] = static_cast<BlockId>(t.imm); return 1;
-        case Op::Branch:
-            out[0] = static_cast<BlockId>(t.imm & 0xFFFFFFFFu);
-            out[1] = static_cast<BlockId>(t.imm >> 32);
-            return 2;
-        case Op::Call: out[0] = t.a; return 1;
-        case Op::CallIndirect: out[0] = t.b; return 1;
-        default: return 0;
-    }
-}
+const std::array<OpInfo, static_cast<uint32_t>(Op::Count) + 1> kOpInfoTable = BuildTable();
 
 }  // namespace poyopc::ir

@@ -470,8 +470,41 @@ poyopc::HookResult FastUnlockMutex(State& s, void*) noexcept {
 }
 
 // Fast leaf hook for pure typed C HLE functions (GX state/draw/DL, DC cache ops, OSGetTime): copies only volatile
-// argument registers (r1 for >8 stack args, r3..r10, f1..f8) and writes back r3:r4 / f1. Never touches
-// GetPersistentCpuContext(), CR/XER/GQR/SPRs or non-volatile registers.
+// argument registers (r1 for >8 stack args, r3..r10, and for FP-taking functions f1..f8) and writes back r3:r4 (/ f1).
+// Never touches GetPersistentCpuContext(), CR/XER/GQR/SPRs or non-volatile registers.
+bool PureLeafUsesFp(uint32_t a) noexcept {
+    switch (a) {
+    case 0x801F421Cu:  // GX__SetFog_HLE
+    case 0x801F2B44u:  // GX__InitTexObjLOD_HLE
+    case 0x80170B94u:  // GX__InitTexObjLODBias
+    case 0x801F5448u:  // GX__SetViewportJitter_HLE
+    case 0x801F5484u:  // GX__SetViewport_HLE
+    case 0x80173400u:  // GX__SetZScaleOffset
+    case 0x801F19E8u:  // GX__SetDispCopyYScale_HLE
+    case 0x801F17B8u:  // GX__GetYScaleFactor_HLE
+        return true;
+    default:
+        return false;
+    }
+}
+
+poyopc::HookResult FastLeafIntHook(State& s, void* user) noexcept {
+    const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
+    CpuContext cpu;
+    cpu.gpr[1] = s.gpr[1];
+    std::memcpy(&cpu.gpr[3], &s.gpr[3], 8 * sizeof(uint32_t));
+    try {
+        info->rawCpuInvoker(&cpu);
+    } catch (const std::exception& e) {
+        Fatal(std::string("native ") + info->name + " threw: " + e.what());
+    } catch (...) {
+        Fatal(std::string("native ") + info->name + " threw");
+    }
+    s.gpr[3] = cpu.gpr[3];
+    s.gpr[4] = cpu.gpr[4];
+    return poyopc::HookResult::Return;
+}
+
 poyopc::HookResult FastLeafTypedHook(State& s, void* user) noexcept {
     const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
     CpuContext cpu;
@@ -1103,7 +1136,8 @@ void InstallHooks() {
             continue;
         }
         if (IsPureLeafTypedNative(info)) {
-            g_engine->SetLeafHook(info->address, &FastLeafTypedHook, const_cast<TranslatedFunctionInfo*>(info));
+            g_engine->SetLeafHook(info->address, PureLeafUsesFp(info->address) ? &FastLeafTypedHook : &FastLeafIntHook,
+                                  const_cast<TranslatedFunctionInfo*>(info));
             ++natives;
             continue;
         }

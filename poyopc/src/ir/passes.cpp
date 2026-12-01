@@ -866,6 +866,10 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
             const uint8_t fl = GetOpInfo(x.op).flags;
             return !(fl & (kOpSideEffect | kOpBarrier | kOpMemory | kOpTerminator));
         };
+        auto isZeroCostPure = [](Op op) noexcept -> bool {
+            return op == Op::ConstI32 || op == Op::ConstI64 || op == Op::ConstF64 || op == Op::Ps0 ||
+                   op == Op::Ps1 || op == Op::F64ToBits || op == Op::BitsToF64;
+        };
         std::vector<ValueId> clustered;
         clustered.reserve(block.insts.size());
         for (size_t i = 0; i < block.insts.size();) {
@@ -883,6 +887,7 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
             size_t j = i + 1;
             size_t lastStorePos = i;
             size_t puresAtLastStore = 0;
+            size_t heavyPures = 0;
             while (j < block.insts.size()) {
                 const ValueId w = block.insts[j];
                 const Inst& win = f.insts[w];
@@ -891,7 +896,8 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
                     lastStorePos = j;
                     puresAtLastStore = pures.size();
                     ++j;
-                } else if (isHoistablePure(win) && pures.size() < 4) {
+                } else if (isHoistablePure(win) && pures.size() < 24 && (isZeroCostPure(win.op) || heavyPures < 8)) {
+                    if (!isZeroCostPure(win.op)) ++heavyPures;
                     pures.push_back(w);
                     ++j;
                 } else {
@@ -973,6 +979,10 @@ bool ElideValidityChecks(Function& f) {
                     MakeConst(inst, 1);
                     changed = true;
                 } else {
+                    if (poll && polled) {
+                        inst.imm = 0;
+                        changed = true;
+                    }
                     polled |= poll;
                 }
                 k = 1;
@@ -1798,9 +1808,17 @@ void RunDefaultPasses(Function& f) {
         changed |= CleanupPhis(f);
         changed |= ForwardRegLoads(f);
         changed |= EliminateDeadStores(f);
-        changed |= EliminateCleanValues(f);
         changed |= EliminateDeadCode(f);
         if (!changed) break;
+    }
+    if (EliminateCleanValues(f)) {
+        EliminateDeadCode(f);
+        bool c = false;
+        c |= FoldConstants(f);
+        c |= SimplifyLanes(f);
+        c |= CleanupPhis(f);
+        c |= EliminateDeadStores(f);
+        if (c) EliminateDeadCode(f);
     }
     if (OptimizeEndianNeutral(f)) EliminateDeadCode(f);
     if (ForwardGuestMemory(f)) EliminateDeadCode(f);
