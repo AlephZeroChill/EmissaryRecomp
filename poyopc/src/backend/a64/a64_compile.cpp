@@ -1529,6 +1529,12 @@ void Compiler::EmitNativeFp(ValueId v, const Inst& inst) {
     if (op == Op::DoubleToSingle) {  // Dolphin's bit narrowing; exponents 874..896 (denormalizing shift): the thunk
         const V a = UseV(inst.a, p);
         const R d = DefI(v, p);
+        if (inst.flags & kFlagNoSnan) {
+            const V tmp = TakeVec(p);
+            e_.FcvtSD(tmp, a);
+            e_.FmovToGpr(FSize::S, d, tmp);
+            return EndI(v, d);
+        }
         const R t = TakeInt(p), u = TakeInt(p);
         e_.FmovToGpr(FSize::D, t, a);
         e_.Ubfx(true, u, t, 52, 11);

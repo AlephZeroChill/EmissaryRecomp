@@ -4,6 +4,7 @@
 #include "base/hash.h"
 #include "runtime/portable.h"
 
+#include <chrono>
 #include <cstring>
 
 namespace poyopc::rt {
@@ -256,8 +257,10 @@ void DiskCache::Put(uint32_t pc, uint64_t requestHash, std::vector<uint8_t>&& bo
         ++stats_.duplicates;
         return;
     }
-    for (const Pending& p : queue_)
-        if (p.pc == pc && p.requestHash == requestHash) return;
+    auto& qv = queued_[pc];
+    for (uint64_t h : qv)
+        if (h == requestHash) return;
+    qv.push_back(requestHash);
     queue_.push_back({pc, requestHash, std::move(body)});
     if (!writer_.joinable()) writer_ = std::thread([this] { WriterLoop(); });
     wake_.notify_one();
@@ -265,7 +268,10 @@ void DiskCache::Put(uint32_t pc, uint64_t requestHash, std::vector<uint8_t>&& bo
 
 void DiskCache::Flush() {
     std::unique_lock<std::mutex> lock(mu_);
-    idle_.wait(lock, [&] { return (queue_.empty() && !writing_) || !writer_.joinable(); });
+    if (!writer_.joinable()) return;
+    flushReq_ = true;
+    wake_.notify_one();
+    idle_.wait(lock, [&] { return (queue_.empty() && !writing_ && !indexDirty_) || !writer_.joinable(); });
 }
 
 DiskCache::Stats DiskCache::stats() const {
@@ -277,26 +283,73 @@ DiskCache::Stats DiskCache::stats() const {
 
 void DiskCache::WriterLoop() {
     std::unique_lock<std::mutex> lock(mu_);
+    constexpr size_t kCoalesceCount = 256;
+    constexpr auto kCoalesceWait = std::chrono::milliseconds(25);
+    constexpr auto kIndexDelay = std::chrono::milliseconds(150);
     for (;;) {
-        wake_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-        if (queue_.empty()) break;  // stop_ with nothing left
+        if (queue_.empty() && indexDirty_ && !stop_ && !flushReq_) {
+            wake_.wait_for(lock, kIndexDelay, [&] { return stop_ || flushReq_ || !queue_.empty(); });
+            if (queue_.empty() && indexDirty_) {
+                writing_ = true;
+                indexDirty_ = false;
+                lock.unlock();
+                {
+                    FileLock fl(fileMu_, *lock_, true);
+                    if (fl.ok()) WriteIndex();
+                }
+                lock.lock();
+                writing_ = false;
+                idle_.notify_all();
+                continue;
+            }
+        }
+        wake_.wait(lock, [&] { return stop_ || !queue_.empty() || (flushReq_ && indexDirty_); });
+        if (queue_.empty()) {
+            if (indexDirty_) {
+                writing_ = true;
+                indexDirty_ = false;
+                lock.unlock();
+                {
+                    FileLock fl(fileMu_, *lock_, true);
+                    if (fl.ok()) WriteIndex();
+                }
+                lock.lock();
+                writing_ = false;
+                idle_.notify_all();
+            }
+            if (stop_) break;
+            flushReq_ = false;
+            idle_.notify_all();
+            continue;
+        }
+        if (!stop_ && !flushReq_ && queue_.size() < kCoalesceCount) {
+            wake_.wait_for(lock, kCoalesceWait,
+                           [&] { return stop_ || flushReq_ || queue_.size() >= kCoalesceCount; });
+        }
         std::vector<Pending> batch = std::move(queue_);
         queue_.clear();
+        queued_.clear();
         writing_ = true;
+        const bool flushNow = stop_ || flushReq_;
+        const bool forceIdx = flushNow && indexDirty_;
+        if (flushNow) indexDirty_ = false;
         lock.unlock();
-        WriteBatch(batch);
+        const bool wrote = WriteBatch(batch, /*writeIndex=*/flushNow, /*forceIndex=*/forceIdx);
         lock.lock();
+        if (wrote && !flushNow) indexDirty_ = true;
+        if (flushNow && queue_.empty()) flushReq_ = false;
         writing_ = false;
         idle_.notify_all();
     }
     idle_.notify_all();
 }
 
-void DiskCache::WriteBatch(std::vector<Pending>& batch) {
+bool DiskCache::WriteBatch(std::vector<Pending>& batch, bool writeIndex, bool forceIndex) {
     FileLock fl(fileMu_, *lock_, true);
     const auto fail = [&] {
         std::lock_guard<std::mutex> lock(mu_);
         ++stats_.writeFailures;
+        return false;
     };
     if (!fl.ok()) return fail();
     int64_t size = pack_->Size();
@@ -351,6 +404,7 @@ void DiskCache::WriteBatch(std::vector<Pending>& batch) {
     }
     std::vector<uint8_t> buf;
     std::vector<std::pair<uint32_t, Entry>> added;
+    std::unordered_map<uint32_t, std::vector<uint64_t>> addedKeys;
     uint64_t skipped = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -359,9 +413,11 @@ void DiskCache::WriteBatch(std::vector<Pending>& batch) {
                 ++skipped;
                 continue;
             }
+            auto& ak = addedKeys[p.pc];
             bool dup = false;
-            for (const auto& [pc, e] : added) dup |= pc == p.pc && e.requestHash == p.requestHash;
+            for (uint64_t h : ak) dup |= (h == p.requestHash);
             if (dup) continue;
+            ak.push_back(p.requestHash);
             Entry e;
             e.requestHash = p.requestHash;
             e.offset = valid + buf.size();
@@ -392,7 +448,9 @@ void DiskCache::WriteBatch(std::vector<Pending>& batch) {
         knownEnd_ = valid + buf.size();
         stats_.appended += added.size();
     }
-    if (!buf.empty() || !found.empty()) WriteIndex();
+    const bool dirty = !buf.empty() || !found.empty();
+    if (writeIndex && (dirty || forceIndex)) WriteIndex();
+    return dirty;
 }
 
 void DiskCache::WriteIndex() {

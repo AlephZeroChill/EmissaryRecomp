@@ -1083,9 +1083,9 @@ uint32_t EliminateDeadCallStores(Function& f, ReadGuestWordFn readWord, void* re
 // ---------------------------------------------------------------------------------------------------------------
 // Tier 2 pipeline driver
 
-void RunTier2Passes(Function& f) {
-    // Clean up constants, lanes, and dead values exposed by GQR / SDA specialization and dead-call-store removal.
-    for (int i = 0; i < 3; ++i) {
+void RunTier2Passes(Function& f, bool specialized) {
+    // Clean up constants, lanes, and dead values only when GQR / SDA specialization or dead-call-store removal changed f.
+    if (specialized) {
         bool c = false;
         c |= FoldConstants(f);
         c |= SimplifyLanes(f);
@@ -1095,16 +1095,27 @@ void RunTier2Passes(Function& f) {
         c |= EliminateDeadStores(f);
         c |= EliminateCleanValues(f);
         c |= EliminateDeadCode(f);
-        if (!c) break;
+        if (c) {
+            bool c2 = false;
+            c2 |= FoldConstants(f);
+            c2 |= SimplifyLanes(f);
+            c2 |= CleanupPhis(f);
+            c2 |= EliminateDeadStores(f);
+            if (c2) EliminateDeadCode(f);
+        }
     }
     // Software byte-swap recognition on Load* / GLoad* (e.g. LZ77 decompressor 0x80206018).
     if (FoldBswapLoads(f)) EliminateDeadCode(f);
-    // Re-run endian-neutral, memory forwarding, coalescing, and pairing after SDA specialization.
-    if (OptimizeEndianNeutral(f)) EliminateDeadCode(f);
-    if (ForwardGuestMemory(f)) EliminateDeadCode(f);
+    // Re-run endian-neutral, memory forwarding, coalescing, and pairing after SDA/GQR specialization.
+    if (specialized) {
+        if (OptimizeEndianNeutral(f)) EliminateDeadCode(f);
+        if (ForwardGuestMemory(f)) EliminateDeadCode(f);
+    }
     if (CoalesceStores(f, 3)) EliminateDeadCode(f);
     if (CoalesceLoads(f, 2)) EliminateDeadCode(f);
-    if (PairMemoryOps(f)) EliminateDeadCode(f);
+    if (specialized) {
+        if (PairMemoryOps(f)) EliminateDeadCode(f);
+    }
     FuseCompareBranches(f);
 }
 

@@ -571,6 +571,56 @@ void FuseCompareBranches(Function& f) {
             }
         }
     }
+    // Single-exact DoubleToSingle (stfs): if the operand was produced in the same basic block (with no intervening
+    // FP-env change) by a single-precision op that already rounded to float32 under the active MXCSR/FPCR (and quieted
+    // NaNs), cvtsd2ss + movd / fcvt + fmov produces the exact bits of isa::ConvertToSingle without branch or cold stub.
+    {
+        auto isSingleExactProducer = [](Op op) noexcept -> bool {
+            switch (op) {
+                case Op::FAddS: case Op::FSubS: case Op::FMulS: case Op::FDivS:
+                case Op::FMaddS: case Op::FMsubS: case Op::FNmaddS: case Op::FNmsubS:
+                case Op::FRsp:
+                case Op::PsAdd: case Op::PsSub: case Op::PsMul: case Op::PsDiv:
+                case Op::PsMadd: case Op::PsMsub: case Op::PsNmadd: case Op::PsNmsub:
+                case Op::PsMuls0: case Op::PsMuls1: case Op::PsMadds0: case Op::PsMadds1:
+                case Op::PsSum0: case Op::PsSum1:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        auto changesFpEnv = [](const Inst& in) noexcept -> bool {
+            return in.op == Op::SyncFpEnv || in.op == Op::Call || in.op == Op::CallIndirect ||
+                   in.op == Op::Interp || in.op == Op::CallHelper || (in.flags & kFlagBarrier) ||
+                   (GetOpInfo(in.op).flags & kOpBarrier);
+        };
+        std::vector<uint32_t> singleEpoch(f.insts.size(), 0);
+        uint32_t epoch = 1;
+        for (const Block& block : f.blocks) {
+            ++epoch;
+            for (ValueId v : block.insts) {
+                const Inst& in = f.insts[v];
+                if (changesFpEnv(in)) {
+                    ++epoch;
+                    continue;
+                }
+                if (isSingleExactProducer(in.op)) {
+                    singleEpoch[v] = epoch;
+                } else if (in.op == Op::FAbs || in.op == Op::FNeg || in.op == Op::FNabs || in.op == Op::Dup ||
+                           in.op == Op::Ps0 || in.op == Op::Ps1 || in.op == Op::PsAbs || in.op == Op::PsNeg ||
+                           in.op == Op::PsNabs) {
+                    if (singleEpoch[in.a] == epoch) singleEpoch[v] = epoch;
+                } else if (in.op == Op::InsertPs0 || in.op == Op::PsMerge00 || in.op == Op::PsMerge01 ||
+                           in.op == Op::PsMerge10 || in.op == Op::PsMerge11) {
+                    if (singleEpoch[in.a] == epoch && singleEpoch[in.b] == epoch) singleEpoch[v] = epoch;
+                } else if (in.op == Op::FSel) {
+                    if (singleEpoch[in.b] == epoch && singleEpoch[in.c] == epoch) singleEpoch[v] = epoch;
+                } else if (in.op == Op::DoubleToSingle) {
+                    if (singleEpoch[in.a] == epoch) f.insts[v].flags |= kFlagNoSnan;
+                }
+            }
+        }
+    }
     // Addresses: an Add whose every use is a plain load / store's address operand.
     {
         std::vector<uint32_t> addrUses(f.insts.size(), 0);
@@ -804,6 +854,60 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
             insts.push_back(block.insts[i]);
         }
         block.insts = std::move(insts);
+        // Cluster GStore* sharing the same StoreGuard token by hoisting up to 4 intervening pure ALU/FP ops (e.g.,
+        // stwu's Add(r1, -frame) or stfs's DoubleToSingle) above the first GStore* in the run. Because GStore* is
+        // Void and never alters registers/FP env, moving pure non-memory ops above it is SSA- and memory-order-safe
+        // and lets both PairMemoryOps and backend EmitGStoreRun fuse the stores into one test+js + cold path.
+        auto isHoistablePure = [](const Inst& x) noexcept -> bool {
+            if (x.op == Op::Phi || x.op == Op::LoadReg || x.op == Op::RegionValid || x.op == Op::StoreGuard ||
+                x.op == Op::LoadGuard)
+                return false;
+            if (x.flags & (kFlagSideEffect | kFlagBarrier)) return false;
+            const uint8_t fl = GetOpInfo(x.op).flags;
+            return !(fl & (kOpSideEffect | kOpBarrier | kOpMemory | kOpTerminator));
+        };
+        std::vector<ValueId> clustered;
+        clustered.reserve(block.insts.size());
+        for (size_t i = 0; i < block.insts.size();) {
+            const ValueId v = block.insts[i];
+            const Inst& in = f.insts[v];
+            if (!IsGroupedStore(in.op)) {
+                clustered.push_back(v);
+                ++i;
+                continue;
+            }
+            const ValueId tok = in.a;
+            std::vector<ValueId> stores;
+            std::vector<ValueId> pures;
+            stores.push_back(v);
+            size_t j = i + 1;
+            size_t lastStorePos = i;
+            size_t puresAtLastStore = 0;
+            while (j < block.insts.size()) {
+                const ValueId w = block.insts[j];
+                const Inst& win = f.insts[w];
+                if (IsGroupedStore(win.op) && win.a == tok) {
+                    stores.push_back(w);
+                    lastStorePos = j;
+                    puresAtLastStore = pures.size();
+                    ++j;
+                } else if (isHoistablePure(win) && pures.size() < 4) {
+                    pures.push_back(w);
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            if (puresAtLastStore > 0) {
+                for (size_t p = 0; p < puresAtLastStore; ++p) clustered.push_back(pures[p]);
+                for (ValueId s : stores) clustered.push_back(s);
+                i = lastStorePos + 1;
+            } else {
+                clustered.push_back(v);
+                ++i;
+            }
+        }
+        block.insts = std::move(clustered);
         changed = true;
     }
     return changed;

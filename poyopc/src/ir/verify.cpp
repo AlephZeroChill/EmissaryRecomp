@@ -277,8 +277,8 @@ bool Verify(const Function& f, std::string* error) {
                 if (inst.op != Op::Add || inst.type != Type::I32)
                     return c.Fail("block%u v%u (%s): address fusion flag on an op other than Add", b, v, OpName(inst.op));
             }
-            if ((inst.flags & kFlagNoSnan) && inst.op != Op::SingleToDouble)
-                return c.Fail("block%u v%u (%s): kFlagNoSnan on an op other than SingleToDouble", b, v,
+            if ((inst.flags & kFlagNoSnan) && inst.op != Op::SingleToDouble && inst.op != Op::DoubleToSingle)
+                return c.Fail("block%u v%u (%s): kFlagNoSnan on an op other than SingleToDouble/DoubleToSingle", b, v,
                               OpName(inst.op));
             if (!(inst.flags & kFlagFusedCmp)) continue;
             if (inst.op == Op::Branch) {

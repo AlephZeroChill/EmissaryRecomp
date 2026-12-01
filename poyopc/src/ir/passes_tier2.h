@@ -33,7 +33,8 @@ uint32_t EliminateDeadCallStores(Function& f, ReadGuestWordFn readWord, void* re
                                  void* hookUser = nullptr) noexcept;
 
 // Runs the Tier 2 optimization pipeline (after RunDefaultPasses and GQR/SDA specialization/folding).
-// Does not split critical edges; ends with FuseCompareBranches.
-void RunTier2Passes(Function& f);
+// When `specialized` is false (neither GQR, SDA, nor dead-call-store removal changed `f`), skips the redundant
+// post-specialization cleanup loop. Does not split critical edges; ends with FuseCompareBranches.
+void RunTier2Passes(Function& f, bool specialized = true);
 
 }  // namespace poyopc::ir

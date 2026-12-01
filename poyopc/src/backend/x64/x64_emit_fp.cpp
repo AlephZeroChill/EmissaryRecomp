@@ -938,6 +938,20 @@ void Emitter::EmitSingleToDouble(ValueId v) {
 void Emitter::EmitDoubleToSingle(ValueId v) {
     const Inst& in = f_.insts[v];
     const Reg64 r = Res(v);
+    if (in.flags & kFlagNoSnan) {
+        const Src s = Get(in.a);
+        if (s.kind == SrcKind::Imm) {
+            g.mov(r.cvt32(), isa::ConvertToSingle(BitCast<double>(s.imm)));
+        } else {
+            const Xmm t = TakeV();
+            g.xorps(t, t);
+            if (s.kind == SrcKind::Reg) g.cvtsd2ss(t, X(s.reg));
+            else g.cvtsd2ss(t, CtxAddr(s.disp, 64));
+            g.movd(r.cvt32(), t);
+        }
+        Done(v, r);
+        return;
+    }
     const Reg64 t1 = TakeI(), t2 = TakeI();
     const Src s = Get(in.a);
     if (s.kind == SrcKind::Reg) g.movq(r, X(s.reg));

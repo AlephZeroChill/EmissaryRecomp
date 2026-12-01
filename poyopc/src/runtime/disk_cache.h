@@ -82,7 +82,7 @@ private:
     uint64_t Scan(uint64_t from, uint64_t size, std::vector<std::pair<uint32_t, Entry>>& out);
     bool HeaderValid(int64_t size) const;
     void WriteIndex();
-    void WriteBatch(std::vector<Pending>& batch);
+    bool WriteBatch(std::vector<Pending>& batch, bool writeIndex, bool forceIndex);
     void WriterLoop();
     void AddLocked(uint32_t pc, const Entry& e);
     bool KnownLocked(uint32_t pc, uint64_t requestHash) const;
@@ -100,7 +100,10 @@ private:
     uint64_t entries_ = 0;
     uint64_t knownEnd_ = 0;  // every valid frame below this is in map_
     std::vector<Pending> queue_;
+    std::unordered_map<uint32_t, std::vector<uint64_t>> queued_;
     bool writing_ = false;
+    bool indexDirty_ = false;
+    bool flushReq_ = false;
     bool stop_ = false;
     std::thread writer_;
     mutable Stats stats_;

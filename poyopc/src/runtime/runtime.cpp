@@ -242,8 +242,12 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
             }
         }
         if (directTier2) {
-            if (ir::SpecializeGqr(f, GqrAssumptionLocked()) > 0) ir::LowerFloatPsqK(f);
-            ir::SpecializeSda(f, SdaAssumptionLocked());
+            bool specChanged = false;
+            if (ir::SpecializeGqr(f, GqrAssumptionLocked()) > 0) {
+                ir::LowerFloatPsqK(f);
+                specChanged = true;
+            }
+            if (ir::SpecializeSda(f, SdaAssumptionLocked()) > 0) specChanged = true;
             auto readBusWord = [](void* u, uint32_t addr, uint32_t* out) noexcept -> bool {
                 const auto* b = static_cast<const Bus*>(u);
                 if (!guest::IsRam(addr)) return false;
@@ -252,8 +256,8 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
                 *out = Bswap32(raw);
                 return true;
             };
-            ir::EliminateDeadCallStores(f, readBusWord, &bus_, opt.isHooked, opt.hookUser);
-            ir::RunTier2Passes(f);
+            if (ir::EliminateDeadCallStores(f, readBusWord, &bus_, opt.isHooked, opt.hookUser) > 0) specChanged = true;
+            ir::RunTier2Passes(f, specChanged);
 #if !defined(NDEBUG)
             if (!ir::Verify(f, &error))
                 Fatal("PoyoPC: Tier 2 region at %08X does not verify: %s", pc, error.c_str());
@@ -364,25 +368,25 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         if (disk_ && !original) {  // a RunOriginal region's shape depends on its entry being hooked: not stored
             RegionRecord rec;
             frontend::RegionShape shape;
-            if (frontend::DiscoverRegion(bus_, pc, opt, shape)) {
-                if (shape.code.size() != f.code.size() ||
-                    !std::equal(shape.code.begin(), shape.code.end(), f.code.begin(),
-                                [](const ir::CodeRange& a, const ir::CodeRange& b) {
-                                    return a.start == b.start && a.end == b.end;
-                                })) {
-                    shape.code = f.code;
-                    shape.words.clear();
-                    for (const ir::CodeRange& cr : shape.code)
-                        for (uint32_t a = cr.start; a != cr.end; a += 4) shape.words.push_back(BusRead32(bus_, a));
+            shape.contentHash = f.contentHash;
+            shape.code = f.code;
+            size_t totalWords = 0;
+            for (const ir::CodeRange& cr : shape.code)
+                if (cr.end > cr.start) totalWords += (cr.end - cr.start) >> 2;
+            shape.words.reserve(totalWords);
+            bool rangesOk = !shape.code.empty();
+            for (const ir::CodeRange& cr : shape.code) {
+                if (cr.end <= cr.start) {
+                    rangesOk = false;
+                    break;
                 }
-                if (MakeRecord(f, opt, requestHash, code, *exec_, stubs_, validity, std::move(shape), rec,
-                               &LinkSlotCallback, this, promoteCounter, directTier2, hasLoop))
-                    Persist(rec);
-                else
-                    ++counters_.unportable;
-            } else {
-                ++counters_.unportable;
+                for (uint32_t a = cr.start; a != cr.end; a += 4) shape.words.push_back(BusRead32(bus_, a));
             }
+            if (rangesOk && MakeRecord(f, opt, requestHash, code, *exec_, stubs_, validity, std::move(shape), rec,
+                                       &LinkSlotCallback, this, promoteCounter, directTier2, hasLoop))
+                Persist(rec);
+            else
+                ++counters_.unportable;
         }
         return &r;
     }

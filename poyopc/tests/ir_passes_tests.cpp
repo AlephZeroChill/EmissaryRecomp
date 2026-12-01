@@ -1295,4 +1295,26 @@ TEST(Passes_Tier2_GVN_LICM_Bswap_Sda) {
                  0u);
         CHECK_EQ(CountOp(hooked, Op::StoreReg), 5u);
     }
+
+    // 6. Single-exact DoubleToSingle fast-path marking (kFlagNoSnan): set after FAddS, NOT after FAdd or SyncFpEnv.
+    {
+        Builder b(0x80001000u);
+        b.NoteCode(0x80001000u);
+        const ValueId a = b.Ps0(b.Get(FprReg(1)));
+        const ValueId c = b.Ps0(b.Get(FprReg(2)));
+        const ValueId fs = b.Emit(Op::FAddS, Type::F64, a, c);
+        const ValueId d2sFast = b.DoubleToSingle(b.Emit(Op::FNeg, Type::F64, fs));
+        const ValueId fd = b.Emit(Op::FAdd, Type::F64, a, c);
+        const ValueId d2sDouble = b.DoubleToSingle(fd);
+        b.Emit(Op::SyncFpEnv, Type::None, b.ConstI32(0u));
+        const ValueId d2sAfterSync = b.DoubleToSingle(fs);
+        b.Set(GprReg(3), b.Add(b.Add(d2sFast, d2sDouble), d2sAfterSync));
+        b.Exit(0x80002000u);
+        Function f = b.Finish();
+        FuseCompareBranches(f);
+        REQUIRE(VerifyOk(f, "DoubleToSingleFast"));
+        CHECK((f.insts[d2sFast].flags & kFlagNoSnan) != 0);
+        CHECK((f.insts[d2sDouble].flags & kFlagNoSnan) == 0);
+        CHECK((f.insts[d2sAfterSync].flags & kFlagNoSnan) == 0);
+    }
 }

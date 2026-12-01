@@ -692,12 +692,17 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         }
         const bool usesSda = rawSdaMask != 0;
         if (directTier2) {
-            if (ir::SpecializeGqr(f, assume) > 0) ir::LowerFloatPsqK(f);
-            ir::SpecializeSda(f, sdaAssume);
-            ir::EliminateDeadCallStores(f, &Snapshot::ReadWord, &snap,
-                                        snap.hooks.empty() ? nullptr : &InSortedHooks,
-                                        snap.hooks.empty() ? nullptr : &snap.hooks);
-            ir::RunTier2Passes(f);
+            bool specChanged = false;
+            if (ir::SpecializeGqr(f, assume) > 0) {
+                ir::LowerFloatPsqK(f);
+                specChanged = true;
+            }
+            if (ir::SpecializeSda(f, sdaAssume) > 0) specChanged = true;
+            if (ir::EliminateDeadCallStores(f, &Snapshot::ReadWord, &snap,
+                                            snap.hooks.empty() ? nullptr : &InSortedHooks,
+                                            snap.hooks.empty() ? nullptr : &snap.hooks) > 0)
+                specChanged = true;
+            ir::RunTier2Passes(f, specChanged);
         } else {
             if (ir::SpecializeGqr(f, assume) > 0 && ir::LowerFloatPsqK(f)) {
                 ir::EliminateDeadCode(f);
