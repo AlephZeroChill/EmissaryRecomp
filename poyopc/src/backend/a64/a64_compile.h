@@ -36,6 +36,8 @@ enum HelperStub : uint32_t {
     kStubPsqStore1,
     // b / br, w0 = a pc outside the fetchable range (jit_abi.h "fetch exit"): leave as HostExit Invalid at it.
     kStubFetchExit,
+    // bl, w16 = entryPc: PoyoRtPromote(state, pc) at region entry (no allocatable registers live).
+    kStubPromote,
     kStubCount
 };
 static_assert(kStubCount <= 16);

@@ -5,6 +5,7 @@
 #include "base/base.h"
 #include "base/hash.h"
 #include "ir/passes.h"
+#include "ir/passes_tier2.h"
 #include "ir/regalloc.h"
 #include "ir/verify.h"
 #include "mem/guest_map.h"
@@ -52,11 +53,14 @@ bool Shrink(frontend::RegionOptions& o) noexcept {
     return true;
 }
 
-uint64_t HashCodeRanges(const uint8_t* base, const std::vector<ir::CodeRange>& ranges) noexcept {
-    Hasher h;
+uint64_t HashCodeRanges(const uint8_t* base, const std::vector<ir::CodeRange>& ranges,
+                        uint64_t seed = 0) noexcept {
+    Hasher h(seed);
     for (const ir::CodeRange& c : ranges) h.AddBytes(base + c.start, c.end - c.start);
     return h.Finish();
 }
+
+constexpr uint64_t kCodeHashSeed2 = 0x9E3779B97F4A7C15ull;
 
 }  // namespace
 
@@ -77,6 +81,7 @@ bool Runtime::Init(std::string* error) noexcept {
     if (!memory_) return false;
     bus_ = MakeBus(this, false);
     pageHead_.assign(kPages, kNil);
+    noFoldPages_.assign(kPages, 0);
     if (!options_.jit) return true;
     std::unique_ptr<backend::Backend> backend = CreateHostBackend();
     if (!backend) return true;  // no backend for this host: IR-interpreter mode
@@ -86,6 +91,7 @@ bool Runtime::Init(std::string* error) noexcept {
     symbols.lookup = &PoyoRtLookup;
     symbols.hook = &PoyoRtHook;
     symbols.gqrWrite = &PoyoRtGqrWrite;
+    symbols.promote = &PoyoRtPromote;
     symbols.gatherPipe = pipe_;
     symbols.skipUnchangedCodeStores = true;
     std::string why;
@@ -146,7 +152,21 @@ void Runtime::RegisterLocked(uint32_t id, const std::vector<ir::CodeRange>& code
     };
     add(r.entryPc, r.entryPc + 4);
     for (const ir::CodeRange& c : code) add(c.start & ~3u, (c.end + 3) & ~3u);
+    if (r.ranges.size() > 1) {
+        std::sort(r.ranges.begin(), r.ranges.end(),
+                  [](const ir::CodeRange& a, const ir::CodeRange& b) { return a.start < b.start; });
+        size_t w = 0;
+        for (size_t i = 0; i < r.ranges.size(); ++i) {
+            if (w > 0 && r.ranges[i].start <= r.ranges[w - 1].end) {
+                if (r.ranges[i].end > r.ranges[w - 1].end) r.ranges[w - 1].end = r.ranges[i].end;
+            } else {
+                r.ranges[w++] = r.ranges[i];
+            }
+        }
+        r.ranges.resize(w);
+    }
     r.codeHash = HashCodeRanges(memory_->base(), r.ranges);
+    r.codeHash2 = HashCodeRanges(memory_->base(), r.ranges, kCodeHashSeed2);
     for (const ir::CodeRange& c : r.ranges) {
         memory_->MarkCode(c.start, c.end - c.start);
         memory_->SetPolicy(c.start, c.end - c.start, layout::kPolicyCode);
@@ -196,6 +216,7 @@ Region* Runtime::BuildIrLocked(uint32_t pc, bool original) noexcept {
 
 Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original) noexcept {
     *exhausted = false;
+    const bool directTier2 = !original && DirectTier2ActiveLocked();
     frontend::RegionOptions opt = CompileOptionsLocked();
     const ir::TargetRegs& target = backend_->Target();
     std::string error;
@@ -209,14 +230,44 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         if (!ir::Verify(f, &error)) Fatal("PoyoPC: the region at %08X does not verify: %s", pc, error.c_str());
 #endif
         ir::RunDefaultPasses(f);
-        if (ir::SpecializeGqr(f, GqrAssumptionLocked()) > 0 && ir::LowerFloatPsqK(f)) {
-            ir::EliminateDeadCode(f);
-            if (ir::ForwardGuestMemory(f)) ir::EliminateDeadCode(f);
-            if (ir::CoalesceStores(f)) ir::EliminateDeadCode(f);
-            if (ir::CoalesceLoads(f)) ir::EliminateDeadCode(f);
-            if (ir::PairMemoryOps(f)) ir::EliminateDeadCode(f);
+        uint8_t rawGqrMask = 0, rawSdaMask = 0;
+        for (const ir::Block& blk : f.blocks) {
+            for (ir::ValueId v : blk.insts) {
+                const ir::Inst& in = f.insts[v];
+                if (in.op != ir::Op::LoadReg) continue;
+                const uint32_t gn = static_cast<uint32_t>(in.imm) - static_cast<uint32_t>(ir::Reg::Gqr0);
+                if (gn < 8u) rawGqrMask |= static_cast<uint8_t>(1u << gn);
+                else if (in.imm == static_cast<uint64_t>(ir::GprReg(2))) rawSdaMask |= 1u;
+                else if (in.imm == static_cast<uint64_t>(ir::GprReg(13))) rawSdaMask |= 2u;
+            }
         }
-        ir::FuseCompareBranches(f);
+        if (directTier2) {
+            if (ir::SpecializeGqr(f, GqrAssumptionLocked()) > 0) ir::LowerFloatPsqK(f);
+            ir::SpecializeSda(f, SdaAssumptionLocked());
+            auto readBusWord = [](void* u, uint32_t addr, uint32_t* out) noexcept -> bool {
+                const auto* b = static_cast<const Bus*>(u);
+                if (!guest::IsRam(addr)) return false;
+                uint32_t raw = 0;
+                std::memcpy(&raw, b->base + (addr & layout::kWindowMask), 4);
+                *out = Bswap32(raw);
+                return true;
+            };
+            ir::EliminateDeadCallStores(f, readBusWord, &bus_, opt.isHooked, opt.hookUser);
+            ir::RunTier2Passes(f);
+#if !defined(NDEBUG)
+            if (!ir::Verify(f, &error))
+                Fatal("PoyoPC: Tier 2 region at %08X does not verify: %s", pc, error.c_str());
+#endif
+        } else {
+            if (ir::SpecializeGqr(f, GqrAssumptionLocked()) > 0 && ir::LowerFloatPsqK(f)) {
+                ir::EliminateDeadCode(f);
+                if (ir::ForwardGuestMemory(f)) ir::EliminateDeadCode(f);
+                if (ir::CoalesceStores(f)) ir::EliminateDeadCode(f);
+                if (ir::CoalesceLoads(f)) ir::EliminateDeadCode(f);
+                if (ir::PairMemoryOps(f)) ir::EliminateDeadCode(f);
+            }
+            ir::FuseCompareBranches(f);
+        }
         ir::Allocation alloc;
         if (!ir::Allocate(f, target, alloc, &error)) {
             if (!Shrink(opt)) break;
@@ -229,21 +280,57 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
             return nullptr;
         }
         __atomic_store_n(exec_->Data(validity), uint8_t{1}, __ATOMIC_RELEASE);
+        uint32_t promoteCounter = 0;
+        bool hasLoop = false;
+        if (options_.tier2 && options_.tier2Threshold > 0 && !original) {
+            bool hasCall = false, hasSda = false;
+            std::vector<uint32_t> rpoIdx(f.blocks.size(), ~0u);
+            for (uint32_t i = 0; i < alloc.order.size(); ++i) rpoIdx[alloc.order[i]] = i;
+            for (ir::BlockId b : alloc.order) {
+                ir::BlockId succ[2];
+                const uint32_t ns = ir::Successors(f, b, succ);
+                for (uint32_t k = 0; k < ns; ++k)
+                    if (rpoIdx[succ[k]] <= rpoIdx[b]) hasLoop = true;
+                for (ir::ValueId v : f.blocks[b].insts) {
+                    const ir::Inst& in = f.insts[v];
+                    if (in.op == ir::Op::Call || in.op == ir::Op::CallIndirect) hasCall = true;
+                    if (in.op == ir::Op::LoadReg &&
+                        (in.imm == static_cast<uint64_t>(ir::GprReg(2)) ||
+                         in.imm == static_cast<uint64_t>(ir::GprReg(13))))
+                        hasSda = true;
+                }
+            }
+            const bool trivialGetter = !hasLoop && !hasCall && !hasSda && f.blocks.size() == 1 && f.insts.size() < 24;
+            if (!trivialGetter) {
+                promoteCounter = exec_->AllocData(4, 4);
+                if (promoteCounter == ExecMemory::kNoSpace) {
+                    *exhausted = true;
+                    return nullptr;
+                }
+                const uint32_t initThr =
+                    hasLoop ? std::max<uint32_t>(16u, options_.tier2Threshold / 8u) : options_.tier2Threshold;
+                __atomic_store_n(reinterpret_cast<uint32_t*>(exec_->Data(promoteCounter)), initThr, __ATOMIC_RELEASE);
+            }
+        }
         backend::RegionEnv env;
         env.exec = exec_.get();
         env.stubs = stubs_;
         env.validityData = validity;
         env.gatherPipe = pipe_;
         env.isOriginal = original;
+        env.tier2 = directTier2;
+        env.promoteCounter = promoteCounter;
         env.linkSlot = &LinkSlotCallback;
         env.linkSlotUser = this;
         backend::CompiledCode code;
-        const bool emptyArena = exec_->codeUsed() <= stubs_.end && exec_->coldUsed() == 0;
+        const bool emptyArena = exec_->codeUsed() <= stubs_.end && exec_->tier2Used() == 0 && exec_->coldUsed() == 0;
         if (!backend_->Compile(f, alloc, env, code, &error)) {
             // Out of arena, or a construct the backend cannot emit at this size. A full arena is told apart by the
             // room left: less than a generous estimate of this region's code. A region that does not fit an empty
             // arena is too big, not a reason to flush (that would loop): it shrinks like a refused one.
-            const uint64_t hotRoom = exec_->hotCapacity() - exec_->codeUsed();
+            const uint64_t hotRoom = env.tier2 && exec_->tier2Capacity() > 0
+                                         ? (exec_->tier2Capacity() - exec_->tier2Used())
+                                         : (exec_->hotCapacity() - exec_->codeUsed());
             const uint64_t coldRoom = exec_->coldCapacity() - exec_->coldUsed();
             const uint64_t dataRoom = exec_->dataCapacity() - exec_->dataUsed();
             const uint64_t need = std::max<uint64_t>(16u << 10, uint64_t{64} * f.insts.size());
@@ -263,21 +350,39 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         r.codeOffset = code.offset;
         r.validity = validity;
         r.original = original;
+        r.tier2 = directTier2;
+        r.unspecGqrMask = static_cast<uint8_t>(rawGqrMask & ~f.gqrMask);
+        r.unspecSdaMask = static_cast<uint8_t>(rawSdaMask & ~f.sdaMask);
         GqrDependLocked(r, f.gqrMask);
+        SdaDependLocked(r, f.sdaMask);
         RegisterLocked(id, f.code);
         ++counters_.nativeRegions;
-        PerfMapAdd(exec_->Executable(code.offset), code.size, original ? "poyo_orig" : "poyo", pc);
+        PerfMapAdd(exec_->Executable(code.offset), code.size,
+                   original ? "poyo_orig" : (directTier2 ? "poyo_t2" : "poyo"), pc);
         if (code.coldSize > 0)
             PerfMapAdd(exec_->Executable(code.coldOffset), code.coldSize, "poyo_cold", pc);
         if (disk_ && !original) {  // a RunOriginal region's shape depends on its entry being hooked: not stored
             RegionRecord rec;
             frontend::RegionShape shape;
-            if (frontend::DiscoverRegion(bus_, pc, opt, shape) &&
-                MakeRecord(f, opt, requestHash, code, *exec_, stubs_, validity, std::move(shape), rec,
-                           &LinkSlotCallback, this))
-                Persist(rec);
-            else
+            if (frontend::DiscoverRegion(bus_, pc, opt, shape)) {
+                if (shape.code.size() != f.code.size() ||
+                    !std::equal(shape.code.begin(), shape.code.end(), f.code.begin(),
+                                [](const ir::CodeRange& a, const ir::CodeRange& b) {
+                                    return a.start == b.start && a.end == b.end;
+                                })) {
+                    shape.code = f.code;
+                    shape.words.clear();
+                    for (const ir::CodeRange& cr : shape.code)
+                        for (uint32_t a = cr.start; a != cr.end; a += 4) shape.words.push_back(BusRead32(bus_, a));
+                }
+                if (MakeRecord(f, opt, requestHash, code, *exec_, stubs_, validity, std::move(shape), rec,
+                               &LinkSlotCallback, this, promoteCounter, directTier2, hasLoop))
+                    Persist(rec);
+                else
+                    ++counters_.unportable;
+            } else {
                 ++counters_.unportable;
+            }
         }
         return &r;
     }
@@ -301,7 +406,8 @@ Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative) noexcept {
         return BuildIrLocked(pc);
     }
     bool exhausted = false;
-    Region* r = disk_ ? LoadFromDiskLocked(pc, &exhausted) : nullptr;
+    Region* r = ParkReviveOrStagedLocked(pc, &exhausted);
+    if (!r && !exhausted && disk_) r = LoadFromDiskLocked(pc, &exhausted);
     if (!r && !exhausted) r = CompileNativeLocked(pc, &exhausted);
     if (exhausted) {
         arenaFull_ = true;
@@ -375,7 +481,132 @@ void Runtime::UnpublishLocked(uint32_t canon, uint32_t offset) noexcept {
     }
 }
 
-void Runtime::KillLocked(uint32_t id) noexcept {
+void Runtime::ParkLocked(Region& r) noexcept {
+    if (r.original || r.codeOffset == kNoCode || r.ranges.empty()) return;
+    constexpr size_t kMaxParkedPcs = 4096;
+    constexpr size_t kMaxVersionsPerPc = 3;
+    uint32_t idx = parkedMap_.Find(r.canon);
+    if (idx == FlatMap::kNone) {
+        if (parkedBuckets_.size() >= kMaxParkedPcs) ClearParkedLocked();
+        idx = static_cast<uint32_t>(parkedBuckets_.size());
+        parkedBuckets_.emplace_back();
+        parkedMap_.Set(r.canon, idx);
+    }
+    auto& entries = parkedBuckets_[idx].entries;
+    for (ParkedRegion& e : entries) {
+        if (e.codeHash == r.codeHash && e.codeHash2 == r.codeHash2 && e.entryPc == r.entryPc) {
+            if (r.tier2 || !e.tier2) {
+                e.codeOffset = r.codeOffset;
+                e.validity = r.validity;
+                e.gqrMask = r.gqrMask;
+                e.sdaMask = r.sdaMask;
+                e.tier2 = r.tier2;
+                e.ranges = std::move(r.ranges);
+            }
+            return;
+        }
+    }
+    if (entries.size() >= kMaxVersionsPerPc) entries.erase(entries.begin());
+    ParkedRegion p;
+    p.entryPc = r.entryPc;
+    p.canon = r.canon;
+    p.codeOffset = r.codeOffset;
+    p.validity = r.validity;
+    p.gqrMask = r.gqrMask;
+    p.sdaMask = r.sdaMask;
+    p.tier2 = r.tier2;
+    p.codeHash = r.codeHash;
+    p.codeHash2 = r.codeHash2;
+    p.ranges = std::move(r.ranges);
+    entries.push_back(std::move(p));
+}
+
+Region* Runtime::ReviveLocked(uint32_t pc) noexcept {
+    if (parkedBuckets_.empty()) return nullptr;
+    const uint32_t canon = guest::Canonical(pc);
+    const uint32_t idx = parkedMap_.Find(canon);
+    if (idx == FlatMap::kNone) return nullptr;
+    auto& entries = parkedBuckets_[idx].entries;
+    const uint8_t* base = memory_->base();
+    size_t best = entries.size();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const ParkedRegion& p = entries[i];
+        if (p.entryPc != pc) continue;
+        if (HashCodeRanges(base, p.ranges) != p.codeHash ||
+            HashCodeRanges(base, p.ranges, kCodeHashSeed2) != p.codeHash2)
+            continue;
+        if (HookInRangesLocked(p.ranges)) continue;
+        if (best == entries.size() || (p.tier2 && !entries[best].tier2)) best = i;
+    }
+    if (best == entries.size()) return nullptr;
+    ParkedRegion p = std::move(entries[best]);
+    entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(best));
+    __atomic_store_n(exec_->Data(p.validity), uint8_t{1}, __ATOMIC_RELEASE);
+    const uint32_t id = NewRegionLocked();
+    Region& r = *regions_[id];
+    r.entryPc = p.entryPc;
+    r.canon = p.canon;
+    r.codeOffset = p.codeOffset;
+    r.validity = p.validity;
+    r.tier2 = p.tier2;
+    GqrDependLocked(r, p.gqrMask);
+    SdaDependLocked(r, p.sdaMask);
+    RegisterLocked(id, p.ranges);
+    return &r;
+}
+
+void Runtime::ClearStagedLocked() noexcept {
+    stagedMap_.Clear();
+    staged_.clear();
+}
+
+Region* Runtime::ParkReviveOrStagedLocked(uint32_t pc, bool* exhausted) noexcept {
+    if (Region* r = ReviveLocked(pc)) return r;
+    if (staged_.empty()) return nullptr;
+    const uint32_t canon = guest::Canonical(pc);
+    const uint32_t idx = stagedMap_.Find(canon);
+    if (idx == FlatMap::kNone) return nullptr;
+    stagedMap_.Erase(canon);
+    std::unique_ptr<RegionRecord> rec = std::move(staged_[idx]);
+    if (!rec || rec->entryPc != pc) return nullptr;
+    // If this record was precompiled before r2/r13 or GQR0..7 initialized (Tier 1 or unspecialized reads),
+    // discard it so CompileNativeLocked compiles a fresh specialized Tier 2 region in place.
+    if (DirectTier2ActiveLocked()) {
+        if (!rec->tier2) return nullptr;
+        const uint8_t knownGqr = static_cast<uint8_t>(gqr_.known & ~gqr_.dynamic);
+        if (rec->unspecGqrMask & knownGqr) return nullptr;
+        const uint8_t knownSda = static_cast<uint8_t>(gqr_.sdaKnown & ~gqr_.sdaDynamic);
+        const uint8_t nonZeroSda = static_cast<uint8_t>((gqr_.sdaValue[0] != 0 ? 1u : 0u) |
+                                                        (gqr_.sdaValue[1] != 0 ? 2u : 0u));
+        if (rec->unspecSdaMask & knownSda & nonZeroSda) return nullptr;
+    }
+    return InstallLocked(*rec, exhausted);
+}
+
+void Runtime::ClearParkedLocked() noexcept {
+    parkedMap_.Clear();
+    parkedBuckets_.clear();
+}
+
+void Runtime::DropParkedByGqrLocked(uint8_t bit) noexcept {
+    for (auto& b : parkedBuckets_) {
+        b.entries.erase(
+            std::remove_if(b.entries.begin(), b.entries.end(),
+                           [bit](const ParkedRegion& p) { return (p.gqrMask & bit) != 0; }),
+            b.entries.end());
+    }
+}
+
+void Runtime::DropParkedBySdaLocked(uint8_t bit) noexcept {
+    for (auto& b : parkedBuckets_) {
+        b.entries.erase(
+            std::remove_if(b.entries.begin(), b.entries.end(),
+                           [bit](const ParkedRegion& p) { return (p.sdaMask & bit) != 0; }),
+            b.entries.end());
+    }
+}
+
+void Runtime::KillLocked(uint32_t id, bool park) noexcept {
     Region& r = *regions_[id];
     if (!r.live) return;
     r.live = false;
@@ -406,6 +637,7 @@ void Runtime::KillLocked(uint32_t id) noexcept {
         }
     }
     if (r.codeOffset != kNoCode) {
+        if (park) ParkLocked(r);
         // Nothing refers to a native region's metadata once it is unlinked (its code stays in the arena until the
         // next reclaim).
         regions_[id].reset();
@@ -448,7 +680,7 @@ bool Runtime::InvalidateLocked(uint32_t address, uint32_t size, uint32_t current
     for (uint32_t id : victims) {
         if (!regions_[id] || !regions_[id]->live) continue;
         hit |= current == kNil || id == current;
-        KillLocked(id);
+        KillLocked(id, /*park=*/true);
     }
     return hit;
 }
@@ -469,6 +701,8 @@ void Runtime::FreeRetiredLocked() noexcept {
 }
 
 void Runtime::ReclaimLocked() noexcept {
+    ClearParkedLocked();
+    ClearStagedLocked();
     KillAllLocked();
     FreeRetiredLocked();
     pcMap_.Clear();
@@ -490,6 +724,7 @@ void Runtime::ReclaimLocked() noexcept {
     arenaFull_ = false;
     reclaimPending_ = false;
     ++counters_.reclaims;
+    reclaimGen_.fetch_add(1, std::memory_order_release);
     if (backend_) {
         hooks_.ForEach([&](uint32_t canon, uint32_t idx) { (void)PublishHookLocked(canon, hookFns_[idx]); });
     }
@@ -518,6 +753,12 @@ void Runtime::InvalidateRange(uint32_t address, uint32_t size) noexcept {
     InvalidateLocked(address, size, kNil);
 }
 
+void Runtime::InvalidateIfChanged(uint32_t address, uint32_t size) noexcept {
+    if (size == 0 || !memory_->AnyPolicy(address, size, layout::kPolicyCode)) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    InvalidateLocked(address, size, kNil, /*onlyIfChanged=*/true);
+}
+
 void Runtime::Write(uint32_t address, const void* data, uint32_t size) noexcept {
     if (size == 0) return;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -525,7 +766,28 @@ void Runtime::Write(uint32_t address, const void* data, uint32_t size) noexcept 
         const uint8_t* in = static_cast<const uint8_t*>(data);
         const uint8_t* base = memory_->base();
         guest::ForEachSpan(address, size, [&](uint32_t, uint32_t n, uint32_t canonical, bool ram) {
-            if (ram && std::memcmp(base + canonical, in, n) != 0) InvalidateLocked(canonical, n, kNil);
+            if (ram && std::memcmp(base + canonical, in, n) != 0) {
+                for (uint32_t p = canonical >> kPageShift; p <= (canonical + n - 1) >> kPageShift; ++p)
+                    noFoldPages_[p] = 1;
+                InvalidateLocked(canonical, n, kNil);
+            }
+            in += n;
+        });
+    }
+    memory_->Write(address, data, size);
+}
+
+void Runtime::WriteDeferred(uint32_t address, const void* data, uint32_t size) noexcept {
+    if (size == 0) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (memory_->AnyPolicy(address, size, layout::kPolicyCode)) {
+        const uint8_t* in = static_cast<const uint8_t*>(data);
+        const uint8_t* base = memory_->base();
+        guest::ForEachSpan(address, size, [&](uint32_t, uint32_t n, uint32_t canonical, bool ram) {
+            if (ram && std::memcmp(base + canonical, in, n) != 0) {
+                for (uint32_t p = canonical >> kPageShift; p <= (canonical + n - 1) >> kPageShift; ++p)
+                    noFoldPages_[p] = 1;
+            }
             in += n;
         });
     }
@@ -607,6 +869,7 @@ void Runtime::SetHookImpl(uint32_t pc, HookFn fn, void* user, bool leaf) noexcep
         // A new hook: regions that decoded the word may have inlined a call to it or run through it (frontend.h);
         // drop them, so the hook fires from now on. (Updating a registered hook's function needs nothing.)
         InvalidateLocked(canon, 4, kNil);
+        ClearParkedLocked();
         // Reuse a cleared slot (embedders may set and clear hooks every frame).
         for (i = 0; i < hookFns_.size() && hookFns_[i].fn; ++i) {
         }
@@ -712,7 +975,11 @@ bool Runtime::SlowStore(Entry* e, uint32_t address, const uint8_t* bytes, uint32
         const uint8_t* in = bytes;
         const uint8_t* base = memory_->base();
         guest::ForEachSpan(address, size, [&](uint32_t, uint32_t n, uint32_t canonical, bool ram) {
-            if (ram && std::memcmp(base + canonical, in, n) != 0) changed = true;
+            if (ram && std::memcmp(base + canonical, in, n) != 0) {
+                changed = true;
+                for (uint32_t p = canonical >> kPageShift; p <= (canonical + n - 1) >> kPageShift; ++p)
+                    noFoldPages_[p] = 1;
+            }
             in += n;
         });
         if (!changed) return false;
@@ -823,7 +1090,7 @@ void PerfMapEmitStubs(const ExecMemory& exec, const backend::StubOffsets& stubs)
         "poyo_stub_store1",  "poyo_stub_store2",  "poyo_stub_store4",  "poyo_stub_store8",
         "poyo_stub_snan",    "poyo_stub_d2s",     "poyo_stub_reset",   "poyo_stub_dispatch",
         "poyo_stub_iexit",   "poyo_stub_gqr",     "poyo_stub_psqld0",  "poyo_stub_psqld1",
-        "poyo_stub_psqst0",  "poyo_stub_psqst1",  "poyo_stub_fexit",   "poyo_stub_h15",
+        "poyo_stub_psqst0",  "poyo_stub_psqst1",  "poyo_stub_fexit",   "poyo_stub_promote",
     };
     std::array<Entry, 22> list{};
     size_t n = 0;

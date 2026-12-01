@@ -40,4 +40,28 @@ constexpr uint64_t PsqKImm(uint32_t gqr, bool load, bool w) {
     return (w ? 1u : 0u) | ((half & 7u) << 1) | (((half >> 8) & 0x3Fu) << 4);
 }
 
+// Small-data-area base register specialization: bit 0 = r2 (_SDA2_BASE_), bit 1 = r13 (_SDA_BASE_).
+// Tracked by the runtime with the exact same soundness invariant as GQRs (table check on StoreReg of r2/r13,
+// entry/hook sync, region invalidation on change).
+struct SdaAssumption {
+    uint8_t usable = 0;      // bit 0: r2, bit 1: r13
+    uint32_t value[2] = {};  // value[0] = r2, value[1] = r13
+};
+
+// Replaces entry-like LoadReg(Gpr2) / LoadReg(Gpr13) with ConstI32 when `assume` vouches for them, setting
+// f.sdaMask / f.sdaAssumed to the assumptions actually used. Returns the number of LoadRegs specialized.
+uint32_t SpecializeSda(Function& f, const SdaAssumption& assume);
+
+// Constant-folds loads from constant guest RAM addresses within the PPC .sdata2 window [r2 - 0x8000, r2 + 0x8000)
+// when r2 is assumed (f.sdaMask & 1), the addressed RAM is clean (no dirty bytes on the touched 4 KiB page(s) and not
+// marked forbidden by `isPageForbidden`), and the folded word range is appended to `f.code` (sorted, non-overlapping,
+// coalesced) so the runtime protects those words with kPolicyCode + codeMap + RecordMatches.
+// `readBytes(user, guestAddr, dst, size)` reads `size` guest bytes (big-endian RAM) and returns true if all bytes lie
+// in clean foldable RAM. Returns the number of loads folded.
+using FoldReadFn = bool (*)(void* user, uint32_t guestAddr, uint8_t* dst, uint32_t size) noexcept;
+uint32_t FoldReadOnlySda2(Function& f, FoldReadFn readBytes, void* user);
+
+// Inserts word-aligned [start, end) into `ranges`, keeping it sorted, non-overlapping, and coalesced.
+void MergeCodeRange(std::vector<CodeRange>& ranges, uint32_t start, uint32_t end);
+
 }  // namespace poyopc::ir

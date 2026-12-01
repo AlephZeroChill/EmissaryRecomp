@@ -9,6 +9,7 @@ poyo_library(poyo_ir SOURCES
   eval.cpp
   ir_interp.cpp
   passes.cpp
+  passes_tier2.cpp
   regalloc.cpp
   gqr_specialize.cpp
   lanes.cpp

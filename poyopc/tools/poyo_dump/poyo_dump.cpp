@@ -11,6 +11,7 @@
 #include "frontend/frontend.h"
 #include "ir/gqr_specialize.h"
 #include "ir/passes.h"
+#include "ir/passes_tier2.h"
 #include "ir/print.h"
 #include "ir/regalloc.h"
 #include "mem/guest_memory.h"
@@ -124,7 +125,8 @@ struct Pipeline {
         return true;
     }
 
-    bool Compile(const Bus& bus, uint32_t pc, bool print, uint32_t* guestInsns, uint32_t* hostBytes) {
+    bool Compile(const Bus& bus, uint32_t pc, bool print, uint32_t* guestInsns, uint32_t* hostBytes,
+                 bool tier2 = false) {
         ir::Function f;
         frontend::RegionOptions opt;
         std::string err;
@@ -144,7 +146,23 @@ struct Pipeline {
             if (ir::CoalesceLoads(f)) ir::EliminateDeadCode(f);
             if (ir::PairMemoryOps(f)) ir::EliminateDeadCode(f);
         }
-        ir::FuseCompareBranches(f);
+        if (tier2) {
+            auto readWord = [](void* u, uint32_t addr, uint32_t* out) noexcept -> bool {
+                const auto* b = static_cast<const Bus*>(u);
+                if (!guest::IsRam(addr)) return false;
+                uint32_t raw = 0;
+                std::memcpy(&raw, b->base + (addr & layout::kWindowMask), 4);
+                *out = Bswap32(raw);
+                return true;
+            };
+            if (ir::EliminateDeadCallStores(f, readWord, const_cast<Bus*>(&bus)) > 0) {
+                ir::EliminateDeadCode(f);
+            }
+            if (ir::FoldBswapLoads(f)) ir::EliminateDeadCode(f);
+            ir::FuseCompareBranches(f);
+        } else {
+            ir::FuseCompareBranches(f);
+        }
         g_times.ns[1] += NsSince(t);
         if (print) std::printf("==== IR (passes)\n%s\n", ir::Print(f).c_str());
         ir::Allocation a;
@@ -221,8 +239,12 @@ int main(int argc, char** argv) {
     const Bus bus = mem->MakeBus();
     Pipeline p;
     if (!p.Init()) return 1;
+    bool tier2 = false;
+    for (int i = 2; i < argc; ++i)
+        if (std::strcmp(argv[i], "--tier2") == 0) tier2 = true;
     if (std::strcmp(argv[2], "--stats") == 0) {
-        const uint32_t limit = argc > 3 ? static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 0)) : 1000000;
+        const uint32_t limit =
+            (argc > 3 && std::strcmp(argv[3], "--tier2") != 0) ? static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 0)) : 1000000;
         std::vector<uint32_t> entries;
         for (auto [addr, size] : text)
             for (uint32_t a = addr; a < addr + size; a += 4) {
@@ -238,7 +260,7 @@ int main(int argc, char** argv) {
         for (uint32_t pc : entries) {
             if (n >= limit) break;
             uint32_t gi = 0, hb = 0;
-            if (p.Compile(bus, pc, false, &gi, &hb)) g += gi, h += hb, ++n;
+            if (p.Compile(bus, pc, false, &gi, &hb, tier2)) g += gi, h += hb, ++n;
         }
         std::printf("%" PRIu64 " regions, %" PRIu64 " guest instructions, %" PRIu64 " host bytes (%.2f bytes/insn)\n",
                     n, g, h, g ? double(h) / double(g) : 0.0);
@@ -273,5 +295,5 @@ int main(int argc, char** argv) {
         return 0;
     }
     uint32_t gi = 0, hb = 0;
-    return p.Compile(bus, static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 16)), true, &gi, &hb) ? 0 : 1;
+    return p.Compile(bus, static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 16)), true, &gi, &hb, tier2) ? 0 : 1;
 }

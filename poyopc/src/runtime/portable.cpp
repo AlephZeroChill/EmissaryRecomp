@@ -162,6 +162,10 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 if (r.target > hotSize) return Fail(why, "hot target out of hot bytes");
                 target = rx + hotOffset + r.target;
                 break;
+            case PClass::PromoteCounter:
+                if (at.promoteCounter == 0) return Fail(why, "promote counter missing");
+                target = data + at.promoteCounter;
+                break;
             default: return Fail(why, "bad relocation class");
         }
         uint8_t* f = bytes + r.offset;
@@ -181,7 +185,8 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 Put64(f, static_cast<uint64_t>(target));
                 break;
             case PKind::A64Adrp: {
-                if (r.cls != PClass::Validity && r.cls != PClass::Const) return Fail(why, "adrp to code");
+                if (r.cls != PClass::Validity && r.cls != PClass::Const && r.cls != PClass::PromoteCounter)
+                    return Fail(why, "adrp to code");
                 const int64_t pages = (target >> 12) - (here >> 12);
                 if (pages < -(int64_t{1} << 20) || pages >= (int64_t{1} << 20)) return Fail(why, "adrp out of reach");
                 const uint32_t v = static_cast<uint32_t>(pages);
@@ -215,6 +220,11 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
 bool DataClass(uint32_t dataOffset, const Placement& at, PortableReloc& p) noexcept {
     if (dataOffset == at.validity) {
         p.cls = PClass::Validity;
+        p.target = 0;
+        return true;
+    }
+    if (at.promoteCounter != 0 && dataOffset == at.promoteCounter) {
+        p.cls = PClass::PromoteCounter;
         p.target = 0;
         return true;
     }
@@ -405,7 +415,7 @@ bool Place(const PortableCode& code, const Placement& at, uint32_t* offset, bool
     std::vector<uint8_t> buf = code.bytes;
     std::vector<uint8_t> coldBuf = code.coldBytes;
     ExecMemory& ex = *at.exec;
-    const uint32_t off = ex.AllocCode(size, 16);
+    const uint32_t off = at.tier2 ? ex.AllocTier2(size, 16) : ex.AllocCode(size, 16);
     if (off == ExecMemory::kNoSpace) {
         *full = true;
         return Fail(why, "code arena full");
@@ -440,10 +450,15 @@ constexpr uint32_t kMaxCode = 64u << 20;
 constexpr uint32_t kMaxRelocs = 1u << 22;
 constexpr size_t kFixedBytes = 4 + 4 + 8 + 8 + 12 + 4 * 5;  // 60
 // Record flags:
-//   kFlagGqr:  the reserved word holds the GQR mask and 8 assumed GQR values follow the fixed part.
-//   kFlagCold: a uint32_t coldSize follows (after GQR if present), and padded cold bytes follow hot bytes.
+//   kFlagGqr:   the reserved word holds the GQR mask and 8 assumed GQR values follow the fixed part.
+//   kFlagCold:  a uint32_t coldSize follows (after GQR if present), and padded cold bytes follow hot bytes.
+//   kFlagSda:   3 uint32_t words (sdaMask, sdaAssumed[0], sdaAssumed[1]) follow coldSize (if present).
+//   kFlagTier2: region was compiled with the Tier 2 optimizing pipeline (placed in ExecMemory::AllocTier2).
 constexpr uint32_t kFlagGqr = 1;
 constexpr uint32_t kFlagCold = 2;
+constexpr uint32_t kFlagSda = 4;
+constexpr uint32_t kFlagTier2 = 8;
+constexpr uint32_t kFlagHasLoop = 16;
 constexpr size_t kRelocBytes = 16;
 
 class Writer {
@@ -506,8 +521,10 @@ void SerializeRecord(const RegionRecord& r, std::vector<uint8_t>& out) {
     out.clear();
     Writer w(out);
     const bool hasCold = !r.native.coldBytes.empty();
+    const bool hasSda = r.sdaMask != 0;
     w.U32(r.entryPc);
-    w.U32((r.gqrMask ? kFlagGqr : 0u) | (hasCold ? kFlagCold : 0u));  // flags
+    w.U32((r.gqrMask ? kFlagGqr : 0u) | (hasCold ? kFlagCold : 0u) | (hasSda ? kFlagSda : 0u) |
+          (r.tier2 ? kFlagTier2 : 0u) | (r.hasLoop ? kFlagHasLoop : 0u));  // flags
     w.U64(r.requestHash);
     w.U64(r.contentHash);
     w.U32(r.options.maxInstructions);
@@ -521,6 +538,11 @@ void SerializeRecord(const RegionRecord& r, std::vector<uint8_t>& out) {
     if (r.gqrMask)
         for (uint32_t v : r.gqrAssumed) w.U32(v);
     if (hasCold) w.U32(static_cast<uint32_t>(r.native.coldBytes.size()));
+    if (hasSda) {
+        w.U32(r.sdaMask);
+        w.U32(r.sdaAssumed[0]);
+        w.U32(r.sdaAssumed[1]);
+    }
     for (const ir::CodeRange& c : r.code) {
         w.U32(c.start);
         w.U32(c.end);
@@ -557,7 +579,11 @@ bool ParseRecord(const uint8_t* data, size_t size, RegionRecord& out) noexcept {
     Reader rd(data, size);
     out.entryPc = rd.U32();
     const uint32_t flags = rd.U32();
-    if (flags & ~(kFlagGqr | kFlagCold)) return false;
+    if (flags & ~(kFlagGqr | kFlagCold | kFlagSda | kFlagTier2 | kFlagHasLoop)) return false;
+    out.tier2 = (flags & kFlagTier2) != 0;
+    out.hasLoop = (flags & kFlagHasLoop) != 0;
+    out.unspecGqrMask = 0;
+    out.unspecSdaMask = 0;
     out.requestHash = rd.U64();
     out.contentHash = rd.U64();
     out.options.maxInstructions = rd.U32();
@@ -577,6 +603,17 @@ bool ParseRecord(const uint8_t* data, size_t size, RegionRecord& out) noexcept {
         if (rd.left() < 4) return false;
         coldSize = rd.U32();
         if (coldSize == 0 || coldSize > kMaxCode) return false;
+    }
+    out.sdaMask = 0;
+    out.sdaAssumed[0] = 0;
+    out.sdaAssumed[1] = 0;
+    if (flags & kFlagSda) {
+        if (rd.left() < 12) return false;
+        const uint32_t sm = rd.U32();
+        if (sm == 0 || sm > 3u) return false;
+        out.sdaMask = static_cast<uint8_t>(sm);
+        out.sdaAssumed[0] = rd.U32();
+        out.sdaAssumed[1] = rd.U32();
     }
     if ((out.entryPc & 3) || nWords > kMaxWords || nRanges > nWords || nRanges == 0 || codeSize > kMaxCode ||
         codeSize == 0 || nRelocs > kMaxRelocs)
@@ -618,7 +655,7 @@ bool ParseRecord(const uint8_t* data, size_t size, RegionRecord& out) noexcept {
         p.inCold = inCold != 0;
         p.target = rd.U32();
         p.next = static_cast<int32_t>(rd.U32());
-        if (kind < 1 || kind > 5 || cls < 1 || cls > 7) return false;
+        if (kind < 1 || kind > 5 || cls < 1 || cls > 8) return false;
         if (p.inCold && coldSize == 0) return false;
         p.kind = static_cast<PKind>(kind);
         p.cls = static_cast<PClass>(cls);
@@ -646,6 +683,14 @@ uint64_t GqrRequestHash(uint64_t requestHash, uint8_t mask, const uint32_t* valu
     h.Add64(requestHash);
     h.Add32(mask);
     for (uint32_t n = 0; n < 8; ++n) h.Add32((mask >> n) & 1u ? values[n] : 0u);
+    return h.Finish();
+}
+
+uint64_t Tier2RequestHash(uint64_t requestHash, uint8_t sdaMask, const uint32_t* sdaValues) noexcept {
+    Hasher h(0x5059543252514831ull);  // "PYT2RQH1"
+    h.Add64(requestHash);
+    h.Add32(sdaMask);
+    for (uint32_t k = 0; k < 2; ++k) h.Add32((sdaMask >> k) & 1u ? sdaValues[k] : 0u);
     return h.Finish();
 }
 

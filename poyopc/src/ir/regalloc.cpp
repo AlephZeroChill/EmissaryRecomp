@@ -158,10 +158,12 @@ constexpr uint32_t kNoHome = ~0u;
 bool HomeFits(uint32_t r, Type t) {
     return r < kRegCount && StateRematReg(static_cast<Reg>(r)) && RegType(static_cast<Reg>(r)) == t;
 }
-// Whether the allocation may also write such a value there. Not the GQRs: their StoreReg does more than store (the
-// runtime's GQR table check, jit_abi.h), so it must keep its code, and the runtime may look at their fields.
+// Whether the allocation may also write such a value there. Not the GQRs or tracked SDA bases (r2, r13): their
+// StoreReg does more than store (the runtime's table check, jit_abi.h), so it must keep its code, and the runtime may
+// look at their fields.
 bool WritableHome(uint32_t r, Type t) {
-    return HomeFits(r, t) && !(r >= static_cast<uint32_t>(Reg::Gqr0) && r < static_cast<uint32_t>(Reg::Gqr0) + 8);
+    return HomeFits(r, t) && !(r >= static_cast<uint32_t>(Reg::Gqr0) && r < static_cast<uint32_t>(Reg::Gqr0) + 8) &&
+           r != static_cast<uint32_t>(GprReg(2)) && r != static_cast<uint32_t>(GprReg(13));
 }
 
 bool ReadsAllState(const Inst& inst) {
@@ -459,7 +461,7 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
     Failer fail{error};
     const uint32_t nv = static_cast<uint32_t>(f.insts.size());
     out = Allocation{};
-    out.order = ReversePostOrder(f);
+    out.order = ComputeBlockOrder(f);
     out.loc.assign(nv, Location{});
     out.liveAcross.assign(nv, RegMask{});
 

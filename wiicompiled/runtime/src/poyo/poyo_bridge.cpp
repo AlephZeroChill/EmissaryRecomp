@@ -191,9 +191,19 @@ const char* ExitName(poyopc::ExitKind kind) {
     return "?";
 }
 
+thread_local bool t_deferCodeInv = false;
+thread_local std::vector<std::pair<uint32_t, uint32_t>> t_deferredInv;
+
+void FlushDeferredInvalidations() noexcept {
+    if (t_deferredInv.empty() || !g_engine) return;
+    for (const auto& [addr, sz] : t_deferredInv) g_engine->InvalidateIfChanged(addr, sz);
+    t_deferredInv.clear();
+}
+
 // Runs from `pc` until the activation ends; `call`: as a function call (lr = the engine's sentinel). An `sc` (the
 // SDK's PPCHalt/OSSystemCall paths) goes on after the instruction, as the runtime's OSSystemCall helper did.
 poyopc::RunResult Drive(State& s, uint32_t pc, bool call) {
+    FlushDeferredInvalidations();
     poyopc::RunResult r = call ? g_engine->Call(s, pc) : g_engine->Run(s, pc);
     while (r.kind == poyopc::ExitKind::Syscall) {
         s.gpr[3] = 0;
@@ -486,14 +496,22 @@ poyopc::HookResult GeckoHandlerHook(State& s, void*) noexcept {
         t_bypass = 0;
         return poyopc::HookResult::RunOriginal;
     }
+    const bool prevDefer = t_deferCodeInv;
+    t_deferCodeInv = true;
     try {
         HookScope scope(s);
         BrawlGecko_CodeHandler(&GetPersistentCpuContext());
     } catch (const std::exception& e) {
+        t_deferCodeInv = prevDefer;
+        FlushDeferredInvalidations();
         Fatal(std::string("BrawlGecko_CodeHandler threw: ") + e.what());
     } catch (...) {
+        t_deferCodeInv = prevDefer;
+        FlushDeferredInvalidations();
         Fatal("BrawlGecko_CodeHandler threw");
     }
+    t_deferCodeInv = prevDefer;
+    FlushDeferredInvalidations();
     g_codeGuardGen.fetch_add(1, std::memory_order_acq_rel);
     RefreshCodeGuardsNow();
     return poyopc::HookResult::Return;
@@ -1239,16 +1257,34 @@ void CallGuestOriginal(uint32_t target, CpuContext* ctx) {
     t_bypass = outer;
 }
 
+thread_local bool t_inWriteCode = false;
+
 void HostWrote(uint32_t address, uint32_t size) {
+    if (t_inWriteCode) return;
     NotePossibleCodePatch(address, size);
     if (g_engine && size != 0 && g_memory->AnyPolicy(address, size, poyopc::layout::kPolicyCode))
         g_engine->InvalidateRange(address, size);
 }
 
-void WriteCode(uint32_t address, const void* data, uint32_t size) {
-    g_engine->Write(address, data, size);
+void IcInvalidate(uint32_t address, uint32_t size) {
     NotePossibleCodePatch(address, size);
+    if (g_engine && size != 0 && g_memory->AnyPolicy(address, size, poyopc::layout::kPolicyCode))
+        g_engine->InvalidateIfChanged(address, size);
+}
+
+void WriteCode(uint32_t address, const void* data, uint32_t size) {
+    if (t_deferCodeInv) {
+        if (g_engine && size != 0 && g_memory->AnyPolicy(address, size, poyopc::layout::kPolicyCode))
+            t_deferredInv.emplace_back(address, size);
+        g_engine->WriteDeferred(address, data, size);
+    } else {
+        g_engine->Write(address, data, size);
+    }
+    NotePossibleCodePatch(address, size);
+    const bool prev = t_inWriteCode;
+    t_inWriteCode = true;
     BrawlDirtyMemory::Mark(address, size);
+    t_inWriteCode = prev;
 }
 
 bool NativeCodeIntact(uint32_t address) {
@@ -1294,5 +1330,8 @@ void LogStats(const char* when) {
 namespace BrawlDirtyMemory {
 void PoyoCodeWritten(uint32_t canonical, size_t size) {
     PoyoBridge::HostWrote(canonical, static_cast<uint32_t>(size));
+}
+void PoyoCodeRestored(uint32_t canonical, size_t size) {
+    PoyoBridge::IcInvalidate(canonical, static_cast<uint32_t>(size));
 }
 }  // namespace BrawlDirtyMemory

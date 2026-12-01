@@ -375,7 +375,9 @@ void Emitter::EmitPsqPack(ValueId v) {
 
 void Emitter::EmitGqrStore(ValueId v, uint32_t n) {
     const Inst& in = f_.insts[v];
-    const int32_t d = Disp(RegStateOffset(GqrReg(n)));
+    const Reg reg = n < 8 ? GqrReg(n) : (n == 8 ? GprReg(2) : GprReg(13));
+    const uint32_t tableOff = n < 8 ? env_.stubs.gqrTable + 8 * n : env_.stubs.sdaTable + 8 * (n - 8);
+    const int32_t d = Disp(RegStateOffset(reg));
     const Src s = Get(in.a);
     const Reg64 t = TakeI();
     if (s.kind == SrcKind::Imm) {
@@ -388,9 +390,9 @@ void Emitter::EmitGqrStore(ValueId v, uint32_t n) {
     }
     // ((v ^ value[n]) & mask[n]) != 0: the runtime must hear about it before the region goes on.
     g.xor_(t.cvt32(), dword[rip]);
-    FixData(env_.stubs.gqrTable + 8 * n);
+    FixData(tableOff);
     g.test(dword[rip], t.cvt32());
-    FixData(env_.stubs.gqrTable + 8 * n + 4);
+    FixData(tableOff + 4);
     Label& cold = NewLabel();
     Label& done = NewLabel();
     JccCold(5, cold);  // jnz

@@ -38,6 +38,88 @@ std::vector<BlockId> ReversePostOrder(const Function& f) {
     return std::vector<BlockId>(post.rbegin(), post.rend());
 }
 
+std::vector<BlockId> ComputeBlockOrder(const Function& f) {
+    const uint32_t n = static_cast<uint32_t>(f.blocks.size());
+    if (n <= 2) return ReversePostOrder(f);
+    const Dominators dom = ComputeDominators(f);
+    // Compute natural loop nesting depth for each block via backedges (u -> h where h dominates u).
+    std::vector<uint16_t> loopDepth(n, 0);
+    std::vector<uint8_t> inLoop(n, 0);
+    std::vector<BlockId> work;
+    for (BlockId u = 0; u < n; ++u) {
+        if (!dom.Reachable(u)) continue;
+        BlockId succ[2];
+        const uint32_t ns = Successors(f, u, succ);
+        for (uint32_t k = 0; k < ns; ++k) {
+            const BlockId h = succ[k];
+            if (h >= n || !dom.Dominates(h, u)) continue;
+            work.clear();
+            inLoop[h] = 1;
+            ++loopDepth[h];
+            if (u != h && !inLoop[u]) {
+                inLoop[u] = 1;
+                ++loopDepth[u];
+                work.push_back(u);
+            }
+            while (!work.empty()) {
+                const BlockId x = work.back();
+                work.pop_back();
+                for (BlockId p : f.blocks[x].preds) {
+                    if (p < n && dom.Reachable(p) && !inLoop[p]) {
+                        inLoop[p] = 1;
+                        ++loopDepth[p];
+                        work.push_back(p);
+                    }
+                }
+            }
+            // Clear only touched markers (loop headers are few).
+            std::fill(inLoop.begin(), inLoop.end(), 0);
+        }
+    }
+    // Cold exit score: blocks outside loops ending in HostExit / Exit / ExitIndirect / Return go later in layout.
+    auto priority = [&](BlockId b) -> int {
+        const Op top = f.insts[f.blocks[b].insts.back()].op;
+        int score = static_cast<int>(loopDepth[b]) * 4;
+        if (loopDepth[b] == 0) {
+            if (top == Op::HostExit) score -= 3;
+            else if (top == Op::Exit || top == Op::ExitIndirect || top == Op::Return) score -= 2;
+        }
+        return score;
+    };
+    std::vector<BlockId> post;
+    post.reserve(n);
+    std::vector<uint8_t> state(n, 0);
+    struct Frame {
+        BlockId b;
+        uint32_t next;
+        uint32_t count;
+        BlockId succ[2];
+    };
+    std::vector<Frame> stack;
+    auto push = [&](BlockId b) {
+        Frame fr{b, 0, 0, {kNoBlock, kNoBlock}};
+        fr.count = Successors(f, b, fr.succ);
+        // In reversed postorder, the successor explored LAST lands immediately after `b`.
+        // Explore lower-priority (cold / loop-exit) successor FIRST so hotter / in-loop successor falls through!
+        if (fr.count == 2 && priority(fr.succ[0]) > priority(fr.succ[1])) std::swap(fr.succ[0], fr.succ[1]);
+        state[b] = 1;
+        stack.push_back(fr);
+    };
+    push(0);
+    while (!stack.empty()) {
+        Frame& top = stack.back();
+        if (top.next < top.count) {
+            const BlockId s = top.succ[top.next++];
+            if (s < n && state[s] == 0) push(s);
+            continue;
+        }
+        state[top.b] = 2;
+        post.push_back(top.b);
+        stack.pop_back();
+    }
+    return std::vector<BlockId>(post.rbegin(), post.rend());
+}
+
 bool Dominators::Dominates(BlockId a, BlockId b) const {
     if (!Reachable(a) || !Reachable(b)) return false;
     while (true) {

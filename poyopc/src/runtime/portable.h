@@ -54,7 +54,16 @@ enum class PKind : uint8_t {
     A64B26 = 4,    // B / BL imm26 at offset
     A64Abs64 = 5,  // MOVZ + 3 MOVK (imm16 at bits 5..20) at offset
 };
-enum class PClass : uint8_t { Stub = 1, Validity = 2, Const = 3, Symbol = 4, LinkSlot = 5, ColdCode = 6, HotCode = 7 };
+enum class PClass : uint8_t {
+    Stub = 1,
+    Validity = 2,
+    Const = 3,
+    Symbol = 4,
+    LinkSlot = 5,
+    ColdCode = 6,
+    HotCode = 7,
+    PromoteCounter = 8,
+};
 
 struct PortableReloc {
     uint32_t offset = 0;  // field position from the start of the region's hot (or cold) code
@@ -78,6 +87,8 @@ struct Placement {
     uint32_t validity = 0;  // data-arena offset of the region's validity byte
     uint32_t (*linkSlot)(void* user, uint32_t canon) noexcept = nullptr;
     void* linkSlotUser = nullptr;
+    bool tier2 = false;     // true: place hot code in ExecMemory::AllocTier2
+    uint32_t promoteCounter = 0;  // data-arena offset of Tier 1 entry countdown (0 = none)
 };
 
 // Field width in bytes of a relocation kind (0: not a kind of this host).
@@ -105,11 +116,18 @@ struct RegionRecord {
     // of one region under different assumptions are distinct cache entries.
     uint8_t gqrMask = 0;
     uint32_t gqrAssumed[8] = {};
+    uint8_t sdaMask = 0;
+    uint32_t sdaAssumed[2] = {};
+    bool tier2 = false;
+    bool hasLoop = false;
+    uint8_t unspecGqrMask = 0;  // in-memory only (not serialized): GQRs read unspecialized at Precompile time
+    uint8_t unspecSdaMask = 0;  // in-memory only (not serialized): r2/r13 read unspecialized at Precompile time
     PortableCode native;
 };
 
-// The requestHash of a region compiled under GQR assumptions (mask != 0): the plain one with the assumptions mixed in.
+// The requestHash of a region compiled under GQR / SDA / Tier 2 assumptions: distinct cache entries.
 uint64_t GqrRequestHash(uint64_t requestHash, uint8_t mask, const uint32_t* values) noexcept;
+uint64_t Tier2RequestHash(uint64_t requestHash, uint8_t sdaMask, const uint32_t* sdaValues) noexcept;
 
 // Record body (little-endian, versioned by the cache directory's fingerprint). Parse validates every count, size
 // and field against the body's length and the host's relocation kinds; it never reads out of bounds.

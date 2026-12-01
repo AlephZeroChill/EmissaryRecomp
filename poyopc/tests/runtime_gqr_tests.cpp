@@ -905,3 +905,194 @@ TEST(RuntimeGqr_SpecializePass) {
         CHECK_EQ(f.gqrMask, 0x20u);
     }
 }
+
+TEST(Runtime_Tier2PromotionAndSda) {
+    // End-to-end Tier 1 -> Tier 2 background promotion with multi-level non-leaf inlining, SDA r2/r13
+    // specialization, .sdata2 float constant folding, and live invalidation when r2 or .sdata2 changes.
+    poyopc::EngineOptions opt;
+    opt.jit = true;
+    opt.tier2 = true;
+    opt.tier2Threshold = 16;
+    opt.compileThreads = 2;
+    auto m = Machine::Create(Mode::Native, opt);
+    if (!m || !Native(*m)) return;
+
+    constexpr uint32_t kMain = 0x80004000u;
+    constexpr uint32_t kMid = 0x80004200u;
+    constexpr uint32_t kLeaf = 0x80004400u;
+    constexpr uint32_t kMutateR2 = 0x80004600u;
+    constexpr uint32_t kR2Base = 0x80028000u;
+    constexpr uint32_t kSdata2Slot = kR2Base - 0x10u;  // 0x80027FF0 (clean page)
+
+    // Write float 2.5f (0x40200000) into .sdata2 slot.
+    m->Write32(kSdata2Slot, 0x40200000u);
+
+    // kLeaf: lfs f2, -16(r2); fadds f1, f1, f2; blr
+    {
+        Asm a(kLeaf);
+        a.Word((48u << 26) | (2u << 21) | (r2 << 16) | (static_cast<uint32_t>(-16) & 0xFFFFu));  // lfs f2, -16(r2)
+        a.Word((59u << 26) | (1u << 21) | (1u << 16) | (2u << 11) | (21u << 1));                 // fadds f1, f1, f2
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+    // kMid (non-leaf!): stwu r1, -16(r1); mflr r0; stw r0, 20(r1); bl kLeaf; lwz r0, 20(r1); mtlr r0; addi r1, r1, 16; blr
+    {
+        Asm a(kMid);
+        a.stwu(r1, -16, r1);
+        a.mflr(r0);
+        a.stw(r0, 20, r1);
+        a.blTo(kLeaf);
+        a.lwz(r0, 20, r1);
+        a.mtlr(r0);
+        a.addi(r1, r1, 16);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+    // kMain: stwu r1, -16(r1); mflr r0; stw r0, 20(r1); bl kMid; bl kMid; lwz r0, 20(r1); mtlr r0; addi r1, r1, 16; blr
+    {
+        Asm a(kMain);
+        a.stwu(r1, -16, r1);
+        a.mflr(r0);
+        a.stw(r0, 20, r1);
+        a.blTo(kMid);
+        a.blTo(kMid);
+        a.lwz(r0, 20, r1);
+        a.mtlr(r0);
+        a.addi(r1, r1, 16);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+    // kMutateR2: addi r2, r2, 4; blr
+    {
+        Asm a(kMutateR2);
+        a.addi(r2, r2, 4);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+
+    auto initState = [&](uint32_t r2Val) {
+        State s = NewState();
+        s.gpr[2] = r2Val;
+        s.fpr[1].ps0 = 1.0;
+        s.fpr[1].ps1 = 1.0;
+        return s;
+    };
+
+    // Call 24 times (> tier2Threshold = 16) to trigger background Tier 2 promotion.
+    for (int i = 0; i < 24; ++i) CallAndCompare(*m, initState(kR2Base), kMain, "tier2 warmup");
+    m->engine->WaitForPrecompile();
+    const poyopc::CompileStats cs = m->engine->GetCompileStats();
+    CHECK(cs.tier2Promoted >= 1u);
+
+    // Run promoted Tier 2 code (should add 2.5f + 2.5f to 1.0 -> 6.0).
+    for (int i = 0; i < 8; ++i) CallAndCompare(*m, initState(kR2Base), kMain, "tier2 promoted");
+
+    // Patch the folded .sdata2 float constant to 10.0f (0x41200000): must invalidate Tier 2 region immediately!
+    m->Write32(kSdata2Slot, 0x41200000u);
+    CallAndCompare(*m, initState(kR2Base), kMain, "tier2 after sdata2 patch");
+
+    // Mutate r2 from compiled code (kMutateR2 shifts r2 by +4, pointing -16(r2) to 0x80027FF4 = 4.0f).
+    m->Write32(kSdata2Slot + 4u, 0x40800000u);  // 4.0f
+    {
+        State s = initState(kR2Base);
+        CallAndCompare(*m, s, kMutateR2, "mutate r2");
+        CallAndCompare(*m, initState(kR2Base + 4u), kMain, "tier2 after r2 change");
+    }
+}
+
+TEST(Runtime_ParkedRegionRevivalAndDirectTier2) {
+    // Verifies default zero-counter direct Tier 2 (tier2=true, tier2Threshold=0), ParkedRegion revival on toggled
+    // guest code (no unbounded recompiles), and EliminateDeadCallStores caller invalidation when a callee prologue
+    // changes from overwriting r0 to reading r0.
+    poyopc::EngineOptions opt;
+    opt.jit = true;
+    opt.tier2 = true;
+    opt.tier2Threshold = 0;
+    auto m = Machine::Create(Mode::Native, opt);
+    if (!m || !Native(*m)) return;
+
+    constexpr uint32_t kToggle = 0x80005000u;
+    constexpr uint32_t kCaller = 0x80005200u;
+    constexpr uint32_t kCallee = 0x80005400u;
+
+    // kToggle: addi r3, r3, 1; blr (toggled between +1 and +10)
+    const uint32_t insnAdd1 = (14u << 26) | (3u << 21) | (3u << 16) | 1u;
+    const uint32_t insnAdd10 = (14u << 26) | (3u << 21) | (3u << 16) | 10u;
+    {
+        Asm a(kToggle);
+        a.Word(insnAdd1);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+
+    auto makeState = []() {
+        State s = NewState();
+        s.gpr[2] = 0x80028000u;
+        s.gpr[13] = 0x80020000u;
+        s.gpr[3] = 5u;
+        return s;
+    };
+
+    // Compile both toggled versions once, then toggle 20 times: ParkedRegion must revive without recompiling.
+    CallAndCompare(*m, makeState(), kToggle, "toggle init +1");
+    auto writeWord = [&](uint32_t addr, uint32_t word) {
+        const uint32_t be = poyopc::Bswap32(word);
+        m->engine->WriteDeferred(addr, &be, 4);
+        m->engine->InvalidateIfChanged(addr, 4);
+        m->ref->Write(addr, &be, 4);
+    };
+    writeWord(kToggle, insnAdd10);
+    CallAndCompare(*m, makeState(), kToggle, "toggle init +10");
+    const uint64_t compiledAfterTwo = m->engine->GetCompileStats().compiled;
+
+    for (int i = 0; i < 20; ++i) {
+        writeWord(kToggle, (i & 1) ? insnAdd10 : insnAdd1);
+        CallAndCompare(*m, makeState(), kToggle, "toggle revived");
+    }
+    CHECK_EQ(m->engine->GetCompileStats().compiled, compiledAfterTwo);
+
+    // EliminateDeadCallStores soundness: kCaller sets r0 = 77 and calls kCallee (non-leaf so not inlined).
+    // Initially kCallee begins with `mflr r0` (overwriting r0), so kCaller drops StoreReg(r0).
+    // Then kCallee is patched to `add r3, r3, r0` (reading r0): kCaller MUST invalidate and recompile!
+    {
+        Asm a(kCallee);
+        a.mflr(r0);
+        a.stwu(r1, -16, r1);
+        a.stw(r0, 20, r1);
+        a.addi(r3, r3, 3);
+        a.lwz(r0, 20, r1);
+        a.mtlr(r0);
+        a.addi(r1, r1, 16);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+    {
+        Asm a(kCaller);
+        a.stwu(r1, -16, r1);
+        a.mflr(r0);
+        a.stw(r0, 20, r1);
+        a.addi(r0, r3, 72);  // r0 = r3 + 72 (= 77)
+        a.blTo(kCallee);
+        a.lwz(r0, 20, r1);
+        a.mtlr(r0);
+        a.addi(r1, r1, 16);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+
+    CallAndCompare(*m, makeState(), kCaller, "dead call store before patch");
+
+    // Patch kCallee[0] from `mflr r0` to `add r3, r3, r0` (and skip saving r0 into stack frame).
+    const uint32_t insnAddR3R3R0 = (31u << 26) | (3u << 21) | (3u << 16) | (0u << 11) | (266u << 1);
+    const uint32_t insnBlr = 0x4E800020u;
+    writeWord(kCallee, insnAddR3R3R0);
+    writeWord(kCallee + 4u, insnBlr);
+    CallAndCompare(*m, makeState(), kCaller, "dead call store after patch");
+}

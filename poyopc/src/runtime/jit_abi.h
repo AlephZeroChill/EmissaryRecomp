@@ -198,4 +198,6 @@ uint32_t PoyoRtHook(poyopc::State* s, uint32_t pc) noexcept;
 uint32_t PoyoRtHookFallback(poyopc::State* s, uint32_t pc, uint32_t hookResult) noexcept;
 // State::gqr[n] was just written with a value the GQR table flags (see "GQR table"). Returns to the caller.
 void PoyoRtGqrWrite(poyopc::State* s, uint32_t n) noexcept;
+// A Tier 1 region's entry countdown reached zero: enqueue background Tier 2 promotion for `pc` and return.
+void PoyoRtPromote(poyopc::State* s, uint32_t pc) noexcept;
 }

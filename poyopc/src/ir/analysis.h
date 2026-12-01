@@ -11,6 +11,10 @@ namespace poyopc::ir {
 // Reverse post-order of the blocks reachable from block 0 (block 0 first).
 std::vector<BlockId> ReversePostOrder(const Function& f);
 
+// Loop-aware reverse post-order for code layout: keeps natural loop bodies contiguous and pushes non-loop cold exit
+// blocks (HostExit / Exit / Return) after continuing blocks while preserving the strict RPO dominator-before-use order.
+std::vector<BlockId> ComputeBlockOrder(const Function& f);
+
 // Immediate dominators (Cooper, Harvey, Kennedy). idom[0] == 0; unreachable blocks get kNoBlock.
 struct Dominators {
     std::vector<BlockId> idom;

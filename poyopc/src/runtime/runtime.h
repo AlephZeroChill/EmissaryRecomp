@@ -61,13 +61,34 @@ struct Region {
     bool live = false;
     bool irForced = false;         // the backend could not compile it (not a full arena): stays an IR region
     uint8_t gqrMask = 0;           // native: GQRs whose assumed values the code relies on (gqr.h)
+    uint8_t sdaMask = 0;           // native: SDA bases (bit 0 = r2, bit 1 = r13) assumed by Tier 2 code
+    uint8_t unspecGqrMask = 0;     // native: GQRs read without specialization (dropped when those GQRs become known)
+    uint8_t unspecSdaMask = 0;     // native: SDA bases read without specialization (dropped when r2/r13 initialize)
+    bool tier2 = false;            // native: compiled with the Tier 2 optimizing pipeline
     bool original = false;         // the RunOriginal region of its (hooked) entry pc: keyed in originals_
     std::atomic<uint8_t> alive{0};      // IR regions: 1 while valid (read by IR frames without the lock)
     std::atomic<uint32_t> irRefs{0};    // IR regions: IR loop frames holding it (a retired region is freed at 0)
     std::vector<ir::CodeRange> ranges;  // canonical, word aligned, RAM only
     std::vector<uint32_t> pages;        // distinct canonical page numbers of `ranges`
-    uint64_t codeHash = 0;              // Hash64 of the guest bytes in `ranges` when registered
+    uint64_t codeHash = 0;              // Hash64 (seed 0) of the guest bytes in `ranges` when registered
+    uint64_t codeHash2 = 0;             // Hash64 (seed 1) for 128-bit content verification on region revival
     std::unique_ptr<ir::Function> fn;   // IR regions
+};
+
+// An invalidated native region whose code bytes still live in the arena until the next reclaim. Self-modifying /
+// toggling code (e.g. Gecko patches that flip a word between two values across a frame) revives in O(ranges) without
+// disk-cache I/O, arena allocation, relocation, recompilation, or losing Tier 2 code.
+struct ParkedRegion {
+    uint32_t entryPc = 0;
+    uint32_t canon = 0;
+    uint32_t codeOffset = kNoCode;
+    uint32_t validity = 0;
+    uint8_t gqrMask = 0;
+    uint8_t sdaMask = 0;
+    bool tier2 = false;
+    uint64_t codeHash = 0;
+    uint64_t codeHash2 = 0;
+    std::vector<ir::CodeRange> ranges;
 };
 
 // Why an entry left compiled code through the exit stub at the runtime's request.
@@ -124,6 +145,7 @@ struct EngineCounters {
     uint64_t framesRewritten = 0;  // host-return slots pointed at the stale-return stub
     uint64_t lastWorldStopNs = 0;  // the last such reclaim: waiting for the activations, walking, resetting
     uint64_t maxWorldStopNs = 0;
+    uint64_t tier2Promoted = 0;    // hot regions promoted to Tier 2
 };
 
 class Runtime final : public Engine {
@@ -141,7 +163,9 @@ public:
     void ClearHook(uint32_t pc) noexcept override;
     void SetStoreHandler(StoreHandler fn, void* user) noexcept override;
     void InvalidateRange(uint32_t address, uint32_t size) noexcept override;
+    void InvalidateIfChanged(uint32_t address, uint32_t size) noexcept override;
     void Write(uint32_t address, const void* data, uint32_t size) noexcept override;
+    void WriteDeferred(uint32_t address, const void* data, uint32_t size) noexcept override;
     void SetTimebase(uint64_t (*timebase)(void* user), void* user) noexcept override;
     void RequestStop() noexcept override;
     void Flush() noexcept override;
@@ -155,6 +179,7 @@ public:
     uint32_t HookFromCode(Entry& e, State& s, uint32_t pc) noexcept;    // PoyoRtHook
     uint32_t LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint32_t hookResult) noexcept;  // PoyoRtHookFallback
     void GqrWrite(State& s, uint32_t n) noexcept;  // PoyoRtGqrWrite (gqr.cpp)
+    void PromoteFromCode(State& s, uint32_t pc) noexcept;  // PoyoRtPromote (precompile.cpp)
     GqrStats GqrStatsSnapshot() const noexcept;
 
     // Rollback helper: invalidates [offset, offset + granule) for each canonical offset, under one lock.
@@ -272,8 +297,15 @@ private:
     void UnpublishLocked(uint32_t canon, uint32_t offset) noexcept;
     uint32_t GetOrAllocLinkSlotLocked(uint32_t canon) noexcept;
     static uint32_t LinkSlotCallback(void* user, uint32_t canon) noexcept;
-    void KillLocked(uint32_t id) noexcept;
+    void KillLocked(uint32_t id, bool park = false) noexcept;
     void KillAllLocked() noexcept;
+    void ParkLocked(Region& r) noexcept;
+    Region* ReviveLocked(uint32_t pc) noexcept;
+    Region* ParkReviveOrStagedLocked(uint32_t pc, bool* exhausted) noexcept;
+    void ClearStagedLocked() noexcept;
+    void ClearParkedLocked() noexcept;
+    void DropParkedByGqrLocked(uint8_t bit) noexcept;
+    void DropParkedBySdaLocked(uint8_t bit) noexcept;
     // Kills the regions overlapping the guest range. Returns whether it killed `current` (kNil: none tracked) or,
     // when current is kNil, whether it killed any. When `onlyIfChanged` is true, regions whose guest bytes in
     // `ranges` still match `codeHash` are kept (used by guest icbi/dcbst/dcbf).
@@ -288,22 +320,31 @@ private:
     void GqrSyncLocked(const State& s) noexcept;
     void GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning) noexcept;
     void GqrPublishLocked(uint32_t n) noexcept;  // the GQR table entry from gqr_
+    void SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning) noexcept;
+    void SdaPublishLocked(uint32_t k) noexcept;  // the SDA table entry from gqr_
     // What a compile may assume now (nothing in IR mode).
     ir::GqrAssumption GqrAssumptionLocked() const noexcept;
     // Whether code compiled under (mask, values) may run now; installing it registers the dependency.
     bool GqrHoldsLocked(uint8_t mask, const uint32_t* values) const noexcept;
     void GqrDependLocked(Region& r, uint8_t mask) noexcept;
+    ir::SdaAssumption SdaAssumptionLocked() const noexcept;
+    bool SdaHoldsLocked(uint8_t mask, const uint32_t* values) const noexcept;
+    void SdaDependLocked(Region& r, uint8_t mask) noexcept;
+    bool DirectTier2ActiveLocked() const noexcept;
 
-    // ---- ahead of time / disk cache (precompile.cpp)
+    // ---- ahead of time / disk cache / Tier 2 promotion (precompile.cpp)
     struct Snapshot;  // a private copy of a region's guest bytes (precompile.cpp)
     void OpenDiskCache() noexcept;
     // Installs a portable region whose words still match memory. Null when the pc already has code or a hook, the
     // words changed, or (with *full) the arena is full.
     Region* InstallLocked(const RegionRecord& rec, bool* full) noexcept;
+    // Installs a Tier 2 record, atomically replacing any live Tier 1 region at rec.entryPc.
+    Region* InstallTier2Locked(const RegionRecord& rec, bool* full) noexcept;
     // Reads and parses the disk records for pc (file I/O only: no guest memory, no engine lock needed).
     void ReadCandidates(uint32_t pc, std::vector<RegionRecord>& out) noexcept;
     // Under mutex_: the candidate whose words match guest memory now (null: none).
-    const RegionRecord* PickLocked(uint32_t pc, const std::vector<RegionRecord>& cands) noexcept;
+    const RegionRecord* PickLocked(uint32_t pc, const std::vector<RegionRecord>& cands,
+                                   bool tier2Only = false) noexcept;
     Region* LoadFromDiskLocked(uint32_t pc, bool* full) noexcept;
     // Builds the record of a region compiled at `code` (in `exec` with `stubs`, validity byte `validity`) from f and
     // the shape (words) discovered from the same bytes; false when it is not portable or the words differ from the
@@ -311,16 +352,20 @@ private:
     bool MakeRecord(const ir::Function& f, const frontend::RegionOptions& opt, uint64_t requestHash,
                     const backend::CompiledCode& code, ExecMemory& exec, const backend::StubOffsets& stubs,
                     uint32_t validity, frontend::RegionShape&& shape, RegionRecord& out,
-                    uint32_t (*linkSlot)(void*, uint32_t) noexcept = nullptr, void* linkSlotUser = nullptr) noexcept;
+                    uint32_t (*linkSlot)(void*, uint32_t) noexcept = nullptr, void* linkSlotUser = nullptr,
+                    uint32_t promoteCounter = 0, bool tier2 = false, bool hasLoop = false) noexcept;
     void Persist(const RegionRecord& rec) noexcept;
     void StartWorkersLocked() noexcept;  // under poolMu_
     void WorkerLoop(Worker* w) noexcept;
     void PrecompileOne(Worker& w, uint32_t pc) noexcept;
+    void PromoteOne(Worker& w, uint32_t pc) noexcept;
+    bool EnsureWorkerExec(Worker& w) noexcept;
     // 1: compiled into `out`; 0: pc already has code / a hook; -1: failed (not portable, words changed ...).
     int CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept;
-    // Under mutex_: false when the pc has code or a hook; otherwise discovers the region and snapshots its bytes.
+    int CompileTier2ToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept;
+    // Under mutex_: false when the pc has code (or Tier 2 when allowTier1) or a hook; otherwise discovers & snapshots.
     bool SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, frontend::RegionShape& shape,
-                        Snapshot& snap, bool* present) noexcept;
+                        Snapshot& snap, bool* present, bool allowTier1 = false) noexcept;
     void StopWorkers() noexcept;
 
     // ---- Bus hooks (user = Entry* or Runtime*)
@@ -369,22 +414,35 @@ private:
     std::atomic<const HookSnapshot*> hookSnap_{nullptr};
     FlatMap originals_;
     FlatMap linkSlots_;  // canonical guest pc -> data-arena offset of uint64_t host target pointer
+    FlatMap parkedMap_;  // canonical guest pc -> index into parkedBuckets_ (at most 2 versions per pc)
+    struct ParkedBucket {
+        std::vector<ParkedRegion> entries;
+    };
+    std::vector<ParkedBucket> parkedBuckets_;
+    // Precompiled portable records staged in RAM until first execution so only executed functions enter the
+    // executable arena, packed contiguously in execution order (callers adjacent to callees).
+    FlatMap stagedMap_;
+    std::vector<std::unique_ptr<RegionRecord>> staged_;
     Entry* activations_ = nullptr;
     std::atomic<uint32_t> running_{0};
     std::atomic<bool> reclaiming_{false};
     std::condition_variable worldCv_;  // with mutex_: running_ / reclaiming_ changes
     std::vector<uint32_t> pageHead_;
     std::vector<Link> links_;
+    std::vector<uint8_t> noFoldPages_;  // canonical 4 KiB pages written while kPolicyCode: never .sdata2-folded
     uint32_t freeLink_ = kNil;
     bool arenaFull_ = false;      // native compiles wait for the next reclaim
     bool reclaimPending_ = false; // reset the arenas at the next safe point
     EngineCounters counters_;
     GqrTracker gqr_;
-    // Atomic mirror of gqr_ (seqlock-guarded by gqrSeq_) for lock-free GQR checks on HookFromCode return.
+    // Atomic mirror of gqr_ (seqlock-guarded by gqrSeq_) for lock-free GQR / SDA checks on HookFromCode return.
     std::atomic<uint32_t> gqrSeq_{0};
     std::atomic<uint8_t> gqrKnown_{0};
     std::atomic<uint8_t> gqrDynamic_{0};
     std::atomic<uint32_t> gqrValue_[8]{};
+    std::atomic<uint8_t> sdaKnown_{0};
+    std::atomic<uint8_t> sdaDynamic_{0};
+    std::atomic<uint32_t> sdaValue_[2]{};
 
     std::unique_ptr<DiskCache> disk_;
     mutable std::mutex statsMu_;  // counters updated without mutex_ (leaf lock)
@@ -395,11 +453,16 @@ private:
     std::mutex poolMu_;
     std::condition_variable poolWake_, poolIdle_;
     std::deque<uint32_t> jobs_;
+    std::deque<uint32_t> tier2Jobs_;
+    FlatMap tier2Queued_;
+    uint32_t tier2Gen_ = 0;
     uint32_t busy_ = 0;
+    uint32_t tier2Busy_ = 0;
     bool poolStop_ = false;
     std::vector<std::unique_ptr<Worker>> workerState_;
     std::vector<std::thread> workers_;
 
+    std::atomic<uint32_t> reclaimGen_{0};
     std::atomic<uint32_t> stopEpoch_{0};
     std::atomic<uint32_t> active_{0};  // Run / Call activations on all threads (nested ones included)
 };

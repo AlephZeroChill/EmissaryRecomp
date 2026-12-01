@@ -84,6 +84,13 @@ struct EngineOptions {
     // Guest address of a write-gather pipe in the MMIO window (StoreHandler), e.g. 0xCC008000 for the GX FIFO; 0: none
     // (every MMIO store reaches the handler on its own). Create fails for an address outside the window.
     uint32_t gatherPipeAddress = 0;
+    // Tier 2 optimizing compiler: applies SDA (r2/r13) specialization, interprocedural dead-on-call StoreReg
+    // elimination, software byte-swap folding, loop-aware block layout, and contiguous Tier 2 zone placement.
+    // When tier2Threshold == 0 (default), on-demand regions compile directly with the lean Tier 2 pipeline with zero
+    // per-call Tier 1 countdown overhead, and boot-precompiled SDA regions upgrade once when r2/r13 initialize.
+    // Setting tier2Threshold > 0 enables per-region countdown promotion from Tier 1 to Tier 2.
+    bool tier2 = true;
+    uint32_t tier2Threshold = 0;
 };
 
 // Counters of the code cache, ahead-of-time compilation and the disk cache.
@@ -97,6 +104,7 @@ struct CompileStats {
     uint64_t diskEntries = 0;        // records the disk cache index knows (this and other processes)
     uint64_t unportable = 0;         // compiled regions that cannot be stored (they still run)
     uint64_t precompileSkipped = 0;  // Precompile pcs that already had code (or a hook) or changed meanwhile
+    uint64_t tier2Promoted = 0;      // hot regions promoted to Tier 2
 };
 
 class Engine {
@@ -129,10 +137,18 @@ public:
     // Guest memory written by the host (DMA, HLE copies, loaders): drops compiled code that decoded those bytes.
     // Thread-safe. Writes through GuestMemory::Write must be followed by this when they may hit code.
     virtual void InvalidateRange(uint32_t address, uint32_t size) noexcept = 0;
+    // Like InvalidateRange, but skips dropping regions whose decoded instruction bytes still match their compiled
+    // hash (use for HLE ICInvalidateRange and bulk host writes / rollback restores that may touch code pages without
+    // modifying the instructions themselves).
+    virtual void InvalidateIfChanged(uint32_t address, uint32_t size) noexcept = 0;
     // Host write of guest memory that may hold code (loaders, Gecko patches, DMA into code): copies the bytes that
     // land in RAM and invalidates, under the engine lock, so it is race-free with compiles and Precompile workers on
     // other threads (GuestMemory::Write + InvalidateRange is not, while Precompile may read those bytes).
     virtual void Write(uint32_t address, const void* data, uint32_t size) noexcept = 0;
+    // Like Write, but copies under the engine lock without invalidating yet; caller must call InvalidateIfChanged (or
+    // InvalidateRange) before resuming guest code. Useful for atomic multi-write patch passes (e.g. Gecko code lists)
+    // where two patches overwrite the same address back to its original word within one batch.
+    virtual void WriteDeferred(uint32_t address, const void* data, uint32_t size) noexcept = 0;
     // Time base source for mftb (deterministic clock of the embedder); null = 0.
     virtual void SetTimebase(uint64_t (*timebase)(void* user), void* user) noexcept = 0;
     // Asks running guest code to stop at its next dispatch (thread-safe).

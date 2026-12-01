@@ -510,6 +510,23 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         g.ret();
 
         EmitPsqStubs(s, cfg_.features, helpers);  // x64_emit_psq.cpp
+
+        // Tier 1 -> Tier 2 promotion (ecx = entryPc): called at region entry before any allocatable register is live.
+        // Entered with rsp == 8 mod 16 (call pushed 8 bytes over the 16-aligned region entry sp).
+        helpers[kStubPromote] = s.Pos();
+        if (symbols.promote) {
+            g.sub(rsp, kShadowBytes + 8);
+            if (kWin64) {
+                g.mov(edx, ecx);
+                g.lea(rcx, ptr[rbx - abi::kCtxBiasX64]);
+            } else {
+                g.mov(esi, ecx);
+                g.lea(rdi, ptr[rbx - abi::kCtxBiasX64]);
+            }
+            s.CallAbs(reinterpret_cast<const void*>(symbols.promote), kSymPromote);
+            g.add(rsp, kShadowBytes + 8);
+        }
+        g.ret();
     }
 
     const int xerr = Xbyak::GetError();
@@ -541,6 +558,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     out.constData = constData;
     out.dataEnd = exec.dataUsed();
     out.gqrTable = constData + kConstGqrTable;
+    out.sdaTable = constData + kConstSdaTable;
     for (uint32_t i = 0; i < kStubCount; ++i) out.helpers[i] = helpers[i];
     return true;
 }
@@ -574,7 +592,7 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
         const uint32_t totalSize = e.Pos();
         const uint32_t hotSize = e.hotSize();
         const uint32_t coldSize = totalSize - hotSize;
-        const uint32_t hotOff = exec.AllocCode(hotSize, 16);
+        const uint32_t hotOff = env.tier2 ? exec.AllocTier2(hotSize, 16) : exec.AllocCode(hotSize, 16);
         if (hotOff == ExecMemory::kNoSpace) {
             if (error) *error = "x64: code arena full";
             return false;

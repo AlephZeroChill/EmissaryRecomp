@@ -402,6 +402,10 @@ void Emitter::MaterializeF64(const Xmm& dst, uint64_t bits) {
         g.xorps(dst, dst);
         return;
     }
+    if (bits == 0x3FF0000000000000ull) {
+        ConstOp(kConstOne, [&](const Address& a) { g.movsd(dst, a); });
+        return;
+    }
     const uint32_t savedBefore = iSavedCount_;
     const Reg64 t = TakeI();
     g.mov(t, bits);
@@ -1127,8 +1131,10 @@ void Emitter::EmitCallTerm(ValueId v, BlockId next) {
     // NPC = the target first, so the depth-guard reset / compile stub / hook stub see the called pc in eax.
     if (indirect) LoadTargetEax(in.a);
     else g.mov(eax, target);
-    g.cmp(rsp, qword[rbx + SlotDisp(abi::kSlotStackLimit)]);
-    JccCode(kBe, Helper(kStubReset));
+    if (!stackCheckedAtEntry_) {
+        g.cmp(rsp, qword[rbx + SlotDisp(abi::kSlotStackLimit)]);
+        JccCode(kBe, Helper(kStubReset));
+    }
     if (indirect) {
         TableTargetEax();
         g.push(retPc);
@@ -1208,6 +1214,10 @@ void Emitter::EmitInst(ValueId v, BlockId b, BlockId next) {
             const Reg reg = static_cast<Reg>(in.imm);
             if (const uint32_t gn = static_cast<uint32_t>(reg) - static_cast<uint32_t>(Reg::Gqr0); gn < 8) {
                 EmitGqrStore(v, gn);  // the store plus the GQR table check (jit_abi.h)
+                return;
+            }
+            if (reg == GprReg(2) || reg == GprReg(13)) {
+                EmitGqrStore(v, reg == GprReg(2) ? 8u : 9u);  // SDA base table check
                 return;
             }
             const int32_t d = Disp(RegStateOffset(reg));
@@ -2877,7 +2887,50 @@ void Emitter::EmitGStoreRun(BlockId b, ValueId tok, const ValueId* run, uint32_t
 bool Emitter::Run(std::string* error) {
     g.setDefaultJmpNEAR(true);
     labels_.resize(f_.blocks.size());
+    if (env_.promoteCounter != 0 && !env_.tier2 && !env_.isOriginal) {
+        // Tier 1 entry countdown (before block 0, which has no incoming edges): 2 hot instructions, zero cold
+        // execution after firing once.
+        g.sub(dword[rip], 1);
+        FixData(env_.promoteCounter, 1);
+        Label& cold = NewLabel();
+        Label& done = NewLabel();
+        JccCold(14, cold);  // jle
+        g.L(done);
+        Cold([this, &cold, &done] {
+            g.L(cold);
+            g.mov(dword[rip], 0x7FFFFFFFu);
+            FixData(env_.promoteCounter, 4);
+            g.mov(ecx, f_.entryPc);
+            CallCode(Helper(kStubPromote));
+            JmpHot(done);
+        });
+    }
     const std::vector<BlockId>& order = a_.order;
+    if (!env_.isOriginal && guest::IsFetchable(f_.entryPc)) {
+        uint32_t callSites = 0;
+        for (BlockId b : order) {
+            const auto& bi = f_.blocks[b].insts;
+            if (bi.empty()) continue;
+            const Inst& term = f_.insts[bi.back()];
+            if (term.op == Op::CallIndirect ||
+                (term.op == Op::Call && guest::IsFetchable(static_cast<uint32_t>(term.imm))))
+                ++callSites;
+        }
+        if (callSites >= 2) {
+            stackCheckedAtEntry_ = true;
+            curOp_ = Op::Call;
+            const uint32_t before = Pos();
+            Label& coldReset = NewLabel();
+            g.cmp(rsp, qword[rbx + SlotDisp(abi::kSlotStackLimit)]);
+            JccCold(kBe, coldReset);
+            if (cfg_.byteStats) (*cfg_.byteStats)[static_cast<size_t>(Op::Call)] += Pos() - before;
+            Cold([this, &coldReset] {
+                g.L(coldReset);
+                g.mov(eax, f_.entryPc);
+                JmpCode(Helper(kStubReset));
+            });
+        }
+    }
     for (size_t i = 0; i < order.size() && !failed_; ++i) {
         const BlockId b = order[i];
         const BlockId next = i + 1 < order.size() ? order[i + 1] : kNoBlock;

@@ -159,6 +159,14 @@ void MemoryInline::WriteResolvedFallback(uint32_t addr, T value) {
                 std::memory_order_relaxed) == 0 &&
             RecompMod::g_executableWriteGuardPages[last >> RecompMod::kExecutableWriteGuardPageShift].load(
                 std::memory_order_relaxed) == 0) {
+#if MKW_POYOPC
+            const uint8_t* const cp = BrawlDirtyMemory::codePolicy;
+            if (cp && ((cp[(addr & MemoryInline::kLeanMask) >> 12] | cp[(last & MemoryInline::kLeanMask) >> 12]) & 2u)) {
+                const T swapped = MaybeByteSwap(value);
+                PoyoBridge::WriteCode(addr, &swapped, sizeof(T));
+                return;
+            }
+#endif
             BrawlDirtyMemory::Mark(addr, sizeof(T));
             const T swapped = MaybeByteSwap(value);
             std::memcpy(LeanHost(addr), &swapped, sizeof(T));

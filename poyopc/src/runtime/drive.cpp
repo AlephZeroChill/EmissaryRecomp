@@ -625,7 +625,7 @@ __attribute__((no_sanitize("address"))) uint64_t Runtime::RewriteFramesLocked(co
     constexpr uint32_t kSlot = abi::kFrameHostReturnA64;
 #endif
     const uintptr_t base = reinterpret_cast<uintptr_t>(exec_->codeBase());
-    const uintptr_t lo = base + stubs_.end, hi = base + exec_->codeUsed();
+    const uintptr_t lo = base + stubs_.end, hi = base + exec_->codeCapacity();
     const uintptr_t stale = base + stubs_.staleReturnStub;
     if (a.topSp > a.resetSp || (a.resetSp - a.topSp) % abi::kFrameBytes != 0 ||
         a.resetSp - a.topSp > options_.hostStackBudget + 4 * abi::kFrameBytes)

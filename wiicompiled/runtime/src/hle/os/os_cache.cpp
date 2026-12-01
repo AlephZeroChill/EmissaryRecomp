@@ -280,7 +280,7 @@ extern "C" void LCQueueWait_HLE_801a1988(CpuContext*)
 extern "C" void ICInvalidateRange_HLE(uint32_t addr, uint32_t length)
 {
     if (length != 0) {
-        PoyoBridge::HostWrote(addr, length);
+        PoyoBridge::IcInvalidate(addr, length);
     }
 }
 #endif

@@ -4,7 +4,9 @@
 
 #include "ir/analysis.h"
 #include "ir/builder.h"
+#include "ir/gqr_specialize.h"
 #include "ir/passes.h"
+#include "ir/passes_tier2.h"
 #include "ir/print.h"
 #include "ir/verify.h"
 #include "mem/guest_memory.h"
@@ -1065,5 +1067,232 @@ TEST(ir_passes_lower_float_psq_and_forward_mem) {
         CHECK_EQ(s1.gpr[7], 0xDEADBEEFu);
         CHECK_EQ(s0.gpr[8], 0u);
         CHECK_EQ(s1.gpr[8], 0u);
+    }
+}
+
+TEST(Passes_Tier2_GVN_LICM_Bswap_Sda) {
+    // 1. Dominator-tree GVN across dominating blocks (including commutative Add and pure ops).
+    {
+        Builder b(0x80001000u);
+        b.NoteCode(0x80001000u);
+        const ValueId x = b.Get(GprReg(3));
+        const ValueId y = b.Get(GprReg(4));
+        // 1. Dominator-tree GVN across dominating blocks (commutative Mul and pure expensive ops).
+        const ValueId s0 = b.Mul(x, y);
+        const BlockId t = b.NewBlock(0x80001008u);
+        const BlockId fl = b.NewBlock(0x80001010u);
+        const BlockId m = b.NewBlock(0x80001018u);
+        b.Branch(b.Get(GprReg(5)), t, fl);
+        b.Seal(t);
+        b.SetInsertBlock(t);
+        const ValueId s1 = b.Mul(y, x);  // commutative duplicate of s0 from dominating entry
+        b.Set(GprReg(6), b.Add(s1, b.ConstI32(3)));
+        b.Jump(m);
+        b.Seal(fl);
+        b.SetInsertBlock(fl);
+        b.Set(GprReg(6), s0);
+        b.Jump(m);
+        b.Seal(m);
+        b.SetInsertBlock(m);
+        b.Exit(0x80002000u);
+
+        Function before = b.Finish();
+        Function after = before;
+        REQUIRE(GlobalValueNumbering(after));
+        EliminateDeadCode(after);
+        REQUIRE(VerifyOk(after, "GVN"));
+        CHECK_EQ(CountOp(after, Op::Mul), 1u);
+        TestWindow w;
+        for (uint32_t cond : {0u, 1u}) {
+            State a{}, c{};
+            a.gpr[3] = c.gpr[3] = 17;
+            a.gpr[4] = c.gpr[4] = 25;
+            a.gpr[5] = c.gpr[5] = cond;
+            RunIr(before, a, w.bus());
+            RunIr(after, c, w.bus());
+            CHECK_EQ(a.gpr[6], c.gpr[6]);
+        }
+    }
+
+    // 2. Natural-loop LICM: hoists invariant pure ops and guaranteed loads out of a store-free loop (splitting a
+    // branch-guarded preheader cleanly), and does NOT hoist loads when the loop writes memory.
+    for (bool loopWrites : {false, true}) {
+        Builder b(0x80001000u);
+        b.NoteCode(0x80001000u);
+        const ValueId base = b.Get(GprReg(3));
+        const ValueId n = b.Get(GprReg(4));
+        const BlockId hdr = b.NewBlock(0x80001008u);
+        const BlockId exitB = b.NewBlock(0x80001020u);
+        b.Branch(b.CrBit(b.CmpS(n, b.ConstI32(0)), 1), hdr, exitB);
+        b.SetInsertBlock(hdr);
+        const ValueId i = b.Get(GprReg(4));
+        const ValueId acc = b.Get(GprReg(5));
+        const ValueId invLoad = b.Load32(base);  // loop-invariant guaranteed load
+        const ValueId invMul = b.Mul(b.Get(GprReg(6)), b.ConstI32(7));
+        if (loopWrites) b.Store32(b.Add(base, b.ConstI32(0)), b.Add(acc, invMul));
+        b.Set(GprReg(5), b.Add(acc, b.Add(invLoad, invMul)));
+        const ValueId nextI = b.Sub(i, b.ConstI32(1));
+        b.Set(GprReg(4), nextI);
+        b.Branch(b.CrBit(b.CmpS(nextI, b.ConstI32(0)), 1), hdr, exitB);
+        b.Seal(hdr);
+        b.Seal(exitB);
+        b.SetInsertBlock(exitB);
+        b.Exit(0x80002000u);
+
+        Function before = b.Finish();
+        Function after = before;
+        REQUIRE(HoistLoopInvariants(after));
+        REQUIRE(VerifyOk(after, "LICM"));
+        // Verify invMul hoisted out of hdr, and invLoad hoisted ONLY when !loopWrites.
+        auto inBlock = [&](BlockId blk, Op op) {
+            for (ValueId v : after.blocks[blk].insts)
+                if (after.insts[v].op == op) return true;
+            return false;
+        };
+        CHECK(!inBlock(hdr, Op::Mul));
+        CHECK_EQ(inBlock(hdr, Op::Load32), loopWrites);
+
+        auto mem0 = GuestMemory::Create();
+        auto mem1 = GuestMemory::Create();
+        REQUIRE(mem0 && mem1);
+        const uint32_t initBe = Bswap32(10u);
+        mem0->Write(0x80010000u, &initBe, 4);
+        mem1->Write(0x80010000u, &initBe, 4);
+        auto makeBus = [](GuestMemory& gm) {
+            Bus bus{};
+            bus.base = gm.base();
+            bus.user = &gm;
+            bus.slowStore = [](void* u, uint32_t addr, const uint8_t* bytes, uint32_t sz) {
+                auto* m = static_cast<GuestMemory*>(u);
+                if (guest::IsRam(addr)) m->Write(addr, bytes, sz);
+            };
+            return bus;
+        };
+        State s0{}, s1{};
+        s0.gpr[3] = s1.gpr[3] = 0x80010000u;
+        s0.gpr[4] = s1.gpr[4] = 5u;
+        s0.gpr[5] = s1.gpr[5] = 0u;
+        s0.gpr[6] = s1.gpr[6] = 3u;
+        RunIr(before, s0, makeBus(*mem0));
+        RunIr(after, s1, makeBus(*mem1));
+        CHECK_EQ(s0.gpr[5], s1.gpr[5]);
+    }
+
+    // 3. Software 32-bit byte-swap recognition on Load32 -> LoadRev32.
+    {
+        Builder b(0x80001000u);
+        b.NoteCode(0x80001000u);
+        const ValueId w = b.Load32(b.Get(GprReg(3)));
+        const ValueId b0 = b.ShlI(w, 24);
+        const ValueId b1 = b.And(b.ShlI(w, 8), b.ConstI32(0x00FF0000u));
+        const ValueId b2 = b.And(b.ShrI(w, 8), b.ConstI32(0x0000FF00u));
+        const ValueId b3 = b.ShrI(w, 24);
+        const ValueId swapped = b.Or(b.Or(b0, b1), b.Or(b2, b3));
+        b.Set(GprReg(4), swapped);
+        b.Exit(0x80002000u);
+
+        Function before = b.Finish();
+        Function after = before;
+        REQUIRE(FoldBswapLoads(after));
+        EliminateDeadCode(after);
+        REQUIRE(VerifyOk(after, "FoldBswapLoads"));
+        CHECK_EQ(CountOp(after, Op::Load32), 0u);
+        CHECK_EQ(CountOp(after, Op::LoadRev32), 1u);
+
+        TestWindow tw;
+        const uint32_t rawBe = Bswap32(0x12345678u);
+        std::memcpy(tw.bus().base + 0x1000, &rawBe, 4);
+        State s0{}, s1{};
+        s0.gpr[3] = s1.gpr[3] = 0x80001000u;
+        RunIr(before, s0, tw.bus());
+        RunIr(after, s1, tw.bus());
+        CHECK_EQ(s0.gpr[4], 0x78563412u);
+        CHECK_EQ(s1.gpr[4], 0x78563412u);
+    }
+
+    // 4. SDA specialization + read-only .sdata2 float constant folding.
+    {
+        Builder b(0x80001000u);
+        b.NoteCode(0x80001000u);
+        const ValueId r2 = b.Get(GprReg(2));
+        const ValueId addr = b.Add(r2, b.ConstI32(static_cast<uint32_t>(-16)));
+        const ValueId bits = b.Load32(addr);
+        const ValueId dbl = b.Emit(Op::SingleToDouble, Type::F64, bits);
+        b.Set(FprReg(1), b.Dup(dbl));
+        b.Exit(0x80002000u);
+
+        Function f = b.Finish();
+        SdaAssumption sda;
+        sda.usable = 1;
+        sda.value[0] = 0x80500100u;
+        CHECK_EQ(SpecializeSda(f, sda), 1u);
+        CHECK_EQ(f.sdaMask, 1u);
+        CHECK_EQ(f.sdaAssumed[0], 0x80500100u);
+        FoldConstants(f);
+        // 1.5f = 0x3FC00000 (big-endian bytes: 3F C0 00 00)
+        auto readMock = [](void*, uint32_t addr, uint8_t* dst, uint32_t sz) noexcept -> bool {
+            if (addr != 0x805000F0u || sz != 4) return false;
+            dst[0] = 0x3F;
+            dst[1] = 0xC0;
+            dst[2] = 0x00;
+            dst[3] = 0x00;
+            return true;
+        };
+        CHECK_EQ(FoldReadOnlySda2(f, readMock, nullptr), 1u);
+        FoldConstants(f);
+        EliminateDeadCode(f);
+        REQUIRE(VerifyOk(f, "Sda2Fold"));
+        CHECK_EQ(CountOp(f, Op::Load32), 0u);
+        CHECK_EQ(CountOp(f, Op::SingleToDouble), 0u);
+        CHECK_EQ(CountOp(f, Op::ConstF64), 1u);
+        // Folded word [0x805000F0, 0x805000F4) must have been added to f.code for invalidation protection.
+        bool foundRange = false;
+        for (const CodeRange& cr : f.code)
+            if (cr.start <= 0x805000F0u && cr.end >= 0x805000F4u) foundRange = true;
+        CHECK(foundRange);
+    }
+
+    // 5. EliminateDeadCallStores: table-driven callee-prologue dead StoreReg elimination + hook & SDA guards.
+    {
+        constexpr uint32_t kCallee = 0x80003000u;
+        // Callee words: mflr r0 (0x7C0802A6), li r11, 7 (0x39600007), cmpwi cr0, r3, 0 (0x2C030000), blr (0x4E800020)
+        const uint32_t calleeWords[4] = {0x7C0802A6u, 0x39600007u, 0x2C030000u, 0x4E800020u};
+        auto readCallee = [](void* u, uint32_t addr, uint32_t* out) noexcept -> bool {
+            const auto* words = static_cast<const uint32_t*>(u);
+            if (addr < kCallee || addr >= kCallee + 16u || (addr & 3u) != 0) return false;
+            *out = words[(addr - kCallee) >> 2];
+            return true;
+        };
+
+        auto makeCaller = [&]() {
+            Builder b(0x80001000u);
+            b.NoteCode(0x80001000u);
+            b.Set(GprReg(2), b.ConstI32(0x805A8E00u));   // SDA: never dropped
+            b.Set(GprReg(3), b.ConstI32(42u));           // read by cmpwi: must stay
+            b.Set(GprReg(0), b.ConstI32(111u));          // killed by mflr r0
+            b.Set(GprReg(11), b.ConstI32(222u));         // killed by li r11, 7
+            b.Set(CrReg(0), b.CmpS(b.ConstI32(1u), b.ConstI32(2u)));  // killed by cmpwi cr0
+            const BlockId cont = b.Call(kCallee, 0x80001004u);
+            b.SetInsertBlock(cont);
+            b.Exit(0x80001008u);
+            return b.Finish();
+        };
+
+        // Unhooked: drops r0, r11, cr0 (3 stores), keeps r2 and r3, merges [kCallee, kCallee+12) into f.code.
+        Function f = makeCaller();
+        CHECK_EQ(EliminateDeadCallStores(f, readCallee, const_cast<uint32_t*>(calleeWords)), 3u);
+        REQUIRE(VerifyOk(f, "EliminateDeadCallStores"));
+        CHECK_EQ(CountOp(f, Op::StoreReg), 2u);
+        bool hasCalleeRange = false;
+        for (const CodeRange& cr : f.code)
+            if (cr.start <= kCallee && cr.end >= kCallee + 12u) hasCalleeRange = true;
+        CHECK(hasCalleeRange);
+
+        // Hooked callee: must drop 0 stores.
+        Function hooked = makeCaller();
+        auto isHooked = [](void*, uint32_t pc) noexcept -> bool { return pc == kCallee; };
+        CHECK_EQ(EliminateDeadCallStores(hooked, readCallee, const_cast<uint32_t*>(calleeWords), isHooked, nullptr),
+                 0u);
+        CHECK_EQ(CountOp(hooked, Op::StoreReg), 5u);
     }
 }

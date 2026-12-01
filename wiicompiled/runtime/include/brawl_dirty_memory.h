@@ -133,6 +133,7 @@ BRAWL_DIRTY_MEMORY_SLOW inline void LeanMarkRange(uint32_t canonical,size_t size
 // codePolicy is PoyoPC's store policy (one byte per 4 KiB of the window; kPolicyCode = 2), set by Memory::Init.
 inline uint8_t* codePolicy=nullptr;
 void PoyoCodeWritten(uint32_t canonical,size_t size);  // src/poyo/poyo_bridge.cpp
+void PoyoCodeRestored(uint32_t canonical,size_t size);  // src/poyo/poyo_bridge.cpp
 inline void NoteCodeWrite(uint32_t canonical,size_t size) {
     const uint8_t* const policy=codePolicy;
     if(!policy || !size || canonical+uint64_t(size)>(uint64_t{1}<<30))return;
@@ -148,7 +149,7 @@ inline void RestoreBytes(uint8_t* guest,const uint8_t* bytes,uint32_t canonical,
         if(anyCode) {
             if(std::memcmp(guest,bytes,size)==0)return;
             std::memcpy(guest,bytes,size);
-            PoyoCodeWritten(canonical,size);
+            PoyoCodeRestored(canonical,size);
             return;
         }
     }

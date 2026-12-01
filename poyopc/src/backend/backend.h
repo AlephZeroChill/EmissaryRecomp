@@ -24,6 +24,8 @@ struct RuntimeSymbols {
     // PoyoRtGqrWrite: a compiled StoreReg of GQRn wrote a value the GQR table says the runtime must hear about
     // (jit_abi.h "GQR table"). Null: the stubs skip the call (backend tests without a runtime).
     void (*gqrWrite)(State* s, uint32_t n) noexcept = nullptr;
+    // PoyoRtPromote: a Tier 1 region's entry countdown expired; enqueue background Tier 2 promotion for `pc`.
+    void (*promote)(State* s, uint32_t pc) noexcept = nullptr;
     // Write-gather pipe guest address (EngineOptions::gatherPipeAddress; 0: none): shared store stubs append
     // computed-address stores matching this canonical address directly to the activation's pipe buffer.
     uint32_t gatherPipe = 0;
@@ -54,6 +56,8 @@ struct StubOffsets {
     // Data arena: the GQR table (jit_abi.h "GQR table"), inside [constData, dataEnd) so regions reach it like a
     // constant; unlike the constants the runtime rewrites it while code runs.
     uint32_t gqrTable = 0;
+    // Data arena: the SDA base table (r2 at +0, r13 at +8; 2 x {u32 value, u32 mask}), same contract as gqrTable.
+    uint32_t sdaTable = 0;
 };
 
 // What the runtime supplies for one region.
@@ -71,6 +75,10 @@ struct RegionEnv {
     uint64_t targetArenaCapacity = 0;
     // True for RunOriginal regions (a prologue stack-reset must not re-dispatch the hooked entry pc).
     bool isOriginal = false;
+    // True for Tier 2 promoted regions (hot code placed in ExecMemory::AllocTier2).
+    bool tier2 = false;
+    // Data-arena offset of a Tier 1 region's 4-byte entry countdown counter (0 = no promotion countdown emitted).
+    uint32_t promoteCounter = 0;
     // Per-target data-arena uint64_t link slot for direct calls (returns data-arena offset or ExecMemory::kNoSpace).
     // Null in standalone backend tests without a runtime (falls back to dispatch-table lookup).
     uint32_t (*linkSlot)(void* user, uint32_t canon) noexcept = nullptr;

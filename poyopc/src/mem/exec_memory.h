@@ -54,20 +54,26 @@ public:
     ExecMemory& operator=(const ExecMemory&) = delete;
 
     // ---- Code arena (single writer: the compiling thread owns allocation and writing).
-    // Two bump pointers inside one RX/RW arena: hot code grows up in [0, coldBase_), cold stubs grow up in
-    // [coldBase_, codeSize_) (both within +-2 GiB rel32 reach of each other and of the data arena). Small arenas
-    // (< 4 granules, unit tests) set coldBase_ == codeSize_ so AllocCold falls back to AllocCode.
+    // Three bump pointers inside one RX/RW arena:
+    //   [0, tier2Base_)         Tier 1 hot code (stubs at offset 0, then baseline regions)
+    //   [tier2Base_, coldBase_) Tier 2 hot code (2 MiB-aligned, MADV_HUGEPAGE on Linux: packed hot gameplay regions)
+    //   [coldBase_, codeSize_)  cold stubs for both Tier 1 and Tier 2
+    // Small arenas (< 16 MiB, unit tests / worker scratch) set tier2Base_ == coldBase_ so AllocTier2 falls back to
+    // AllocCode; very small arenas (< 4 granules) set coldBase_ == codeSize_ so AllocCold falls back to AllocCode too.
     uint32_t AllocCode(uint64_t size, uint64_t align = 16) noexcept;
+    uint32_t AllocTier2(uint64_t size, uint64_t align = 16) noexcept;
     uint32_t AllocCold(uint64_t size, uint64_t align = 16) noexcept;
     uint8_t* Writable(uint32_t offset) const noexcept { return rw_ + offset; }
     const uint8_t* Executable(uint32_t offset) const noexcept { return rx_ + offset; }
     void BeginWrite() noexcept;
     void Publish(uint32_t offset, uint64_t size) noexcept;
-    // Drops every byte from `keep` on (keep = the stub's and other permanent thunks' end, or 0) and resets cold.
+    // Drops every byte from `keep` on (keep = the stub's and other permanent thunks' end, or 0) and resets Tier 2 & cold.
     void Reset(uint32_t keep = 0) noexcept;
     uint32_t codeUsed() const noexcept { return codeUsed_; }
+    uint32_t tier2Used() const noexcept { return tier2Used_ - static_cast<uint32_t>(tier2Base_); }
     uint32_t coldUsed() const noexcept { return coldUsed_ - static_cast<uint32_t>(coldBase_); }
-    uint64_t hotCapacity() const noexcept { return coldBase_; }
+    uint64_t hotCapacity() const noexcept { return tier2Base_; }
+    uint64_t tier2Capacity() const noexcept { return coldBase_ - tier2Base_; }
     uint64_t coldCapacity() const noexcept { return codeSize_ - coldBase_; }
     uint64_t codeCapacity() const noexcept { return codeSize_; }
     const uint8_t* codeBase() const noexcept { return rx_; }
@@ -93,13 +99,16 @@ private:
     uint8_t* rw_ = nullptr;
     uint8_t* data_ = nullptr;
     uint64_t codeSize_ = 0;
+    uint64_t tier2Base_ = 0;
     uint64_t coldBase_ = 0;
     uint64_t dataSize_ = 0;
     uint64_t codeCommitted_ = 0;
+    uint64_t tier2Committed_ = 0;
     uint64_t coldCommitted_ = 0;
     uint64_t dataCommitted_ = 0;
     uint64_t commitGranule_ = 0;
     uint32_t codeUsed_ = 0;
+    uint32_t tier2Used_ = 0;
     uint32_t coldUsed_ = 0;
     uint32_t dataUsed_ = 0;
 };

@@ -48,6 +48,9 @@ void CallGuestOriginal(uint32_t target, CpuContext* ctx);
 // The host wrote guest memory [address, address + size) (DMA, loaders, HLE copies, snapshot restores): compiled code
 // that decoded those bytes is dropped. Cheap when the range holds no compiled code.
 void HostWrote(uint32_t address, uint32_t size);
+// Post-write invalidation (ICInvalidateRange, rollback RestoreBytes after memcpy): drops only regions whose decoded
+// instruction bytes actually changed.
+void IcInvalidate(uint32_t address, uint32_t size);
 // A host write of bytes that may be code (loaders, Gecko patches): copies and invalidates under the engine's lock.
 void WriteCode(uint32_t address, const void* data, uint32_t size);
 

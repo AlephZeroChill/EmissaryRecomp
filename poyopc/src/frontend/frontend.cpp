@@ -116,13 +116,14 @@ struct Insn {
     FlowInfo flow;
 };
 
-// Small-leaf inlining (frontend.h): one decoded callee word of an inlined `bl`, and the call site.
+// Small-leaf / Tier 2 multi-level inlining (frontend.h): one decoded callee word of an inlined `bl`, and the call site.
 struct CalleeInsn {
     Insn in;
     bool leader = false;
     BlockId block = kNoBlock;  // lowering
     uint32_t expected = 0;     // lowering: incoming edges
     uint32_t emitted = 0;
+    uint32_t site = kNotDecoded;  // nested inlined `bl` inside this callee
 };
 struct InlineSite {
     uint32_t callPc;
@@ -130,23 +131,26 @@ struct InlineSite {
     uint32_t first, count;  // RegionBuilder::callee_[first, first + count), ascending pc
     uint32_t returns;       // edges to the continuation (each blr and taken conditional blr)
     bool tail = false;      // true: tail `b` leaf (blr emits Return directly; LR not written at entry)
+    bool writesLr = false;  // true: callee writes LR or makes nested calls (blr checks LR == cont before continuing)
 };
 
 // Whether a callee word allows inlining: control flow that stays in the callee or returns through blr, nothing that
-// leaves compiled code. Non-tail (`bl`) inlining also forbids writing LR so every blr provably returns to `cont`;
+// leaves compiled code. Non-tail (`bl`) leaf inlining forbids writing LR so every blr provably returns to `cont`;
+// non-leaf inlining (Tier 2) allows mtlr / `bl pc+4` / nested calls and guards the return with an LR == cont check;
 // tail (`b`) inlining emits Return(LR) dynamically so `mtlr` (e.g. `_restgpr_*_x`) is safe.
-bool InlinableInsn(const Insn& in, bool tail) {
+bool InlinableInsn(const Insn& in, bool tail, bool nonLeaf) {
     switch (in.flow.kind) {
         case Flow::Normal:
-            if (isa::Has(in.op, isa::kOpBranch)) return false;           // `bl pc+4`: writes LR
+            if (isa::Has(in.op, isa::kOpBranch)) return !tail && nonLeaf;  // `bl pc+4`: writes LR
             if (in.op == Opcode::Tw || in.op == Opcode::Twi) return false;  // may trap (HostExit)
-            if (!tail && in.op == Opcode::Mtspr && isa::Spr(in.word) == spr::kLr) return false;
+            if (!tail && !nonLeaf && in.op == Opcode::Mtspr && isa::Spr(in.word) == spr::kLr) return false;
             return !NeedsInterp(in.op, in.word);                          // an Interp may leave the region
         case Flow::CondBranch:
         case Flow::Jump: return true;
         case Flow::CondIndirect:  // conditional bclr / bcctr without link: blr only
         case Flow::End: return in.op == Opcode::Bclr;
-        default: return false;  // calls
+        case Flow::Call: return !tail && nonLeaf;
+        default: return false;  // CondCall
     }
 }
 
@@ -260,24 +264,29 @@ private:
         }
     }
 
-    // ---- small-leaf inlining (discovery: the decision and the callee's words; lowering: LowerInline)
-    // Index of the new InlineSite for the `bl` (or tail `b`) `call`, or kNotDecoded when its target is not an
-    // inlinable leaf.
-    uint32_t TryInline(const Insn& call, bool tail) {
+    // ---- small-leaf / Tier 2 multi-level inlining (discovery: TryInline; lowering: LowerInline)
+    // Index of the new InlineSite for the `bl` (or tail `b`) `call`, or kNotDecoded when its target is not inlinable.
+    uint32_t TryInline(const Insn& call, bool tail, uint32_t depth = 0) {
         const uint32_t limit = opt_.inlineMaxInstructions;
-        if (limit == 0 || call.op != Opcode::B) return kNotDecoded;  // `bl` / `b` only (not bcl / blrl / bctrl)
-        // Straight-line branchless leaves (e.g. _savegpr_14..31 / _restgpr_14..31) get +8 words of headroom
-        // (up to 24 at the default limit 16) without bloating callers with multi-block callees.
-        const uint32_t straightLimit = limit == 16 ? 24 : limit;
+        if (limit == 0 || depth >= opt_.inlineMaxDepth || call.op != Opcode::B) return kNotDecoded;
+        if (opt_.inlineTotalBudget != 0 && callee_.size() >= opt_.inlineTotalBudget) return kNotDecoded;
+        // Straight-line branchless leaves (e.g. _savegpr_14..31 / _restgpr_14..31) get extra headroom
+        // (up to 24 at Tier 1 limit 16; +40 in Tier 2) without bloating callers with multi-block callees.
+        const uint32_t straightLimit = limit == 16 ? 24 : (opt_.inlineNonLeaf ? limit + 40 : limit);
         const uint32_t target = call.flow.target;
         if (target == entry_) return kNotDecoded;  // recursion into the region itself
+        if (std::find(inlineStack_.begin(), inlineStack_.end(), target) != inlineStack_.end())
+            return kNotDecoded;  // recursion into an active inlined ancestor
+        if (opt_.inlineMaxDistance != 0) {
+            const uint32_t dist = target >= entry_ ? target - entry_ : entry_ - target;
+            if (dist > opt_.inlineMaxDistance) return kNotDecoded;
+        }
         if (opt_.inlineSites &&
             std::find(opt_.inlineSites->begin(), opt_.inlineSites->end(), call.pc) == opt_.inlineSites->end())
             return kNotDecoded;  // decided by an earlier discovery: no probing (frontend.h)
-        std::vector<CalleeInsn>& body = scratch_;
-        std::vector<uint32_t>& leaders = scratchLeaders_;
-        body.clear();
-        leaders.assign(1, target);
+        std::vector<CalleeInsn> body;
+        std::vector<uint32_t> leaders;
+        leaders.push_back(target);
         auto decoded = [&](uint32_t pc) {
             for (const CalleeInsn& c : body)
                 if (c.in.pc == pc) return true;
@@ -288,6 +297,7 @@ private:
         };
         uint32_t returns = 0;
         bool straightLine = true;
+        bool writesLr = false;
         for (size_t head = 0; head < leaders.size(); ++head) {
             for (uint32_t pc = leaders[head];; pc += 4) {
                 if (decoded(pc)) break;
@@ -297,12 +307,17 @@ private:
                 if (!guest::IsFetchable(pc)) return kNotDecoded;
                 const uint32_t word = BusRead32(bus_, pc);
                 const Insn in{pc, word, isa::Decode(word), Classify(word, pc)};
-                if (!InlinableInsn(in, tail)) return kNotDecoded;
+                if (!InlinableInsn(in, tail, opt_.inlineNonLeaf)) return kNotDecoded;
                 if (tail && in.flow.kind != Flow::Normal && in.flow.kind != Flow::End) return kNotDecoded;
                 body.push_back(CalleeInsn{in});
                 bool next = false;
                 switch (in.flow.kind) {
-                    case Flow::Normal: next = true; break;
+                    case Flow::Normal:
+                        if (!tail && (isa::Has(in.op, isa::kOpBranch) ||
+                                      (in.op == Opcode::Mtspr && isa::Spr(in.word) == spr::kLr)))
+                            writesLr = true;
+                        next = true;
+                        break;
                     case Flow::CondBranch:
                         straightLine = false;
                         if (body.size() > limit) return kNotDecoded;
@@ -317,6 +332,13 @@ private:
                         leader(pc + 4);
                         next = true;
                         break;
+                    case Flow::Call:
+                        straightLine = false;
+                        writesLr = true;
+                        if (body.size() > limit) return kNotDecoded;
+                        leader(pc + 4);
+                        next = true;
+                        break;
                     case Flow::Jump:
                         straightLine = false;
                         if (body.size() > limit) return kNotDecoded;
@@ -328,12 +350,40 @@ private:
             }
         }
         if (returns == 0 || insns_.size() + callee_.size() + body.size() > opt_.maxInstructions) return kNotDecoded;
+        if (opt_.inlineTotalBudget != 0 && callee_.size() + body.size() > opt_.inlineTotalBudget) return kNotDecoded;
         for (CalleeInsn& c : body) c.leader = std::find(leaders.begin(), leaders.end(), c.in.pc) != leaders.end();
         std::sort(body.begin(), body.end(), [](const CalleeInsn& x, const CalleeInsn& y) { return x.in.pc < y.in.pc; });
         const uint32_t first = static_cast<uint32_t>(callee_.size());
+        const uint32_t count = static_cast<uint32_t>(body.size());
         callee_.insert(callee_.end(), body.begin(), body.end());
-        inlines_.push_back(InlineSite{call.pc, target, first, static_cast<uint32_t>(body.size()), returns, tail});
-        return static_cast<uint32_t>(inlines_.size() - 1);
+        const uint32_t mySite = static_cast<uint32_t>(inlines_.size());
+        inlines_.push_back(InlineSite{call.pc, target, first, count, returns, tail, writesLr});
+        if (!tail && opt_.inlineNonLeaf) {
+            bool hasUninlinedCall = false;
+            if (depth + 1 < opt_.inlineMaxDepth) {
+                inlineStack_.push_back(target);
+                for (uint32_t idx = first; idx < first + count; ++idx) {
+                    if (callee_[idx].in.flow.kind == Flow::Call) {
+                        if (callee_[idx].in.op == Opcode::B) {
+                            const Insn nestedCall = callee_[idx].in;
+                            const uint32_t child = TryInline(nestedCall, false, depth + 1);
+                            if (child != kNotDecoded) callee_[idx].site = child;
+                        }
+                        if (callee_[idx].site == kNotDecoded) hasUninlinedCall = true;
+                    }
+                }
+                inlineStack_.pop_back();
+            } else {
+                for (uint32_t idx = first; idx < first + count; ++idx)
+                    if (callee_[idx].in.flow.kind == Flow::Call) hasUninlinedCall = true;
+            }
+            if (hasUninlinedCall) {
+                callee_.resize(first);
+                inlines_.resize(mySite);
+                return kNotDecoded;
+            }
+        }
+        return mySite;
     }
 
     bool Hooked(uint32_t pc) const { return opt_.isHooked && opt_.isHooked(opt_.hookUser, pc); }
@@ -507,7 +557,7 @@ private:
             }
             case Flow::Call:
                 if (const uint32_t site = map_.Find(in.pc)->site; site != kNotDecoded) {
-                    LowerInline(inlines_[site], next);
+                    LowerInline(site, next);
                     return false;
                 }
                 AfterCall(EmitCall(in), next);
@@ -526,7 +576,7 @@ private:
             }
             case Flow::Jump:
                 if (const uint32_t site = map_.Find(in.pc)->site; site != kNotDecoded) {
-                    LowerInline(inlines_[site], 0);
+                    LowerInline(site, 0);
                     return false;
                 }
                 Goto(in.flow.target);
@@ -569,7 +619,8 @@ private:
     // continuation). ElideValidityChecks folds the ones nothing could fail (no store or helper since the region was
     // last known valid), keeping a poll on every loop. Then LR = cont, the callee's blocks, and every
     // blr jumps to the return block, which checks and continues at cont's block (or exits to cont).
-    void LowerInline(const InlineSite& site, uint32_t cont) {
+    void LowerInline(uint32_t siteIdx, uint32_t cont, BlockId contBlock = kNoBlock) {
+        const InlineSite site = inlines_[siteIdx];
         if (stats_) {
             ++stats_->inlinedCalls;
             stats_->inlinedWords += site.count;
@@ -592,7 +643,8 @@ private:
                     ++find(c->in.flow.target)->expected;
                     if (c->in.flow.target != pc + 4) ++find(pc + 4)->expected;
                     break;
-                case Flow::CondIndirect: ++find(pc + 4)->expected; break;
+                case Flow::CondIndirect:
+                case Flow::Call: ++find(pc + 4)->expected; break;
                 case Flow::Jump: ++find(c->in.flow.target)->expected; break;
                 default: break;
             }
@@ -631,7 +683,18 @@ private:
                 bool more = false;
                 switch (in.flow.kind) {
                     case Flow::Normal:
-                        LowerNormal(b_, pc, in.word, in.op, stats_);
+                        if (in.op == Opcode::B || in.op == Opcode::Bc) {  // `bl pc+4` / `bcl pc+4`
+                            const Cond cond = in.op == Opcode::Bc ? EmitBranchCond(b_, in.word, true) : Cond{};
+                            const ValueId pc4 = b_.ConstI32(pc + 4);
+                            if (cond.v == kNoValue) {
+                                b_.Set(Reg::Lr, pc4);
+                            } else {
+                                const ValueId lr = b_.Get(Reg::Lr);
+                                b_.Set(Reg::Lr, cond.invert ? b_.Select(cond.v, lr, pc4) : b_.Select(cond.v, pc4, lr));
+                            }
+                        } else {
+                            LowerNormal(b_, pc, in.word, in.op, stats_);
+                        }
                         more = true;
                         break;
                     case Flow::CondBranch: {
@@ -663,6 +726,18 @@ private:
                         note(f);
                         break;
                     }
+                    case Flow::Call: {
+                        CalleeInsn* nextInsn = find(pc + 4);
+                        if (c->site != kNotDecoded) {
+                            LowerInline(c->site, pc + 4, nextInsn->block);
+                            note(nextInsn);
+                        } else {
+                            const BlockId callCont = EmitCall(in);
+                            b_.SetInsertBlock(callCont);
+                            go(nextInsn);
+                        }
+                        break;
+                    }
                     case Flow::Jump: go(find(in.flow.target)); break;
                     default:  // blr
                         if (site.tail) {
@@ -683,9 +758,25 @@ private:
         }
         if (!site.tail) {
             b_.SetInsertBlock(ret);
-            const Edge e = MakeEdge(cont);
-            CheckValid(e.block, cont, false);
-            Complete(e);
+            if (site.writesLr) {
+                const ValueId lr = IndirectTarget(Opcode::Bclr);
+                const ValueId match = b_.CrBit(b_.CmpU(lr, b_.ConstI32(cont)), 2);
+                const BlockId okLr = b_.NewBlock(cont);
+                const BlockId badLr = b_.NewBlock(cont);
+                b_.Branch(match, okLr, badLr);
+                b_.Seal(badLr);
+                b_.SetInsertBlock(badLr);
+                b_.Return(lr);
+                b_.Seal(okLr);
+                b_.SetInsertBlock(okLr);
+            }
+            if (contBlock != kNoBlock) {
+                CheckValid(contBlock, cont, false);
+            } else {
+                const Edge e = MakeEdge(cont);
+                CheckValid(e.block, cont, false);
+                Complete(e);
+            }
         }
     }
 
@@ -745,6 +836,10 @@ private:
         h.Add32(opt_.maxBlocks);
         h.Add32(opt_.followWindow);
         h.Add32(opt_.inlineMaxInstructions);
+        h.Add32(opt_.inlineMaxDepth);
+        h.Add32(opt_.inlineTotalBudget);
+        h.Add32(opt_.inlineMaxDistance);
+        h.Add32(opt_.inlineNonLeaf ? 1u : 0u);
         if (hookedEntry_) h.Add32(0x484F4F4Bu);  // "HOOK": the same words lowered with Exits to the entry
         for (const Insn& in : insns_) h.Add64((uint64_t{in.pc} << 32) | in.word);
         for (const InlineSite& site : inlines_) {  // which calls were inlined, and the callee's words
@@ -765,8 +860,7 @@ private:
     uint32_t leaderCount_ = 0;
     std::vector<CalleeInsn> callee_;     // the inlined callees' words, site by site
     std::vector<InlineSite> inlines_;
-    std::vector<CalleeInsn> scratch_;    // TryInline's working sets (reused)
-    std::vector<uint32_t> scratchLeaders_;
+    std::vector<uint32_t> inlineStack_;  // active target pcs during recursive TryInline
     Builder b_;
     const bool hookedEntry_;  // entry_ is hooked: this is its RunOriginal region
 };

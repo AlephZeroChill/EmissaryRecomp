@@ -55,7 +55,8 @@ enum ConstOffset : uint32_t {
     kConstGqrTable = 240,       // the GQR table (jit_abi.h): 8 x {u32 value, u32 mask}, rewritten by the runtime
     kConstFrsqrteTable = 304,   // isa::kFrsqrteTable: 32 x {i32 base, i32 dec} (256 B)
     kConstFresTable = 560,      // isa::kFresTable: 32 x {i32 base, i32 dec} (256 B)
-    kConstBytes = 816,
+    kConstSdaTable = 816,       // SDA base table (r2, r13): 2 x {u32 value, u32 mask}, rewritten by the runtime
+    kConstBytes = 832,
 };
 
 // Shared helper stubs (StubOffsets::helpers[...]): cold-path code every region would otherwise carry its own copy of.
@@ -85,6 +86,8 @@ enum HelperStub : uint32_t {
     kStubPsqStore1,
     // jmp, eax = a pc outside the fetchable range (jit_abi.h "fetch exit"): leave as HostExit Invalid at it
     kStubFetchExit,
+    // call, ecx = entryPc: PoyoRtPromote(state, pc) at region entry (no allocatable registers live).
+    kStubPromote,
     kStubCount
 };
 static_assert(kStubCount <= 16);
@@ -107,6 +110,7 @@ enum Symbol : uint32_t {
     kSymPsqPackF32,
     kSymStore,
     kSymGqrWrite,
+    kSymPromote,
     kSymOpThunk = 0x1000,
 };
 
@@ -367,6 +371,7 @@ private:
     uint8_t vSaved_[4] = {};
     std::vector<uint8_t> single_;  // ir::SingleLanes(f_), empty until SingleLane's first call
     uint32_t edgeBytes_ = 0;  // byteStats: edge-move bytes emitted inside the current instruction
+    bool stackCheckedAtEntry_ = false;
     bool failed_ = false;
     std::string error_;
 };

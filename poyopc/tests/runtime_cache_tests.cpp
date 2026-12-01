@@ -322,6 +322,7 @@ TEST(RuntimeCache_RecordFuzz) {
     at.stubs.constData = exec->AllocData(1024);
     at.stubs.dataEnd = at.stubs.constData + 1024;
     at.validity = exec->AllocData(1, 1);
+    at.promoteCounter = exec->AllocData(4, 4);
     const uint32_t dummyLinkSlot = exec->AllocData(8, 8);
     at.linkSlot = [](void* u, uint32_t) noexcept -> uint32_t { return *static_cast<const uint32_t*>(u); };
     at.linkSlotUser = const_cast<uint32_t*>(&dummyLinkSlot);

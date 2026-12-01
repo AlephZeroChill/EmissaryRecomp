@@ -295,6 +295,10 @@ struct Function {
     // wherever it read GQRn from State (entry, call continuations); the runtime drops it when GQRn changes.
     uint8_t gqrMask = 0;
     uint32_t gqrAssumed[8] = {};
+    // SDA specialization (ir/gqr_specialize.h): bit 0 = r2 (_SDA2_BASE_), bit 1 = r13 (_SDA_BASE_). Same runtime
+    // tracking & invalidation contract as GQR specialization.
+    uint8_t sdaMask = 0;
+    uint32_t sdaAssumed[2] = {};
 
     const Inst& operator[](ValueId v) const { return insts[v]; }
     Inst& operator[](ValueId v) { return insts[v]; }

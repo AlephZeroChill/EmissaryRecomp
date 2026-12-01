@@ -53,7 +53,10 @@ bool IsStore(Op op) {
 // Ops whose code calls into C++ (clobbering x30) on some path.
 bool CallsHost(const Inst& inst) {
     if (IsStore(inst.op) || IsGroupedStore(inst.op)) return true;  // the slow path
-    if (inst.op == Op::StoreReg && inst.imm - static_cast<uint32_t>(Reg::Gqr0) < 8) return true;  // the GQR check
+    if (inst.op == Op::StoreReg &&
+        (inst.imm - static_cast<uint32_t>(Reg::Gqr0) < 8 || inst.imm == static_cast<uint32_t>(GprReg(2)) ||
+         inst.imm == static_cast<uint32_t>(GprReg(13))))
+        return true;  // the GQR / SDA check
     switch (inst.op) {
         case Op::Call: case Op::CallIndirect: case Op::CallHelper: case Op::Interp: case Op::Dcbz: case Op::Icbi:
         case Op::DcbFlush: case Op::PsqLoad: case Op::PsqStore: case Op::PsqLoadK: case Op::PsqStoreK:
@@ -89,6 +92,7 @@ private:
         PsqSlowStore,  // aux = size; the value in x16
         PsqThunk,      // the whole psq op through its thunk
         GqrWrite,      // aux = n
+        Promote,       // Tier 1 -> Tier 2 promotion countdown expired
     };
     struct Cold {
         ColdKind kind;
@@ -243,6 +247,7 @@ private:
     Emitter& e_;
     const char* err_ = nullptr;
     bool needX30_ = false;
+    bool stackCheckedAtEntry_ = false;
     std::vector<Label> blockLabel_;
     std::vector<uint8_t> single_;  // ir::SingleLanes(f_), empty until SingleLane's first call
     // ir::SingleLanes of v covers every lane in `lanes` (bit 0 ps0, bit 1 ps1): Force25Bit of it is the identity.
@@ -2012,11 +2017,13 @@ void Compiler::EmitPsqStore(ValueId v, const Inst& inst) {
 
 void Compiler::EmitGqrStore(ValueId v, const Inst& inst, uint32_t n) {
     Pool p;
+    const Reg reg = n < 8 ? GqrReg(n) : (n == 8 ? GprReg(2) : GprReg(13));
+    const uint32_t tableOff = n < 8 ? env_.stubs.gqrTable + 8 * n : env_.stubs.sdaTable + 8 * (n - 8);
     const R s = UseIZ(inst.a, p);
-    e_.LdSt(LS::STR_W, s, kCtx, RegStateOffset(GqrReg(n)));
+    e_.LdSt(LS::STR_W, s, kCtx, RegStateOffset(reg));
     // ((v ^ value[n]) & mask[n]) != 0: the runtime must hear about it before the region goes on.
     const R t = TakeInt(p), m = TakeInt(p);
-    out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), env_.stubs.gqrTable + 8 * n});
+    out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), tableOff});
     e_.Adrp(t, 0);
     e_.AddImm(true, t, t, 0);
     e_.LdStPair(LSP::LDP_W, t, m, t, 0);
@@ -2428,6 +2435,8 @@ void Compiler::EmitInst(BlockId b, ValueId v, BlockId next) {
             const Reg r = static_cast<Reg>(inst.imm);
             if (const uint32_t gn = static_cast<uint32_t>(r) - static_cast<uint32_t>(Reg::Gqr0); gn < 8)
                 return EmitGqrStore(v, inst, gn);  // the store plus the GQR table check (jit_abi.h)
+            if (r == GprReg(2) || r == GprReg(13))
+                return EmitGqrStore(v, inst, r == GprReg(2) ? 8u : 9u);  // SDA base table check
             const uint32_t off = RegStateOffset(r), size = RegStateSize(r);
             // A value homed in this register's field is already there (regalloc.h StateRemat).
             if (Loc(inst.a).kind == LocKind::StateRemat && Loc(inst.a).slot == inst.imm) return;
@@ -2539,9 +2548,11 @@ void Compiler::EmitInst(BlockId b, ValueId v, BlockId next) {
             } else {
                 LoadTargetW0(inst.a);
             }
-            e_.LdSt(LS::LDR_X, 16, kCtx, kOffStackLimit);
-            e_.CmpExt(true, SP, 16, Ext::UXTX);
-            JCond(Cond::LS, NewCold(ColdKind::CallReset, v, Label{}));
+            if (!stackCheckedAtEntry_) {
+                e_.LdSt(LS::LDR_X, 16, kCtx, kOffStackLimit);
+                e_.CmpExt(true, SP, 16, Ext::UXTX);
+                JCond(Cond::LS, NewCold(ColdKind::CallReset, v, Label{}));
+            }
             if (op == Op::CallIndirect) {
                 e_.EorImm(false, 16, kNpc, guest::kFetchBase);
                 e_.TstImm(false, 16, ~uint32_t{guest::kFetchSize - 1});
@@ -2594,6 +2605,7 @@ void Compiler::EmitCold(const Cold& c) {
             return;
         }
         case ColdKind::CallReset:
+            if (c.aux != 0) e_.MovImm32(kNpc, f_.entryPc);
             e_.LdSt(LS::LDR_X, 16, kCtx, kOffResetSp);
             e_.MovSp(SP, 16);
             DispatchW0(true);
@@ -2649,6 +2661,16 @@ void Compiler::EmitCold(const Cold& c) {
             BlStub(kStubGqrWrite);
             e_.B(c.back);
             return;
+        case ColdKind::Promote:
+            out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), env_.promoteCounter});
+            e_.Adrp(16, 0);
+            e_.AddImm(true, 16, 16, 0);
+            e_.MovImm32(17, 0x7FFFFFFFu);
+            e_.LdSt(LS::STR_W, 17, 16, 0);
+            e_.MovImm32(16, f_.entryPc);
+            BlStub(kStubPromote);
+            e_.B(c.back);
+            return;
         case ColdKind::FpSlow: {
             Pool p;
             EmitFpThunkCall(c.v, c.reg, p);
@@ -2695,9 +2717,39 @@ bool Compiler::Run(std::string* error) {
     for (BlockId b : a_.order)
         for (ValueId v : f_.blocks[b].insts)
             if (CallsHost(f_.insts[v])) needX30_ = true;
+    const bool emitPromote = env_.promoteCounter != 0 && !env_.tier2 && !env_.isOriginal;
+    if (emitPromote) needX30_ = true;
 
     // Region entry (jit_abi.h): every region may be entered by a guest call.
     e_.LdSt(LS::STR_X, 30, SP, 8);
+    if (!env_.isOriginal && guest::IsFetchable(f_.entryPc)) {
+        uint32_t callSites = 0;
+        for (BlockId b : a_.order) {
+            const auto& bi = f_.blocks[b].insts;
+            if (bi.empty()) continue;
+            const Inst& term = f_.insts[bi.back()];
+            if (term.op == Op::CallIndirect ||
+                (term.op == Op::Call && guest::IsFetchable(static_cast<uint32_t>(term.imm))))
+                ++callSites;
+        }
+        if (callSites >= 2) {
+            stackCheckedAtEntry_ = true;
+            e_.LdSt(LS::LDR_X, 16, kCtx, kOffStackLimit);
+            e_.CmpExt(true, SP, 16, Ext::UXTX);
+            JCond(Cond::LS, NewCold(ColdKind::CallReset, 0, Label{}, 1));
+        }
+    }
+    if (emitPromote) {
+        out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), env_.promoteCounter});
+        e_.Adrp(16, 0);
+        e_.AddImm(true, 16, 16, 0);
+        e_.LdSt(LS::LDR_W, 17, 16, 0);
+        e_.SubsImm(false, 17, 17, 1);
+        e_.LdSt(LS::STR_W, 17, 16, 0);
+        const Label back = e_.NewLabel();
+        JCond(Cond::LE, NewCold(ColdKind::Promote, 0, back, 0));
+        e_.Bind(back);
+    }
     for (size_t i = 0; i < a_.order.size(); ++i) {
         const BlockId b = a_.order[i];
         const BlockId next = i + 1 < a_.order.size() ? a_.order[i + 1] : kNoBlock;

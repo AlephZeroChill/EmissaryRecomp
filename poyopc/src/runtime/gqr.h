@@ -24,7 +24,11 @@ struct GqrTracker {
     uint8_t known = 0;           // bit n: value[n] was seen in a State
     uint8_t dynamic = 0;         // bit n: never assumed again
     uint32_t changes[8] = {};
-    uint64_t invalidations = 0;  // regions dropped because a GQR they assumed changed
+    uint32_t sdaValue[2] = {};   // assumed value of r2 (0) / r13 (1) (mirrored in the SDA table)
+    uint8_t sdaKnown = 0;
+    uint8_t sdaDynamic = 0;
+    uint32_t sdaChanges[2] = {};
+    uint64_t invalidations = 0;  // regions dropped because a GQR / SDA base they assumed changed
     uint64_t specialized = 0;    // regions compiled / installed with at least one assumption
 };
 
@@ -33,6 +37,10 @@ struct GqrStats {
     uint8_t dynamic = 0;
     uint32_t value[8] = {};
     uint32_t changes[8] = {};
+    uint8_t sdaKnown = 0;
+    uint8_t sdaDynamic = 0;
+    uint32_t sdaValue[2] = {};
+    uint32_t sdaChanges[2] = {};
     uint64_t invalidations = 0;
     uint64_t specialized = 0;
 };

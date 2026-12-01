@@ -45,15 +45,16 @@ public:
         exec.BeginWrite();
         std::memcpy(exec.Writable(0), e.words().data(), size);
         exec.Publish(0, size);
-        // The backend's data: only the GQR table (jit_abi.h), 8 x {u32 value, u32 mask}, all clear.
-        const uint32_t table = exec.AllocData(64, 64);
+        // The backend's data: GQR table (64 B) + SDA base table (16 B), all clear.
+        const uint32_t table = exec.AllocData(80, 64);
         if (table == ExecMemory::kNoSpace) {
             if (error) *error = "a64: data arena full";
             return false;
         }
-        std::memset(exec.Data(table), 0, 64);
+        std::memset(exec.Data(table), 0, 80);
         offsets.constData = table;
         offsets.gqrTable = table;
+        offsets.sdaTable = table + 64;
         offsets.dataEnd = exec.dataUsed();
         out = offsets;
         return true;
@@ -72,7 +73,7 @@ public:
         }
         std::vector<uint32_t>& words = rc.e.words();
         const uint32_t size = static_cast<uint32_t>(words.size() * 4);
-        const uint32_t at = exec.AllocCode(size, 16);
+        const uint32_t at = env.tier2 ? exec.AllocTier2(size, 16) : exec.AllocCode(size, 16);
         if (at == ExecMemory::kNoSpace) {
             if (error) *error = "a64: code arena full";
             return false;

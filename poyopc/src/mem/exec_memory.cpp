@@ -4,6 +4,9 @@
 #include "mem/vm.h"
 
 #include <algorithm>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace poyopc {
 
@@ -60,15 +63,38 @@ bool ExecMemory::Build(uint64_t codeBytes, uint64_t dataBytes, std::string* erro
 #endif
     codeSize_ = code;
     coldBase_ = code >= 4 * granule ? AlignUp(code * 5 / 8, granule) : code;
+    if (code >= (16ull << 20)) {
+        // Reserve a 2 MiB-aligned contiguous Tier 2 hot zone right below coldBase_ (12.5% of code = 32 MiB on 256 MiB).
+        constexpr uint64_t kHuge = 2ull << 20;
+        const uint64_t alignedCold = AlignUp(code * 5 / 8, kHuge);
+        const uint64_t alignedT2 = AlignUp(code / 2, kHuge);
+        if (alignedT2 < alignedCold && alignedCold < code) {
+            tier2Base_ = alignedT2;
+            coldBase_ = alignedCold;
+        } else {
+            tier2Base_ = coldBase_;
+        }
+    } else {
+        tier2Base_ = coldBase_;
+    }
+    tier2Used_ = static_cast<uint32_t>(tier2Base_);
     coldUsed_ = static_cast<uint32_t>(coldBase_);
     dataSize_ = data;
     commitGranule_ = granule;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (tier2Base_ < coldBase_) {
+        ::madvise(rx_ + tier2Base_, coldBase_ - tier2Base_, MADV_HUGEPAGE);
+        if (rw_ != rx_) ::madvise(rw_ + tier2Base_, coldBase_ - tier2Base_, MADV_HUGEPAGE);
+    }
+#endif
 #if defined(_WIN32)
     codeCommitted_ = 0;
+    tier2Committed_ = tier2Base_;
     coldCommitted_ = coldBase_;
     dataCommitted_ = 0;
 #else
-    codeCommitted_ = coldBase_;
+    codeCommitted_ = tier2Base_;
+    tier2Committed_ = coldBase_;
     coldCommitted_ = code;
     dataCommitted_ = data;
 #endif
@@ -77,16 +103,32 @@ bool ExecMemory::Build(uint64_t codeBytes, uint64_t dataBytes, std::string* erro
 
 uint32_t ExecMemory::AllocCode(uint64_t size, uint64_t align) noexcept {
     const uint64_t at = AlignUp(codeUsed_, align);
-    if (at + size > coldBase_) return kNoSpace;
+    if (at + size > tier2Base_) return kNoSpace;
     const uint64_t need = at + size;
     if (need > codeCommitted_) {
-        const uint64_t next = std::min(coldBase_, AlignUp(need, commitGranule_));
+        const uint64_t next = std::min(tier2Base_, AlignUp(need, commitGranule_));
         const uint64_t delta = next - codeCommitted_;
         if (!vm::Commit(rw_ + codeCommitted_, delta, vm::Access::ReadWrite)) return kNoSpace;
         if (rx_ != rw_ && !vm::Commit(rx_ + codeCommitted_, delta, vm::Access::ReadExecute)) return kNoSpace;
         codeCommitted_ = next;
     }
     codeUsed_ = static_cast<uint32_t>(need);
+    return static_cast<uint32_t>(at);
+}
+
+uint32_t ExecMemory::AllocTier2(uint64_t size, uint64_t align) noexcept {
+    if (tier2Base_ == coldBase_) return AllocCode(size, align);
+    const uint64_t at = AlignUp(tier2Used_, align);
+    if (at + size > coldBase_) return kNoSpace;
+    const uint64_t need = at + size;
+    if (need > tier2Committed_) {
+        const uint64_t next = std::min(coldBase_, AlignUp(need, commitGranule_));
+        const uint64_t delta = next - tier2Committed_;
+        if (!vm::Commit(rw_ + tier2Committed_, delta, vm::Access::ReadWrite)) return kNoSpace;
+        if (rx_ != rw_ && !vm::Commit(rx_ + tier2Committed_, delta, vm::Access::ReadExecute)) return kNoSpace;
+        tier2Committed_ = next;
+    }
+    tier2Used_ = static_cast<uint32_t>(need);
     return static_cast<uint32_t>(at);
 }
 
@@ -115,6 +157,7 @@ void ExecMemory::Publish(uint32_t offset, uint64_t size) noexcept {
 
 void ExecMemory::Reset(uint32_t keep) noexcept {
     codeUsed_ = keep;
+    tier2Used_ = static_cast<uint32_t>(tier2Base_);
     coldUsed_ = static_cast<uint32_t>(coldBase_);
 }
 

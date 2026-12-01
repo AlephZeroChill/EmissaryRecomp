@@ -43,14 +43,18 @@
 namespace poyopc::frontend {
 
 // Bumped whenever the lowering of any word may change, so content hashes (and disk-cache keys) change with it.
-inline constexpr uint32_t kFrontendVersion = 4;  // 2: small-leaf inlining; 3: unfetchable pcs; 4: tail-leaf inlining
+inline constexpr uint32_t kFrontendVersion = 5;  // 2: small-leaf inlining; 3: unfetchable pcs; 4: tail-leaf inlining; 5: multi-level non-leaf inlining
 
 struct RegionOptions {
     uint32_t maxInstructions = 4096;  // decoded words per region; beyond it the region exits to the next pc
     uint32_t maxBlocks = 512;         // block leaders (IR blocks for conditional exits / traps / calls come on top)
     uint32_t followWindow = 0x10000;  // an unconditional non-linking `b` is followed into the region when its target
                                       // lies within [entryPc, entryPc + followWindow); otherwise it is an Exit
-    uint32_t inlineMaxInstructions = 16;  // small-leaf inlining: callee words at most (0: no inlining; straight-line leaves allow +8)
+    uint32_t inlineMaxInstructions = 16;  // inlining: callee words at most (0: no inlining; straight-line leaves allow headroom)
+    uint32_t inlineMaxDepth = 1;          // maximum recursive inlining depth (Tier 1: 1, Tier 2: 3)
+    uint32_t inlineTotalBudget = 0;       // cap on total inlined callee words (0: unlimited up to maxInstructions)
+    uint32_t inlineMaxDistance = 0;       // cap on |target - entryPc| for inlining (0: unlimited)
+    bool inlineNonLeaf = false;           // allow inlining callees that write LR or make nested calls (Tier 2)
     // Whether a hook is registered at pc: a region boundary, never inlined (see "Hook boundaries"). Null: no hooks.
     // Called during BuildRegion / DiscoverRegion only (the runtime calls them under its lock, or with a private copy of
     // the hook set). Not hashed itself: the content hash records every decoded word and inlined call.
