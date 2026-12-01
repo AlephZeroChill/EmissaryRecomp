@@ -92,6 +92,10 @@ bool LeaveButtonsHeld();
 // For the core's loop watch (Engine::StallReport), from its network thread while the game's thread
 // has not run a session frame for a second or more: the guest clock and which guest context runs.
 void StallReport(char* out, size_t size);
+// Engine::ProfileDelayFrames: the frames added to the delay an automatic profile picks. One while the early present
+// (gx_copy.cpp) and loop-top pacing (det_clock.h) are on: together they show a frame's picture a frame sooner than
+// Dolphin does, so a frame more of delay feels as Dolphin's delay does, with fewer rollbacks.
+int ProfileDelayFrames();
 
 // ---- The core, for the runtime (core side) -----------------------------------------------------
 // What the loop does after the core's loop-top hook.
@@ -107,6 +111,7 @@ Action CoreLoopTop(uint32_t* call_target);   // 0x800171B4; Call: run call_targe
 bool CoreFrameEnd();                         // 0x80017504; true: done, on at 0x80017508
 void CoreLoopEnd();                          // 0x80017508
 bool CoreDrivesLoop();                       // the pacing pcs 0x800172D0 and 0x8001730C
+bool CorePlayback();                         // a replay or a spectated game is armed or plays
 void CoreStageCreate();                      // __ct__7stMelee 0x809435F0
 void CoreStageFile();                        // the stage file's load (0x80949BC0 / 0x80949C20)
 void CorePadRead();                          // after the pad thread's read of the controllers
@@ -129,8 +134,10 @@ int CoreSuggestThreadChannel();
 void CoreSuggestThreadSample(int chan, const Pad& pad, int64_t start_ns, int64_t end_ns);
 void CorePadThreadUpdated();                 // the pad thread's loop, after P+'s code (0x8002BA84)
 // A presented frame (its copy from `copy_ns` to `done_ns`, steady clock): the input trace's P line for the picture the
-// core tagged at the pass's loop top (PPR_GPRB_INPUT_TRACE; Dolphin's PresentStats writes it there).
-void CoreTracePresent(int64_t copy_ns, int64_t done_ns);
+// core tagged at the pass's loop top (PPR_GPRB_INPUT_TRACE; Dolphin's PresentStats writes it there). own_picture: the
+// picture is the pass's own frame (the runtime's early present at the frame end), not the one the core tagged (the
+// frame before, which the pass's display copy copies).
+void CoreTracePresent(int64_t copy_ns, int64_t done_ns, bool own_picture);
 
 // Brawl Online's test harness (BRAWL_ONLINE_HARNESS_PORT, brawl_online_harness.cpp): every poll of the
 // local controllers, its pads (pad_set, pad_script) replace them.

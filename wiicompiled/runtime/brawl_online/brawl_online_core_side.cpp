@@ -264,6 +264,9 @@ public:
         return *stack ? std::string(text) + "; " + stack : std::string(text);
     }
 #endif
+#ifdef BRAWL_ONLINE_ENGINE_PROFILE_DELAY_FRAMES  // the core adds this to its automatic delay profiles
+    int ProfileDelayFrames() const override { return B::ProfileDelayFrames(); }
+#endif
 
 private:
     struct Slot { s64 tag = NO_TAG; int key = 0; };
@@ -498,6 +501,7 @@ bool CoreSoundStop(uint32_t sound) { return Gprb::Session::OnSoundStop(Guard(), 
 
 void CoreLoopEnd() { Gprb::Session::OnLoopEnd(Guard()); }
 bool CoreDrivesLoop() { return Gprb::Session::DrivesLoop(); }
+bool CorePlayback() { return Gprb::Session::IsPlayback(); }
 void CoreStageCreate() { Gprb::Session::OnStageCreate(Guard()); }
 void CoreStageFile() { Gprb::Session::OnStageFileLoad(Guard()); }
 void CorePadRead() { Gprb::PadsOnPadRead(); }
@@ -527,11 +531,13 @@ int CoreSuggestThreadChannel() { return -1; }
 void CoreSuggestThreadSample(int, const Pad&, int64_t, int64_t) {}
 #endif
 void CorePadThreadUpdated() { Gprb::PadsOnPadThreadUpdated(Core::System::GetInstance()); }
-void CoreTracePresent(int64_t copy_ns, int64_t done_ns) {
+void CoreTracePresent(int64_t copy_ns, int64_t done_ns, bool own_picture) {
     auto& tag = Rollback::PresentStats::g_displayed_tag;
     if (tag.pass_frame < 0 || !Rollback::InputTrace::Enabled()) return;
     const auto at = [](int64_t ns) { return Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(ns))); };
-    Rollback::InputTrace::Write(fmt::format("P {} {} {} {} {} {}", tag.pass_frame, tag.picture_frame,
+    // (An own picture's confirmed flag is still the one of the frame before: the tag has no other.)
+    Rollback::InputTrace::Write(fmt::format("P {} {} {} {} {} {}", tag.pass_frame,
+                                            own_picture ? tag.pass_frame : tag.picture_frame,
                                             tag.picture_confirmed, tag.after_resim ? 1 : 0,
                                             Rollback::InputTrace::Us(at(copy_ns)), Rollback::InputTrace::Us(at(done_ns))));
     tag.pass_frame = -1;

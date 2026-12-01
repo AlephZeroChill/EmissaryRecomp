@@ -18,8 +18,15 @@ void VI_HLE_WaitForNextRetracePoll();
 uint64_t VI_HLE_DetNextRetraceTicks();
 // Single owner of the Aurora frame presentation sequence (seal, optional pace
 // to the VI retrace boundary, pre-warm the next frame). paceToRetrace is true
-// for the GXCopyDisp producer path and false for retrace-context presents.
-void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace);
+// for the GXCopyDisp producer path and false for retrace-context presents. atDisplayCopy: false for the early present at
+// Brawl's frame end (gx_copy.cpp), whose display copy did its frame-boundary work (VI_HLE_DisplayCopyNotPresented).
+void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace, bool atDisplayCopy = true);
+// A GXCopyDisp whose picture was presented at the frame end before it (early present, gx_copy.cpp): its XFB is consumed
+// and the copy's frame-boundary work (the code patches made outside the code handler) done, without ending the frame.
+void VI_HLE_DisplayCopyNotPresented();
+// The early present is on (gx_copy.cpp): a frame's picture is presented when the frame ends, not at the game's display
+// copy of it during the next frame.
+bool GX_HLE_PresentsAtFrameEnd();
 bool VI_HLE_IsAdvancingRetrace();
 void VI_HLE_SetXfbReady(uint32_t xfbAddr); // Called by GXCopyDisp to signal EFB→XFB copy
 // Rollback resimulation (brawl_rollback.cpp): while set, VI_HLE_PresentFrame ends Aurora frames without showing them

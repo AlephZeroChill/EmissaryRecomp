@@ -252,7 +252,28 @@ void AdvanceTo(uint64_t ticks) noexcept {
     }
 }
 
-void PaceTo(uint64_t ticks, bool frameBoundary) {
+namespace {
+// Loop-top pacing (det_clock.h PaceLoopTop): on for this run (BRAWL_LOOPTOP_PACING=0: off).
+bool LoopTopPacingEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("BRAWL_LOOPTOP_PACING");
+        const bool enabled = !(v != nullptr && v[0] == '0');
+        RT_LOGF(RT_TAG_RUNTIME, "a match's frame pacing waits at the loop top: %s (BRAWL_LOOPTOP_PACING)\n",
+                enabled ? "on" : "off");
+        return enabled;
+    }();
+    return on;
+}
+
+// A pacing wait until `until` (paced: less a coming rollback's lead, PacedSleepUntil), counted in PacingNanoseconds.
+void PacingSleep(Clock::time_point until, bool paced) {
+    const auto start = Clock::now();
+    if (paced) PacedSleepUntil(until);
+    else HookedSleepUntil(until);
+    g_pacingNanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+}
+
+void Pace(uint64_t ticks, bool frameBoundary, bool loopTop) {
     // BRAWL_UNTHROTTLED=1 (benchmarks): the timeline runs as fast as the game does, never waiting for real time, as
     // Dolphin's Core.EmulationSpeed = 0. Only when frames come to the screen changes, not what the game sees.
     static const bool unthrottled = [] {
@@ -261,6 +282,15 @@ void PaceTo(uint64_t ticks, bool frameBoundary) {
     }();
     if (g_resimulating || unthrottled) return;
     const auto now = Clock::now();
+    // A match paced at its loop tops: the scheduler's waits in the frame (its retrace and the events before it) take no
+    // real time; the loop top's wait (PaceLoopTop) does it all. A frame's retrace is due about a field after its loop
+    // top's due time; should a frame wait in the scheduler for longer (none does in a match), the timeline still runs at
+    // most kLoopTopRunAhead ahead of real time, so what the guest makes meanwhile (sound) does not come in a burst.
+    if (!loopTop && g_presentPacing && g_anchored && !g_loadWait && ticks >= g_anchorTicks && LoopTopPacingEnabled()) {
+        constexpr auto kLoopTopRunAhead = std::chrono::milliseconds(25);
+        if (const auto wake = Due(ticks) - kLoopTopRunAhead; now < wake) PacingSleep(wake, false);
+        return;
+    }
     if (!g_anchored || ticks < g_anchorTicks || g_loadWait || BootFastForward()) {
         // (While the session waits for loads, the timeline is not paced: it keeps re-anchoring, so the frames after the
         // wait are paced from then and do not race to make up for it.)
@@ -295,16 +325,25 @@ void PaceTo(uint64_t ticks, bool frameBoundary) {
         }
         return;
     }
-    const auto sleepStart = Clock::now();
     // (The lead only at the frame's own pacing point, as Dolphin's paced sleep is the first throttle after a shown frame.)
-    if (frameBoundary && g_presentPacing && g_lead != nullptr) PacedSleepUntil(target);
-    else HookedSleepUntil(target);
-    const auto woke = Clock::now();
-    g_pacingNanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(woke - sleepStart).count();
+    PacingSleep(target, frameBoundary && g_presentPacing && g_lead != nullptr);
     if (frameBoundary) {
-        g_frameLate = woke - target;  // about 0; before it by the lead when a rollback is coming
+        g_frameLate = Clock::now() - target;  // about 0; before it by the lead when a rollback is coming
         g_frameLateValid = true;
     }
+}
+} // namespace
+
+void PaceTo(uint64_t ticks, bool frameBoundary) { Pace(ticks, frameBoundary, false); }
+
+bool LoopTopPacingOn() noexcept { return LoopTopPacingEnabled(); }
+
+void PaceLoopTop() {
+    if (!g_presentPacing || !LoopTopPacingEnabled()) return;
+    // The frame boundary's wait, as the scheduler's at the retrace did it: to the current instant's due time (the
+    // retrace the frame before waited for, plus the loop's few time-base reads since), less a coming rollback's lead,
+    // counting lateness and re-anchoring as there; its due time is the frame's (TakeFrameDue: the present hold).
+    Pace(Now(), /*frameBoundary=*/true, /*loopTop=*/true);
 }
 
 uint64_t PacingNanoseconds() noexcept { return g_pacingNanoseconds; }

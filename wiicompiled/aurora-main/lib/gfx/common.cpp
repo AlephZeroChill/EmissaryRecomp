@@ -741,6 +741,36 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_cachedScissor});
 }
 
+void clear_rect(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth, Vec4<float> clearColorValue,
+                float clearDepthValue) {
+  if (!clearColor && !clearAlpha && !clearDepth) {
+    return;
+  }
+  if (!has_current_render_pass()) {
+    Log.warn("Dropping clear without an active render pass");
+    return;
+  }
+  const auto& pass = g_renderPasses[g_currentRenderPass];
+  const bool fullTarget = rect.x <= 0 && rect.y <= 0 && rect.width >= static_cast<int32_t>(pass.targetSize.width) &&
+                          rect.height >= static_cast<int32_t>(pass.targetSize.height);
+  push_draw_command(clear::DrawData{
+      .pipeline = pipeline_ref(clear::PipelineConfig{
+          .msaaSamples = pass.msaaSamples,
+          .clearColor = clearColor,
+          .clearAlpha = clearAlpha,
+          .clearDepth = clearDepth,
+      }),
+      .color = SDL_FColor{.r = clearColorValue.x(), .g = clearColorValue.y(), .b = clearColorValue.z(),
+                          .a = clearColorValue.w()},
+      .depth = clearDepthValue,
+      .useScissor = !fullTarget,
+      .scissor = rect,
+  });
+  // The clear set its own viewport and scissor.
+  push_command(CommandType::SetViewport, Command::Data{.setViewport = g_cachedViewport});
+  push_command(CommandType::SetScissor, Command::Data{.setScissor = g_cachedScissor});
+}
+
 void queue_palette_conv(tex_palette_conv::ConvRequest req) {
   if (!has_current_render_pass()) {
     Log.warn("Dropping palette conversion without an active render pass");
@@ -962,6 +992,9 @@ static void unmap_staging_buffer() {
   }
 }
 
+static std::atomic<bool> g_keepEfbOnce{false};
+void keep_efb_at_next_frame() noexcept { g_keepEfbOnce.store(true, std::memory_order_release); }
+
 static bool begin_frame_impl(bool clearEfb, bool capacityResume = false) {
   ZoneScoped;
   map_staging_buffer();
@@ -1002,8 +1035,10 @@ static bool begin_frame_impl(bool clearEfb, bool capacityResume = false) {
   set_efb_targets(g_renderPasses[0]);
   g_renderPasses[0].clearColorValue = gx::g_gxState.clearColor;
   g_renderPasses[0].clearDepthValue = gx::clear_depth_value();
-  g_renderPasses[0].clearColor = clearEfb;
-  g_renderPasses[0].clearDepth = clearEfb;
+  // A new frame starts on a cleared EFB, unless the frame before asked for its EFB to be kept (keep_efb_at_next_frame).
+  const bool keepEfb = clearEfb && g_keepEfbOnce.exchange(false, std::memory_order_acq_rel);
+  g_renderPasses[0].clearColor = clearEfb && !keepEfb;
+  g_renderPasses[0].clearDepth = clearEfb && !keepEfb;
   g_currentRenderPass = 0;
   // Refresh paired render viewport/scissor from logical state in case the FB size changed.
   const auto mappedRenderState = gx::map_logical_render_state();
