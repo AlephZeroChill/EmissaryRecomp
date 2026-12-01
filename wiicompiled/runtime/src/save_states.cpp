@@ -9,6 +9,7 @@
 #include "fiber_manager.h"
 #include "generated/RuntimeConfig.h"
 #include "guest_code_patch.h"
+#include "gx_guest_write.h"
 #include "guest_thread_guard.h"
 #include "hle/os/os_internal.h"
 #include "host_context.h"
@@ -198,7 +199,10 @@ void PutBack(const Snapshot& s) {
     for (size_t i = 0; i < s.memory.size(); ++i) {
         const auto [base, size] = kMemoryRegions[i];
         Unpack(s.memory[i], Memory::GetPointer(base, size), size);
+        GxGuestWrite::NoteRestoredRange(base, static_cast<uint32_t>(size));
     }
+    // As a rollback restore: the GX caches take a new digest of what the load wrote (gx_guest_write.h).
+    GxGuestWrite::BumpRestoredPages();
     for (const StackCopy& copy : s.stacks) {
         std::memcpy(copy.from, copy.bytes.data(), copy.bytes.size());
         g_fibers[copy.fiber] = copy.slot;
