@@ -96,6 +96,8 @@ void StallReport(char* out, size_t size);
 // (gx_copy.cpp) and loop-top pacing (det_clock.h) are on: together they show a frame's picture a frame sooner than
 // Dolphin does, so a frame more of delay feels as Dolphin's delay does, with fewer rollbacks.
 int ProfileDelayFrames();
+// Engine::SetFrameEndPresent (the core, when a game starts and ends): DetClock::SetFrameEndPresent.
+void SetFrameEndPresent(bool on);
 
 // ---- The core, for the runtime (core side) -----------------------------------------------------
 // What the loop does after the core's loop-top hook.

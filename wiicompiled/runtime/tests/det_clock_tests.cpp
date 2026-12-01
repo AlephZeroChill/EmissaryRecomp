@@ -68,15 +68,15 @@ int main() {
               "the loop top's due time is the frame's");
     }
 
-    // A wait in the frame far past a field (none comes in a match) still keeps the timeline within the run-ahead cap.
+    // A wait in the frame farTicks past a field (none comes in a match) still keeps the timeline within the run-ahead cap.
     DetClock::ResetPacing();
     {
         const auto start = Clock::now();
-        const uint64_t far = DetClock::Now() + Ticks(milliseconds(60));
-        DetClock::PaceTo(far, false);
+        const uint64_t farTicks = DetClock::Now() + Ticks(milliseconds(60));
+        DetClock::PaceTo(farTicks, false);
         const double waited = MsSince(start);
         Check(waited >= 34.0 && waited < 50.0, "a far event waits until the run-ahead cap (25 ms before it is due)");
-        DetClock::AdvanceTo(far);
+        DetClock::AdvanceTo(farTicks);
     }
 
     // A rollback's re-run is never paced.
@@ -92,6 +92,38 @@ int main() {
         Check(MsSince(start) < 5.0, "a re-run takes no real time");
         DetClock::SetRollbackResimulating(false);
     }
+
+    // Outside a match (the menus, offline play): once loop tops pace, the frame's waits take no real time either.
+    DetClock::SetPresentPacing(false, nullptr);
+    DetClock::ResetPacing();
+    {
+        DetClock::PaceLoopTop();  // due now: no wait
+        auto start = Clock::now();
+        const uint64_t retrace = DetClock::Now() + Ticks(milliseconds(16));
+        DetClock::PaceTo(retrace, true);
+        DetClock::AdvanceTo(retrace);
+        Check(MsSince(start) < 5.0, "offline, a frame's waits inside it take no real time once loop tops pace");
+        start = Clock::now();
+        DetClock::PaceLoopTop();
+        Check(MsSince(start) >= 14.0, "offline, the loop top waits for its due time");
+    }
+
+    // An older replay played as it was recorded (SetFrameEndPresent false): no loop-top pacing, the scheduler paces.
+    DetClock::SetFrameEndPresent(false);
+    DetClock::SetPresentPacing(true, &NoLead);
+    DetClock::ResetPacing();
+    {
+        Check(!DetClock::LoopTopPacingOn(), "no loop-top pacing while an older replay plays");
+        auto start = Clock::now();
+        DetClock::PaceLoopTop();
+        Check(MsSince(start) < 5.0, "an older replay's loop top does not wait");
+        const uint64_t retrace = DetClock::Now() + Ticks(milliseconds(16));
+        start = Clock::now();
+        DetClock::PaceTo(retrace, true);
+        DetClock::AdvanceTo(retrace);
+        Check(MsSince(start) >= 14.0, "an older replay's retrace wait sleeps until it is due, as before");
+    }
+    DetClock::SetFrameEndPresent(true);
 
     if (g_failures == 0) std::puts("det_clock_tests: all passed");
     return g_failures == 0 ? 0 : 1;

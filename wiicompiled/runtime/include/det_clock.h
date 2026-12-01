@@ -48,6 +48,12 @@ void PaceTo(uint64_t ticks, bool frameBoundary = false);
 void PaceLoopTop();
 // Loop-top pacing is on for this run (BRAWL_LOOPTOP_PACING).
 bool LoopTopPacingOn() noexcept;
+// Brawl Online's Engine::SetFrameEndPresent: false while an older replay plays as it was recorded (no early present, no
+// loop-top pacing: the scheduler paces at the retrace and the frame presents at its display copy, as before); true
+// otherwise (the menus, offline play, live games, newer replays). Outside a match the loop top paces every live frame
+// too (PaceLoopTop from Brawl Online's RunLoop), so offline play reads, runs, draws and shows a frame in one go.
+void SetFrameEndPresent(bool on) noexcept;
+bool FrameEndPresent() noexcept;
 // Forgets the real-time anchor, so the next PaceTo starts a fresh one (after a long host wait).
 void ResetPacing() noexcept;
 // Replayed frames advance guest time without consuming another wall-clock frame.

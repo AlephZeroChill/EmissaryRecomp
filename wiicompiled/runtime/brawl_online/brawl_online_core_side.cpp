@@ -267,6 +267,9 @@ public:
 #ifdef BRAWL_ONLINE_ENGINE_PROFILE_DELAY_FRAMES  // the core adds this to its automatic delay profiles
     int ProfileDelayFrames() const override { return B::ProfileDelayFrames(); }
 #endif
+#ifdef BRAWL_ONLINE_ENGINE_FRAME_END_PRESENT  // an older replay plays as recorded (the core's Replay::SIM_VERSION)
+    void SetFrameEndPresent(bool on) override { B::SetFrameEndPresent(on); }
+#endif
 
 private:
     struct Slot { s64 tag = NO_TAG; int key = 0; };

@@ -248,7 +248,8 @@ bool EarlyPresentOn() {
         RT_LOGF(RT_TAG_GX, "early present %s (BRAWL_EARLY_PRESENT)\n", enabled ? "on" : "off");
         return enabled;
     }();
-    return on;
+    // Not while an older replay plays as it was recorded (DetClock::SetFrameEndPresent).
+    return on && DetClock::FrameEndPresent();
 }
 
 constexpr uint8_t kBpPeTokenInt = 0x48;         // GXSetDrawSync's first write (then PE_TOKEN, 0x47)

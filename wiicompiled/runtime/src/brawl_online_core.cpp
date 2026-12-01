@@ -417,6 +417,12 @@ bool SdCardImage(char* out, size_t size) {
 
 int ProfileDelayFrames() { return GX_HLE_PresentsAtFrameEnd() && DetClock::LoopTopPacingOn() ? 1 : 0; }
 
+void SetFrameEndPresent(bool on) {
+    if (on != DetClock::FrameEndPresent())
+        RT_LOGF(RT_TAG_RUNTIME, "frame-end present %s\n", on ? "on" : "off: an older replay plays as it was recorded");
+    DetClock::SetFrameEndPresent(on);
+}
+
 void StallReport(char* out, size_t size) {
     // Any thread: the deterministic clock is an atomic, the scheduler's words are guest memory. The
     // emulated time moves while guest threads wait in the scheduler (which paces it to real time) and
@@ -628,8 +634,12 @@ void RunLoop(CpuContext* ctx, Pass pass) {
         DetClock::PaceLoopTop();
         if (loopTopRead) FrameInput::Relatch();
         if (FILE* trace = LatencyTrace()) std::fprintf(trace, "R %lld\n", SteadyNanos(std::chrono::steady_clock::now()));
-    } else if (loopTopRead && DetClock::LiveFrame()) {
-        FrameInput::Relatch();  // offline: no pacing wait here, the read alone
+    } else if (DetClock::LiveFrame()) {
+        // Outside a match (the menus, offline play) the same: the frame waits here, then reads the controllers
+        // (DetClock::PaceLoopTop paces only while the frame-end present is on: not while an older replay plays).
+        DetClock::PaceLoopTop();
+        if (loopTopRead) FrameInput::Relatch();
+        if (FILE* trace = LatencyTrace()) std::fprintf(trace, "R %lld\n", SteadyNanos(std::chrono::steady_clock::now()));
     }
     for (;;) {
         uint32_t call = 0;
