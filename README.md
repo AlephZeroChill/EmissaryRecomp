@@ -211,9 +211,7 @@ The translator's tests are described in [`wiicompiled/translator/tests/README.md
 ### Release packaging
 
 `tools\build-brawl.ps1 -Disc <image>` (or `-Game <extracted disc>`, default `Disc\DATA`) builds the Windows release
-into `Play\` (`-OldCpu` adds the build for processors without AVX2). The release (`Brawl Recompiled.exe` plus a
-hidden `engine\` folder) is made by `tools\build-launcher.ps1` (the launcher, Windows and Linux) and
-`tools\package-brawl.ps1 -Zip`; `tools/package-linux.sh` makes the Linux download from a `build.cmake` build on Linux.
+into `Play\` (`-OldCpu` adds the build for processors without AVX2).
 
 ### Brawl Online releases
 
@@ -230,7 +228,6 @@ the manifest, the Linux build machine and the CI runner are in [`docs/releases.m
 | `wiicompiled/runtime` | Runtime and Wii SDK HLE (OS, DVD, NAND, SD, WPAD/KPAD, AX audio, VI, GX) |
 | `wiicompiled/aurora-main` | Aurora: Wii GX on SDL_GPU (Vulkan, or Direct3D 12 on Windows; Metal on macOS) |
 | `wiicompiled/projects/brawl` | This game's project: function map, module layout, code handler, tools |
-| `launcher` | The launcher (WinForms; `linux\` is the same pages in Avalonia) |
 | `tools` | Build and packaging scripts |
 
 ## Credits

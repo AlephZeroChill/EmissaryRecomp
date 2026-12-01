@@ -138,7 +138,7 @@ def staged_files(tree: Path) -> list[str]:
     names = [os.fsdecode(x) for x in raw.split(b"\0") if x]
     return sorted(
         n for n in names
-        if (n.startswith(("wiicompiled/", "tools/disc-extract/")) or n in ("launcher/WiiDisc.cs", "tools/build.py"))
+        if (n.startswith(("wiicompiled/", "tools/disc-extract/")) or n == "tools/build.py")
         and (tree / n).is_file()
     )
 

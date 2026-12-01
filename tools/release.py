@@ -133,7 +133,7 @@ def stage_common(top: Path, info: dict, newline: str):
             if f.is_file() and re.match(r'^(LICEN[CS]E|COPYING|NOTICE)', f.name):
                 shutil.copyfile(f, top / 'licenses' / f'{folder.name}-{f.stem}.txt')
     (top / 'startup').mkdir(exist_ok=True)
-    shutil.copyfile(ROOT / 'launcher/art/smash_ball.png', top / 'startup/smash_ball.png')  # the title card's Smash Ball
+    shutil.copyfile(TOOLS / 'smash_ball.png', top / 'startup/smash_ball.png')  # the title card's Smash Ball
     text = (TOOLS / 'release-README.txt').read_text(encoding='utf-8')
     for key, value in (('{VERSION}', info['version']), ('{CORE}', info['brawlOnline'])):
         text = text.replace(key, value)
