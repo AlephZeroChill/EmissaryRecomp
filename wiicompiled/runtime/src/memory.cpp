@@ -899,7 +899,16 @@ void Memory::Init(const Config& config) {
         const bool alias = env == nullptr || env[0] != '0';
         const char* const storeEnv = std::getenv("BRAWL_LEAN_STORE_VIEW");
         // its protection follows the store policy's 4 KiB pages (StoreViewSync): only with 4 KiB host pages
-        LeanWindow::g_storeView = alias && (storeEnv == nullptr || storeEnv[0] != '0') && sysconf(_SC_PAGESIZE) == 4096;
+        const uint64_t hostPage = [] {
+#if defined(_WIN32)
+            SYSTEM_INFO info;
+            GetSystemInfo(&info);
+            return static_cast<uint64_t>(info.dwPageSize);
+#else
+            return static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+#endif
+        }();
+        LeanWindow::g_storeView = alias && (storeEnv == nullptr || storeEnv[0] != '0') && hostPage == 4096;
 #else
         const bool alias = false;
 #endif
