@@ -54,11 +54,11 @@ uint32_t EffectiveOperands(const Function& f, ValueId v, ValueId out[3]) {
         out[1] = cmp.b;
         return 2;
     }
-    if (IsPlainMemoryOp(inst.op) && (f.insts[inst.a].flags & kFlagFusedAddr) && f.insts[inst.a].op == Op::Add) {
+    if (IsPlainMemoryOp(inst) && (f.insts[inst.a].flags & kFlagFusedAddr) && f.insts[inst.a].op == Op::Add) {
         const Inst& add = f.insts[inst.a];
         out[0] = add.a;
         out[1] = add.b;
-        if (inst.op >= Op::Store8) {
+        if (IsStoreOp(inst.op)) {
             out[2] = inst.b;
             return 3;
         }

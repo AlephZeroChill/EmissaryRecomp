@@ -46,13 +46,6 @@ constexpr uint32_t kCacheFormat = 8;
 constexpr uint64_t kScratchCode = 4ull << 20;
 constexpr uint64_t kScratchData = 256ull << 10;
 
-bool Shrink(frontend::RegionOptions& o) noexcept {
-    if (o.maxInstructions <= 1) return false;
-    o.maxInstructions = std::max<uint32_t>(1, o.maxInstructions / 2);
-    o.maxBlocks = std::max<uint32_t>(2, o.maxBlocks / 2);
-    return true;
-}
-
 bool SameStubs(const backend::StubOffsets& a, const backend::StubOffsets& b) noexcept {
     return a.compileStub == b.compileStub && a.exitStub == b.exitStub && a.sentinelStub == b.sentinelStub &&
            a.hookStub == b.hookStub && a.hookMismatch == b.hookMismatch && a.hookGo == b.hookGo &&
@@ -574,7 +567,7 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
 #endif
         ir::Allocation alloc;
         if (!ir::Allocate(f, target, alloc, &error)) {
-            if (!Shrink(opt)) return -1;
+            if (!ShrinkRegionOptions(opt)) return -1;
             continue;
         }
         // The scratch arena never runs code: reset it before every compile so it stays within a single region's pages.
@@ -597,7 +590,7 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         env.linkSlotUser = &scratchLinkSlot;
         backend::CompiledCode code;
         if (!backend_->Compile(f, alloc, env, code, &error)) {
-            if (!Shrink(opt)) return -1;
+            if (!ShrinkRegionOptions(opt)) return -1;
             continue;
         }
         if (!SameRanges(shape.code, f.code)) {

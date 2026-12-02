@@ -52,6 +52,14 @@ inline constexpr uint32_t kNoCode = 0xFFFFFFFFu;
 inline constexpr uint32_t kPageShift = 12;
 inline constexpr uint32_t kPages = static_cast<uint32_t>(layout::kWindowSize >> kPageShift);
 
+// Halves a region's size limits after an allocation / compile failure. False when it cannot get smaller.
+inline bool ShrinkRegionOptions(frontend::RegionOptions& o) noexcept {
+    if (o.maxInstructions <= 1) return false;
+    o.maxInstructions = std::max<uint32_t>(1, o.maxInstructions / 2);
+    o.maxBlocks = std::max<uint32_t>(2, o.maxBlocks / 2);
+    return true;
+}
+
 struct Region {
     uint32_t id = 0;
     uint32_t entryPc = 0;          // the (aligned) pc it was built from

@@ -104,10 +104,16 @@ bool ElideValidityChecks(Function& f);
 // holding only a Jump (pc of the target), so phi moves have a place of their own. Required before regalloc.h.
 bool SplitCriticalEdges(Function& f);
 
-// The default pipeline: fold / unreachable / phis / reg loads / dead stores / clean values / DCE to a fixed point, then
-// CoalesceStores (and DCE), then FuseCompareBranches. Does not split critical edges.
-// Runs the Tier 1 optimization pipeline. Set `fuse = false` when Tier 2 passes will run next and call
-// FuseCompareBranches themselves.
-void RunDefaultPasses(Function& f, bool fuse = true);
+// Rewrites every operand and phi argument through `map` (kNoValue = keep, with path compression) and drops replaced
+// values from their blocks.
+void ApplyValueMap(Function& f, std::vector<ValueId>& map);
+
+// Core O(N) simplification loop (ElideValidityChecks, fixed-point fold/lanes/unreachable/phis/reg-loads/dead-stores/DCE,
+// and clean-value elimination), without memory passes or compare-branch fusion.
+void RunCorePasses(Function& f);
+
+// The default pipeline: RunCorePasses, then memory passes (OptimizeEndianNeutral / ForwardGuestMemory / CoalesceStores /
+// CoalesceLoads / PairMemoryOps), then FuseCompareBranches. Does not split critical edges.
+void RunDefaultPasses(Function& f);
 
 }  // namespace poyo::ir

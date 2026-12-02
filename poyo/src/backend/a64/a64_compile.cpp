@@ -41,18 +41,9 @@ bool HasEffect(const Inst& inst) {
            IsTerminator(inst.op);
 }
 
-bool IsStore(Op op) {
-    switch (op) {
-        case Op::Store8: case Op::Store16: case Op::Store32: case Op::Store64: case Op::StoreRev16:
-        case Op::StoreRev32: case Op::StoreRev64:
-            return true;
-        default: return false;
-    }
-}
-
 // Ops whose code calls into C++ (clobbering x30) on some path.
 bool CallsHost(const Inst& inst) {
-    if (IsStore(inst.op) || IsGroupedStore(inst.op)) return true;  // the slow path
+    if (IsStoreOp(inst.op)) return true;  // the slow path
     if (inst.op == Op::StoreReg &&
         (inst.imm - static_cast<uint32_t>(Reg::Gqr0) < 8 || inst.imm == static_cast<uint32_t>(GprReg(2)) ||
          inst.imm == static_cast<uint32_t>(GprReg(13))))
@@ -60,7 +51,7 @@ bool CallsHost(const Inst& inst) {
     switch (inst.op) {
         case Op::Call: case Op::CallIndirect: case Op::CallHelper: case Op::Interp: case Op::Dcbz: case Op::Icbi:
         case Op::DcbFlush: case Op::PsqLoad: case Op::PsqStore: case Op::PsqLoadK: case Op::PsqStoreK:
-        case Op::PsqUnpackF64: case Op::PsqUnpackF32: case Op::PsqPackF64: case Op::PsqPackF32:
+        case Op::PsqPackF64: case Op::PsqPackF32:
         case Op::SyncFpEnv: case Op::SingleToDouble: case Op::DoubleToSingle:
             return true;
         default: break;
@@ -1014,10 +1005,10 @@ void Compiler::EmitLoad(ValueId v, const Inst& inst) {
 void Compiler::EmitLoadFrom(Op op, R d, R base, int64_t rel, Pool& p) {
     LS ls;
     switch (op) {
-        case Op::GLoad8: ls = LS::LDRB; break;
-        case Op::GLoad16: case Op::GLoad16S: case Op::GLoadRev16: ls = LS::LDRH; break;
-        case Op::GLoad32: case Op::GLoadRev32: ls = LS::LDR_W; break;
-        case Op::GLoad64: case Op::GLoadRev64: ls = LS::LDR_X; break;
+        case Op::Load8: ls = LS::LDRB; break;
+        case Op::Load16: case Op::Load16S: case Op::LoadRev16: ls = LS::LDRH; break;
+        case Op::Load32: case Op::LoadRev32: ls = LS::LDR_W; break;
+        case Op::Load64: case Op::LoadRev64: ls = LS::LDR_X; break;
         default: Fail("a64: EmitLoadFrom"); return;
     }
     if (!e_.TryLdStOffset(ls, d, base, rel)) {
@@ -1031,13 +1022,13 @@ void Compiler::EmitLoadFrom(Op op, R d, R base, int64_t rel, Pool& p) {
         e_.LdSt(ls, d, a, 0);
     }
     switch (op) {
-        case Op::GLoad16: e_.Rev16(false, d, d); break;
-        case Op::GLoad16S:
+        case Op::Load16: e_.Rev16(false, d, d); break;
+        case Op::Load16S:
             e_.Rev16(false, d, d);
             e_.Sxth(false, d, d);
             break;
-        case Op::GLoad32: e_.Rev(false, d, d); break;
-        case Op::GLoad64: e_.Rev(true, d, d); break;
+        case Op::Load32: e_.Rev(false, d, d); break;
+        case Op::Load64: e_.Rev(true, d, d); break;
         default: break;
     }
 }
@@ -1266,9 +1257,9 @@ void Compiler::EmitGStore(ValueId v, const Inst& inst) {
     R val = b;
     if (b != ZR) {
         switch (inst.op) {
-            case Op::GStore16: val = TakeInt(p); e_.Rev16(false, val, b); break;
-            case Op::GStore32: val = TakeInt(p); e_.Rev(false, val, b); break;
-            case Op::GStore64: val = TakeInt(p); e_.Rev(true, val, b); break;
+            case Op::Store16: val = TakeInt(p); e_.Rev16(false, val, b); break;
+            case Op::Store32: val = TakeInt(p); e_.Rev(false, val, b); break;
+            case Op::Store64: val = TakeInt(p); e_.Rev(true, val, b); break;
             default: break;
         }
     }
@@ -1294,23 +1285,23 @@ void Compiler::EmitGStoreRun(ValueId tokV, const ValueId* run, uint32_t len) {
         // Pair adjacent aligned 32-bit or 64-bit stores into one STP.
         if (k + 1 < len) {
             const Inst& inst2 = f_.insts[run[k + 1]];
-            const bool pair32 = (inst.op == Op::GStore32 || inst.op == Op::GStoreRev32) &&
-                                (inst2.op == Op::GStore32 || inst2.op == Op::GStoreRev32) &&
+            const bool pair32 = (inst.op == Op::Store32 || inst.op == Op::StoreRev32) &&
+                                (inst2.op == Op::Store32 || inst2.op == Op::StoreRev32) &&
                                 inst2.imm == inst.imm + 4 && (inst.imm & 3) == 0 && inst.imm <= 252;
-            const bool pair64 = (inst.op == Op::GStore64 || inst.op == Op::GStoreRev64) &&
-                                (inst2.op == Op::GStore64 || inst2.op == Op::GStoreRev64) &&
+            const bool pair64 = (inst.op == Op::Store64 || inst.op == Op::StoreRev64) &&
+                                (inst2.op == Op::Store64 || inst2.op == Op::StoreRev64) &&
                                 inst2.imm == inst.imm + 8 && (inst.imm & 7) == 0 && inst.imm <= 504;
             if (pair32 || pair64) {
                 Pool p;
                 const R b0 = UseIZ(inst.b, p);
                 R v0 = b0;
-                if (b0 != ZR && (inst.op == Op::GStore32 || inst.op == Op::GStore64)) {
+                if (b0 != ZR && (inst.op == Op::Store32 || inst.op == Op::Store64)) {
                     v0 = TakeInt(p);
                     e_.Rev(pair64, v0, b0);
                 }
                 const R b1 = UseIZ(inst2.b, p);
                 R v1 = b1;
-                if (b1 != ZR && (inst2.op == Op::GStore32 || inst2.op == Op::GStore64)) {
+                if (b1 != ZR && (inst2.op == Op::Store32 || inst2.op == Op::Store64)) {
                     v1 = TakeInt(p);
                     e_.Rev(pair64, v1, b1);
                 }
@@ -1326,9 +1317,9 @@ void Compiler::EmitGStoreRun(ValueId tokV, const ValueId* run, uint32_t len) {
         R val = b;
         if (b != ZR) {
             switch (inst.op) {
-                case Op::GStore16: val = TakeInt(p); e_.Rev16(false, val, b); break;
-                case Op::GStore32: val = TakeInt(p); e_.Rev(false, val, b); break;
-                case Op::GStore64: val = TakeInt(p); e_.Rev(true, val, b); break;
+                case Op::Store16: val = TakeInt(p); e_.Rev16(false, val, b); break;
+                case Op::Store32: val = TakeInt(p); e_.Rev(false, val, b); break;
+                case Op::Store64: val = TakeInt(p); e_.Rev(true, val, b); break;
                 default: break;
             }
         }
@@ -1351,7 +1342,7 @@ void Compiler::EmitSlowStoreCall(ValueId v) {
     if (addr != 16 || val != 17) Fail("a64: store helper registers");
     {
         Pool q = p;
-        if (IsGroupedStore(inst.op))  // the token's low half is the guest address of the guard's first byte
+        if (IsGuardedStore(inst))  // the token's low half is the guest address of the guard's first byte
             e_.AddImm(false, addr, UseI(inst.a, q), static_cast<uint32_t>(inst.imm));
         else
             Addr(addr, inst.a, q);
@@ -1359,11 +1350,11 @@ void Compiler::EmitSlowStoreCall(ValueId v) {
     {
         Pool q = p;
         const R b = UseI(inst.b, q);
-        if (inst.op == Op::StoreRev16 || inst.op == Op::GStoreRev16)
+        if (inst.op == Op::StoreRev16)
             e_.Rev16(false, val, b);
-        else if (inst.op == Op::StoreRev32 || inst.op == Op::GStoreRev32)
+        else if (inst.op == Op::StoreRev32)
             e_.Rev(false, val, b);
-        else if (inst.op == Op::StoreRev64 || inst.op == Op::GStoreRev64)
+        else if (inst.op == Op::StoreRev64)
             e_.Rev(true, val, b);
         else
             e_.Mov(size == 8, val, b);
@@ -2063,65 +2054,12 @@ void Compiler::EmitThunkOp(ValueId v, const Inst& inst) {
     Pool p;
     Pool rp;  // the result register: written only after the call, so it may share a scratch with staged operands
     const Op op = inst.op;
-    if (backend::F64ThunkFor(op)) {
+    if (backend::F64ThunkFor(op) || backend::PairThunkFor(op)) {
         const V d = DefV(v, rp);
         EmitFpThunkCall(v, d, p);
         return EndV(v, d);
     }
-    if (const backend::PairThunk fn = backend::PairThunkFor(op)) {
-        ValueId ops[3];
-        const uint32_t n = ValueOperands(inst, ops);
-        for (uint32_t k = 0; k < n; ++k) {
-            Pool q = p;
-            const V r = UseV(ops[k], q);
-            e_.LdSt(LS::STR_Q, r, kCtx, kThunkArea + 16 * k);
-        }
-        const V d = DefV(v, rp);
-        IArg args[4];
-        for (uint32_t k = 0; k < 4; ++k) {
-            args[k].kind = IArg::CtxOff;
-            args[k].imm = kThunkArea + (k == 0 ? 48 : 16 * (k - 1));
-        }
-        CallC(v, FnAddr(fn), Sym::PairOp, args, 4, nullptr, 0, Res::Pair, d, p);
-        return EndV(v, d);
-    }
     switch (op) {
-        case Op::SingleToDouble: {
-            IArg args[1];
-            args[0].kind = IArg::Value;
-            args[0].v = inst.a;
-            const V d = DefV(v, rp);
-            CallC(v, FnAddr(&PoyoThunkSingleToDouble), Sym::SingleToDouble, args, 1, nullptr, 0, Res::F64, d, p);
-            return EndV(v, d);
-        }
-        case Op::DoubleToSingle: {
-            const ValueId ops[1] = {inst.a};
-            const R d = DefI(v, rp);
-            CallC(v, FnAddr(&PoyoThunkDoubleToSingle), Sym::DoubleToSingle, nullptr, 0, ops, 1, Res::I32, d, p);
-            return EndI(v, d);
-        }
-        case Op::PsqLoad:
-        case Op::PsqLoadK: {
-            IArg args[6];
-            args[0].kind = IArg::Ctx;
-            args[1].kind = IArg::CtxOff;
-            args[1].imm = kThunkArea + 48;
-            args[2].kind = IArg::Value;
-            args[2].v = inst.a;
-            if (op == Op::PsqLoad) {
-                args[3].kind = IArg::Value;
-                args[3].v = inst.b;
-            } else {
-                args[3].kind = IArg::Imm;
-            }
-            args[4].kind = IArg::Imm;
-            args[4].imm = inst.imm & 0xFFFFFFFFu;
-            args[5].kind = IArg::Imm;
-            args[5].imm = op == Op::PsqLoadK ? 1 : 0;
-            const V d = DefV(v, rp);
-            CallC(v, FnAddr(&PoyoThunkPsqLoad), Sym::PsqLoad, args, 6, nullptr, 0, Res::Pair, d, p);
-            return EndV(v, d);
-        }
         case Op::PsqStore:
         case Op::PsqStoreK: {
             {
@@ -2147,27 +2085,6 @@ void Compiler::EmitThunkOp(ValueId v, const Inst& inst) {
             args[5].imm = op == Op::PsqStoreK ? 1 : 0;
             CallC(v, FnAddr(&PoyoThunkPsqStore), Sym::PsqStore, args, 6, nullptr, 0, Res::None, 0, p);
             return;
-        }
-        case Op::PsqUnpackF64:
-        case Op::PsqUnpackF32: {
-            IArg args[2];
-            args[0].kind = IArg::CtxOff;
-            args[0].imm = kThunkArea + 48;
-            args[1].kind = IArg::Value;
-            args[1].v = inst.a;
-            args[1].wide = op == Op::PsqUnpackF64;
-            const V d = DefV(v, rp);
-            if (op == Op::PsqUnpackF64)
-                CallC(v, FnAddr(&PoyoThunkPsqUnpackF64), Sym::PsqUnpackF64, args, 2, nullptr, 0, Res::Pair, d, p);
-            else
-                CallC(v, FnAddr(&PoyoThunkPsqUnpackF32), Sym::PsqUnpackF32, args, 2, nullptr, 0, Res::Pair, d, p);
-            return EndV(v, d);
-        }
-        case Op::PsqPackF64:
-        case Op::PsqPackF32: {
-            const R d = DefI(v, rp);
-            EmitFpThunkCall(v, d, p);
-            return EndI(v, d);
         }
         case Op::Dcbz:
         case Op::Icbi:
@@ -2491,15 +2408,12 @@ void Compiler::EmitInst(BlockId b, ValueId v, BlockId next) {
 
         case Op::Load8: case Op::Load16: case Op::Load16S: case Op::Load32: case Op::Load64: case Op::LoadRev16:
         case Op::LoadRev32: case Op::LoadRev64:
-            return EmitLoad(v, inst);
+            return (inst.flags & kFlagGuarded) ? EmitGLoad(v, inst) : EmitLoad(v, inst);
         case Op::Store8: case Op::Store16: case Op::Store32: case Op::Store64: case Op::StoreRev16:
         case Op::StoreRev32: case Op::StoreRev64:
-            return EmitStore(v, inst);
+            return (inst.flags & kFlagGuarded) ? EmitGStore(v, inst) : EmitStore(v, inst);
         case Op::StoreGuard: return EmitStoreGuard(v, inst);
         case Op::LoadGuard: return EmitLoadGuard(v, inst);
-        case Op::GLoad8: case Op::GLoad16: case Op::GLoad16S: case Op::GLoad32: case Op::GLoad64:
-        case Op::GLoadRev16: case Op::GLoadRev32: case Op::GLoadRev64:
-            return EmitGLoad(v, inst);
         case Op::RegionValid: {  // the validity byte (as a call's return checks it); a poll: and the region's entry
             Pool p;
             const R d = DefI(v, p);
@@ -2516,9 +2430,6 @@ void Compiler::EmitInst(BlockId b, ValueId v, BlockId next) {
             EndI(v, d);
             return;
         }
-        case Op::GStore8: case Op::GStore16: case Op::GStore32: case Op::GStore64: case Op::GStoreRev16:
-        case Op::GStoreRev32: case Op::GStoreRev64:
-            return EmitGStore(v, inst);
 
         case Op::FNeg: case Op::FAbs: case Op::FNabs: case Op::FSel: case Op::CmpF: case Op::PsNeg: case Op::PsAbs:
         case Op::PsNabs: case Op::PsSel: case Op::PsMerge00: case Op::PsMerge01: case Op::PsMerge10:
@@ -2529,11 +2440,9 @@ void Compiler::EmitInst(BlockId b, ValueId v, BlockId next) {
         case Op::FMulS: case Op::FDivS: case Op::FMadd: case Op::FMsub: case Op::FNmadd: case Op::FNmsub:
         case Op::FRsp: case Op::SingleToDouble: case Op::DoubleToSingle:
         case Op::PsqUnpackF64: case Op::PsqUnpackF32: case Op::PsqPackF64: case Op::PsqPackF32:
-            if (o_.nativeFp) return EmitNativeFp(v, inst);
-            return EmitThunkOp(v, inst);
+            return EmitNativeFp(v, inst);
         case Op::PsAdd: case Op::PsSub: case Op::PsMul: case Op::PsDiv: case Op::PsMuls0: case Op::PsMuls1:
-            if (o_.nativeFp) return EmitNativePair(v, inst);
-            return EmitThunkOp(v, inst);
+            return EmitNativePair(v, inst);
 
         case Op::Jump: {
             const BlockId t = static_cast<BlockId>(inst.imm);
@@ -2599,12 +2508,8 @@ void Compiler::EmitInst(BlockId b, ValueId v, BlockId next) {
         }
         case Op::HostExit:
             return EmitHostExit(static_cast<uint32_t>(inst.imm & 0xFF), static_cast<uint32_t>(inst.imm >> 32));
-        case Op::PsqLoad: case Op::PsqLoadK:
-            if (o_.nativeFp) return EmitPsqLoad(v, inst);
-            return EmitThunkOp(v, inst);
-        case Op::PsqStore: case Op::PsqStoreK:
-            if (o_.nativeFp) return EmitPsqStore(v, inst);
-            return EmitThunkOp(v, inst);
+        case Op::PsqLoad: case Op::PsqLoadK: return EmitPsqLoad(v, inst);
+        case Op::PsqStore: case Op::PsqStoreK: return EmitPsqStore(v, inst);
         default: return EmitThunkOp(v, inst);
     }
 }
@@ -2765,32 +2670,32 @@ bool Compiler::Run(std::string* error) {
                 if (k == LocKind::None || k == LocKind::Remat) continue;
                 if (k == LocKind::StateRemat && inst.op == Op::LoadReg) continue;  // State already holds it
             }
-            // Pair adjacent aligned 32-bit or 64-bit GLoads sharing a register-resident LoadGuard into one LDP.
-            if (IsGroupedLoad(inst.op) && Loc(v).kind == LocKind::Int && Loc(inst.a).kind == LocKind::Int &&
+            // Pair adjacent aligned 32-bit or 64-bit guarded Loads sharing a register-resident LoadGuard into one LDP.
+            if (IsGuardedLoad(inst) && Loc(v).kind == LocKind::Int && Loc(inst.a).kind == LocKind::Int &&
                 ii + 1 < binsts.size()) {
                 const ValueId v2 = binsts[ii + 1];
                 const Inst& inst2 = f_.insts[v2];
-                if (IsGroupedLoad(inst2.op) && inst2.a == inst.a && Loc(v2).kind == LocKind::Int) {
+                if (IsGuardedLoad(inst2) && inst2.a == inst.a && Loc(v2).kind == LocKind::Int) {
                     const R hp = Loc(inst.a).reg;
                     const R d0 = Loc(v).reg, d1 = Loc(v2).reg;
-                    const bool pair32 = (inst.op == Op::GLoad32 || inst.op == Op::GLoadRev32) &&
-                                        (inst2.op == Op::GLoad32 || inst2.op == Op::GLoadRev32) &&
+                    const bool pair32 = (inst.op == Op::Load32 || inst.op == Op::LoadRev32) &&
+                                        (inst2.op == Op::Load32 || inst2.op == Op::LoadRev32) &&
                                         inst2.imm == inst.imm + 4 && (inst.imm & 3) == 0 && inst.imm <= 252;
-                    const bool pair64 = (inst.op == Op::GLoad64 || inst.op == Op::GLoadRev64) &&
-                                        (inst2.op == Op::GLoad64 || inst2.op == Op::GLoadRev64) &&
+                    const bool pair64 = (inst.op == Op::Load64 || inst.op == Op::LoadRev64) &&
+                                        (inst2.op == Op::Load64 || inst2.op == Op::LoadRev64) &&
                                         inst2.imm == inst.imm + 8 && (inst.imm & 7) == 0 && inst.imm <= 504;
                     if ((pair32 || pair64) && d0 != d1 && d0 != hp && d1 != hp) {
                         e_.LdStPair(pair32 ? LSP::LDP_W : LSP::LDP_X, d0, d1, hp, static_cast<int32_t>(inst.imm));
-                        if (inst.op == Op::GLoad32) e_.Rev(false, d0, d0);
-                        else if (inst.op == Op::GLoad64) e_.Rev(true, d0, d0);
-                        if (inst2.op == Op::GLoad32) e_.Rev(false, d1, d1);
-                        else if (inst2.op == Op::GLoad64) e_.Rev(true, d1, d1);
+                        if (inst.op == Op::Load32) e_.Rev(false, d0, d0);
+                        else if (inst.op == Op::Load64) e_.Rev(true, d0, d0);
+                        if (inst2.op == Op::Load32) e_.Rev(false, d1, d1);
+                        else if (inst2.op == Op::Load64) e_.Rev(true, d1, d1);
                         ++ii;
                         continue;
                     }
                 }
             }
-            if (IsGroupedStore(inst.op) && Loc(inst.a).kind == LocKind::Int) {
+            if (IsGuardedStore(inst) && Loc(inst.a).kind == LocKind::Int) {
                 std::vector<ValueId> srun;
                 srun.push_back(v);
                 size_t end = ii + 1;
@@ -2798,7 +2703,7 @@ bool Compiler::Run(std::string* error) {
                 while (end < binsts.size()) {
                     const ValueId ev = binsts[end];
                     const Inst& ein = f_.insts[ev];
-                    if (IsGroupedStore(ein.op) && ein.a == inst.a) {
+                    if (IsGuardedStore(ein) && ein.a == inst.a) {
                         srun.push_back(ev);
                         ++end;
                         lastStoreEnd = end;

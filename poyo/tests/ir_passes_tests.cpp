@@ -29,6 +29,14 @@ uint32_t CountOp(const Function& f, Op op) {
     return n;
 }
 
+uint32_t CountOpGuarded(const Function& f, Op op, bool guarded) {
+    uint32_t n = 0;
+    for (const Block& b : f.blocks)
+        for (ValueId v : b.insts)
+            n += (f.insts[v].op == op && ((f.insts[v].flags & kFlagGuarded) != 0) == guarded);
+    return n;
+}
+
 bool VerifyOk(const Function& f, const char* what) {
     std::string err;
     if (Verify(f, &err)) return true;
@@ -412,7 +420,7 @@ std::vector<std::pair<ValueId, uint32_t>> Guards(const Function& f) {
         for (ValueId v : blk.insts) {
             const Inst& in = f.insts[v];
             if (in.op == Op::StoreGuard) out.push_back({v, 0});
-            if (IsGroupedStore(in.op))
+            if (IsGuardedStore(in))
                 for (auto& [g, n] : out)
                     if (g == in.a) ++n;
         }
@@ -452,12 +460,12 @@ TEST(ir_pass_coalesce_stores_basic) {
     const auto guards = Guards(f);
     REQUIRE(guards.size() == 1u);
     CHECK_EQ(guards[0].second, 4u);
-    CHECK_EQ(CountOp(f, Op::Store32), 0u);
+    CHECK_EQ(CountOpGuarded(f, Op::Store32, false), 0u);
     CHECK_EQ(GuardSpan(f.insts[guards[0].first]), 16u);
     // The guard comes right before the first store, the stores keep their order (offsets 0, 4, 8, 12).
     uint32_t next = 0;
     for (ValueId v : f.blocks[0].insts)
-        if (f.insts[v].op == Op::GStore32) CHECK_EQ(f.insts[v].imm, 4u * next++);
+        if (f.insts[v].op == Op::Store32 && (f.insts[v].flags & kFlagGuarded)) CHECK_EQ(f.insts[v].imm, 4u * next++);
 }
 
 TEST(ir_pass_coalesce_stores_stwu_chain) {
@@ -519,7 +527,7 @@ TEST(ir_pass_coalesce_stores_breakers) {
         const auto guards = Guards(f);
         REQUIRE(guards.size() == 1u);
         CHECK_EQ(guards[0].second, 3u);
-        CHECK_EQ(CountOp(f, Op::Store32), 2u);
+        CHECK_EQ(CountOpGuarded(f, Op::Store32, false), 2u);
     }
     // Calls end blocks: stores on either side of a call are never grouped together.
     Builder b(0x100);
@@ -550,7 +558,7 @@ TEST(ir_pass_coalesce_stores_not_mmio_constants) {
     const auto guards = Guards(f);
     REQUIRE(guards.size() == 1u);
     CHECK_EQ(guards[0].second, 3u);
-    CHECK_EQ(CountOp(f, Op::Store32), 7u);
+    CHECK_EQ(CountOpGuarded(f, Op::Store32, false), 7u);
 }
 
 TEST(ir_pass_coalesce_stores_bases_gaps_and_spans) {
@@ -639,7 +647,7 @@ TEST(ir_verify_grouped_stores) {
     REQUIRE(CoalesceChecked(f, "verify"));
     ValueId gs = kNoValue, guard = kNoValue;
     for (ValueId v : f.blocks[0].insts) {
-        if (f.insts[v].op == Op::GStore32 && gs == kNoValue) gs = v;
+        if (f.insts[v].op == Op::Store32 && (f.insts[v].flags & kFlagGuarded) && gs == kNoValue) gs = v;
         if (f.insts[v].op == Op::StoreGuard) guard = v;
     }
     REQUIRE(gs != kNoValue && guard != kNoValue);
@@ -820,10 +828,10 @@ TEST(ir_pass_coalesce_loads_and_pair_memory) {
     RunDefaultPasses(f);
     REQUIRE(VerifyOk(f, "coalesce loads + pair memory"));
     CHECK_EQ(CountOp(f, Op::LoadGuard), 1u);
-    CHECK_EQ(CountOp(f, Op::GLoadRev64), 1u);
-    CHECK_EQ(CountOp(f, Op::GStoreRev64), 1u);
-    CHECK_EQ(CountOp(f, Op::GStore64), 1u);
-    CHECK_EQ(CountOp(f, Op::GStore32), 2u);  // +16 and +20 stayed unpaired due to +17 Store8
+    CHECK_EQ(CountOpGuarded(f, Op::LoadRev64, true), 1u);
+    CHECK_EQ(CountOpGuarded(f, Op::StoreRev64, true), 1u);
+    CHECK_EQ(CountOpGuarded(f, Op::Store64, true), 1u);
+    CHECK_EQ(CountOpGuarded(f, Op::Store32, true), 2u);  // +16 and +20 stayed unpaired due to +17 Store8
     std::string diff;
     CHECK_MSG(SameBehaviour(before, f, 0x9911, 12, &diff), "%s", diff.c_str());
 }
@@ -883,7 +891,7 @@ TEST(ir_pass_no_snan_and_cross_store_loads) {
     RunDefaultPasses(g);
     REQUIRE(VerifyOk(g, "cross-store LoadGuard"));
     CHECK_EQ(CountOp(g, Op::LoadGuard), 1u);
-    CHECK_EQ(CountOp(g, Op::GLoad32), 2u);
+    CHECK_EQ(CountOpGuarded(g, Op::Load32, true), 2u);
     std::string diff;
     CHECK_MSG(SameBehaviour(before, g, 0x7788, 12, &diff), "%s", diff.c_str());
 }
@@ -964,11 +972,11 @@ TEST(ir_passes_lower_float_psq_and_forward_mem) {
         REQUIRE(VerifyOk(after, "lowered float PSQ"));
 
         CHECK_EQ(CountOp(after, Op::LoadGuard), 1u);
-        CHECK_EQ(CountOp(after, Op::GLoad64), 6u);
+        CHECK_EQ(CountOpGuarded(after, Op::Load64, true), 6u);
         CHECK_EQ(CountOp(after, Op::PsqUnpackF64), 6u);
         CHECK_EQ(CountOp(after, Op::PsqPackF64), 6u);
         CHECK_EQ(CountOp(after, Op::StoreGuard), 1u);
-        CHECK_EQ(CountOp(after, Op::GStore64), 6u);
+        CHECK_EQ(CountOpGuarded(after, Op::Store64, true), 6u);
         CHECK_EQ(CountOp(after, Op::PsqLoadK), 1u);
         CHECK_EQ(CountOp(after, Op::PsqStoreK), 0u);
 

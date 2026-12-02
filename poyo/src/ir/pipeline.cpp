@@ -15,41 +15,6 @@
 #include <vector>
 
 namespace poyo::ir {
-namespace {
-
-void ApplyMap(Function& f, std::vector<ValueId>& repl) {
-    auto resolve = [&](ValueId v) -> ValueId {
-        if (v == kNoValue) return kNoValue;
-        ValueId cur = v;
-        while (repl[cur] != cur) cur = repl[cur];
-        ValueId p = v;
-        while (repl[p] != cur) {
-            ValueId next = repl[p];
-            repl[p] = cur;
-            p = next;
-        }
-        return cur;
-    };
-    for (Block& b : f.blocks) {
-        size_t out = 0;
-        for (ValueId v : b.insts) {
-            if (repl[v] != v) continue;
-            Inst& in = f.insts[v];
-            if (in.op == Op::Phi) {
-                for (uint32_t i = 0; i < in.a; ++i) {
-                    ValueId& arg = f.phiArgs[in.imm + i];
-                    arg = resolve(arg);
-                }
-            } else {
-                ForEachValueOperandMut(in, [&](ValueId& opnd) { opnd = resolve(opnd); });
-            }
-            b.insts[out++] = v;
-        }
-        b.insts.resize(out);
-    }
-}
-
-}  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
 // Software 16/32-bit byte-swap idiom recognition (byte-lane provenance tracking)
@@ -62,7 +27,7 @@ bool FoldBswapLoads(Function& f) {
         for (ValueId v : b.insts) {
             const Op op = f.insts[v].op;
             if (op == Op::Or) hasOr = true;
-            else if (op == Op::Load32 || op == Op::GLoad32 || op == Op::Load16 || op == Op::GLoad16) hasLoad = true;
+            else if (op == Op::Load32 || op == Op::Load16) hasLoad = true;
             if (hasLoad && hasOr) break;
         }
         if (hasLoad && hasOr) break;
@@ -97,14 +62,14 @@ bool FoldBswapLoads(Function& f) {
             defBlock[v] = b;
             const Inst& in = f.insts[v];
             if (in.type != Type::I32) continue;
-            if (in.op == Op::Load32 || in.op == Op::GLoad32) {
+            if (in.op == Op::Load32) {
                 Bytes r;
                 r.tracked = true;
                 for (uint8_t i = 0; i < 4; ++i) r.b[i] = {LaneKind::Byte, v, i};
                 info[v] = r;
                 continue;
             }
-            if (in.op == Op::Load16 || in.op == Op::GLoad16) {
+            if (in.op == Op::Load16) {
                 Bytes r = zeroBytes();
                 r.b[0] = {LaneKind::Byte, v, 0};
                 r.b[1] = {LaneKind::Byte, v, 1};
@@ -191,23 +156,21 @@ bool FoldBswapLoads(Function& f) {
             if (!ok) continue;
             info[v] = out;
 
-            // Check for full 32-bit byte-swap of a single Load32/GLoad32.
+            // Check for full 32-bit byte-swap of a single Load32.
             if (out.b[0].kind == LaneKind::Byte && out.b[1].kind == LaneKind::Byte &&
                 out.b[2].kind == LaneKind::Byte && out.b[3].kind == LaneKind::Byte) {
                 const ValueId src = out.b[0].src;
                 if (out.b[1].src == src && out.b[2].src == src && out.b[3].src == src &&
                     out.b[0].idx == 3 && out.b[1].idx == 2 && out.b[2].idx == 1 && out.b[3].idx == 0) {
-                    const Op sop = f.insts[src].op;
-                    if (sop == Op::Load32 || sop == Op::GLoad32) swaps.push_back({v, src});
+                    if (f.insts[src].op == Op::Load32) swaps.push_back({v, src});
                 }
             }
-            // Check for 16-bit byte-swap of a single Load16/GLoad16.
+            // Check for 16-bit byte-swap of a single Load16.
             if (out.b[0].kind == LaneKind::Byte && out.b[1].kind == LaneKind::Byte &&
                 out.b[2].kind == LaneKind::Zero && out.b[3].kind == LaneKind::Zero) {
                 const ValueId src = out.b[0].src;
                 if (out.b[1].src == src && out.b[0].idx == 1 && out.b[1].idx == 0) {
-                    const Op sop = f.insts[src].op;
-                    if (sop == Op::Load16 || sop == Op::GLoad16) swaps.push_back({v, src});
+                    if (f.insts[src].op == Op::Load16) swaps.push_back({v, src});
                 }
             }
         }
@@ -217,8 +180,7 @@ bool FoldBswapLoads(Function& f) {
 
     // Emit one LoadRev* right next to each source load and map the swapped value to it.
     std::unordered_map<ValueId, ValueId> revForSrc;
-    std::vector<ValueId> repl(nv);
-    for (ValueId v = 0; v < nv; ++v) repl[v] = v;
+    std::vector<ValueId> repl(nv, kNoValue);
 
     for (const auto& [swapVal, src] : swaps) {
         ValueId revId = kNoValue;
@@ -229,14 +191,12 @@ bool FoldBswapLoads(Function& f) {
             Inst rev = f.insts[src];
             switch (rev.op) {
                 case Op::Load32: rev.op = Op::LoadRev32; break;
-                case Op::GLoad32: rev.op = Op::GLoadRev32; break;
                 case Op::Load16: rev.op = Op::LoadRev16; break;
-                case Op::GLoad16: rev.op = Op::GLoadRev16; break;
                 default: continue;
             }
             revId = static_cast<ValueId>(f.insts.size());
             f.insts.push_back(rev);
-            repl.push_back(revId);
+            repl.push_back(kNoValue);
             auto& insts = f.blocks[defBlock[src]].insts;
             auto pos = std::find(insts.begin(), insts.end(), src);
             if (pos != insts.end()) insts.insert(pos + 1, revId);
@@ -245,7 +205,7 @@ bool FoldBswapLoads(Function& f) {
         repl[swapVal] = revId;
     }
 
-    ApplyMap(f, repl);
+    ApplyValueMap(f, repl);
     return true;
 }
 
@@ -402,8 +362,8 @@ uint32_t EliminateDeadCallStores(Function& f, ReadGuestWordFn readWord, void* re
 PipelineResult RunPipeline(Function& f, const PipelineContext& ctx) {
     PipelineResult res;
 
-    // 1. O(N) simplification (deferring FuseCompareBranches until after specialization).
-    RunDefaultPasses(f, /*fuse=*/false);
+    // 1. O(N) core simplification (before GQR/SDA specialization and memory passes).
+    RunCorePasses(f);
 
     // 2. Scan raw GQR and SDA references before specialization so runtime can track unspecialized regions.
     for (const Block& b : f.blocks) {
@@ -451,17 +411,13 @@ PipelineResult RunPipeline(Function& f, const PipelineContext& ctx) {
             if (c2) EliminateDeadCode(f);
         }
     }
-    // 5. Software byte-swap recognition on Load* / GLoad* (e.g. LZ77 decompressor 0x80206018) and memory cleanup.
+    // 5. Software byte-swap recognition, memory passes (once, after specialization), and compare-branch fusion.
     if (FoldBswapLoads(f)) EliminateDeadCode(f);
-    if (specialized) {
-        if (OptimizeEndianNeutral(f)) EliminateDeadCode(f);
-        if (ForwardGuestMemory(f)) EliminateDeadCode(f);
-    }
+    if (OptimizeEndianNeutral(f)) EliminateDeadCode(f);
+    if (ForwardGuestMemory(f)) EliminateDeadCode(f);
     if (CoalesceStores(f, 3)) EliminateDeadCode(f);
     if (CoalesceLoads(f, 2)) EliminateDeadCode(f);
-    if (specialized) {
-        if (PairMemoryOps(f)) EliminateDeadCode(f);
-    }
+    if (PairMemoryOps(f)) EliminateDeadCode(f);
     FuseCompareBranches(f);
 
     return res;

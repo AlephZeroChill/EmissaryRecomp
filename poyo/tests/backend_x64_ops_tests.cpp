@@ -482,17 +482,17 @@ TEST(x64_tier1_ops_and_grouped_loads) {
         b.Exit(0x80002000u);
         Function f = b.Finish();
         ir::RunDefaultPasses(f);
-        auto countOp = [&](Op op) {
+        auto countOp = [&](Op op, bool guarded = false) {
             uint32_t n = 0;
             for (const Block& blk : f.blocks)
                 for (ValueId v : blk.insts)
-                    if (f.insts[v].op == op) ++n;
+                    if (f.insts[v].op == op && ((f.insts[v].flags & kFlagGuarded) != 0) == guarded) ++n;
             return n;
         };
         CHECK_EQ(countOp(Op::LoadGuard), 1u);
-        CHECK_EQ(countOp(Op::GLoadRev64), 1u);
-        CHECK_EQ(countOp(Op::GStoreRev64), 1u);
-        CHECK_EQ(countOp(Op::GStore64), 1u);
+        CHECK_EQ(countOp(Op::LoadRev64, true), 1u);
+        CHECK_EQ(countOp(Op::StoreRev64, true), 1u);
+        CHECK_EQ(countOp(Op::Store64, true), 1u);
 
         const uint32_t kB = poyo_test_ir::kMemBase;
         const uint32_t srcBases[] = {kB + 0x100, kB + 0x101, kB + 0xFF8, 0x3FFFFFF8u, 0x3FFFFFFCu, 0xFFFFFFFCu};

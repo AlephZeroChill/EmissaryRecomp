@@ -45,21 +45,20 @@ bool BreaksStoreGroup(const Inst& inst) {
 
 uint32_t StoreBytes(Op op) {
     switch (op) {
-        case Op::Store8: case Op::GStore8: return 1;
-        case Op::Store16: case Op::StoreRev16: case Op::GStore16: case Op::GStoreRev16: return 2;
-        case Op::Store32: case Op::StoreRev32: case Op::GStore32: case Op::GStoreRev32: return 4;
-        case Op::Store64: case Op::StoreRev64: case Op::GStore64: case Op::GStoreRev64: return 8;
+        case Op::Store8: return 1;
+        case Op::Store16: case Op::StoreRev16: return 2;
+        case Op::Store32: case Op::StoreRev32: return 4;
+        case Op::Store64: case Op::StoreRev64: return 8;
         default: return 0;
     }
 }
 
 uint32_t LoadBytes(Op op) {
     switch (op) {
-        case Op::Load8: case Op::GLoad8: return 1;
-        case Op::Load16: case Op::Load16S: case Op::LoadRev16:
-        case Op::GLoad16: case Op::GLoad16S: case Op::GLoadRev16: return 2;
-        case Op::Load32: case Op::LoadRev32: case Op::GLoad32: case Op::GLoadRev32: return 4;
-        case Op::Load64: case Op::LoadRev64: case Op::GLoad64: case Op::GLoadRev64: return 8;
+        case Op::Load8: return 1;
+        case Op::Load16: case Op::Load16S: case Op::LoadRev16: return 2;
+        case Op::Load32: case Op::LoadRev32: return 4;
+        case Op::Load64: case Op::LoadRev64: return 8;
         default: return 0;
     }
 }
@@ -210,25 +209,7 @@ constexpr OpInfo Info(Op op) {
         case Op::DcbFlush: return Make("DcbFlush", R::None, Type::None, kOpSideEffect | kOpMemory, {K::I32});
         case Op::RegionValid: return Make("RegionValid", R::Fixed, Type::I32, 0);
         case Op::StoreGuard: return Make("StoreGuard", R::Fixed, Type::I64, kOpMemory, {K::I32});
-        case Op::GStore8: return Make("GStore8", R::None, Type::None, kOpSideEffect | kOpMemory, {K::I64, K::I32});
-        case Op::GStore16: return Make("GStore16", R::None, Type::None, kOpSideEffect | kOpMemory, {K::I64, K::I32});
-        case Op::GStore32: return Make("GStore32", R::None, Type::None, kOpSideEffect | kOpMemory, {K::I64, K::I32});
-        case Op::GStore64: return Make("GStore64", R::None, Type::None, kOpSideEffect | kOpMemory, {K::I64, K::I64});
-        case Op::GStoreRev16:
-            return Make("GStoreRev16", R::None, Type::None, kOpSideEffect | kOpMemory, {K::I64, K::I32});
-        case Op::GStoreRev32:
-            return Make("GStoreRev32", R::None, Type::None, kOpSideEffect | kOpMemory, {K::I64, K::I32});
-        case Op::GStoreRev64:
-            return Make("GStoreRev64", R::None, Type::None, kOpSideEffect | kOpMemory, {K::I64, K::I64});
         case Op::LoadGuard: return Make("LoadGuard", R::Fixed, Type::I64, kOpMemory, {K::I32});
-        case Op::GLoad8: return Make("GLoad8", R::Fixed, Type::I32, kOpMemory, {K::I64});
-        case Op::GLoad16: return Make("GLoad16", R::Fixed, Type::I32, kOpMemory, {K::I64});
-        case Op::GLoad16S: return Make("GLoad16S", R::Fixed, Type::I32, kOpMemory, {K::I64});
-        case Op::GLoad32: return Make("GLoad32", R::Fixed, Type::I32, kOpMemory, {K::I64});
-        case Op::GLoad64: return Make("GLoad64", R::Fixed, Type::I64, kOpMemory, {K::I64});
-        case Op::GLoadRev16: return Make("GLoadRev16", R::Fixed, Type::I32, kOpMemory, {K::I64});
-        case Op::GLoadRev32: return Make("GLoadRev32", R::Fixed, Type::I32, kOpMemory, {K::I64});
-        case Op::GLoadRev64: return Make("GLoadRev64", R::Fixed, Type::I64, kOpMemory, {K::I64});
         case Op::SingleToDouble: return Make("SingleToDouble", R::Fixed, Type::F64, kOpFloat, {K::I32});
         case Op::DoubleToSingle: return Make("DoubleToSingle", R::Fixed, Type::I32, kOpFloat, {K::F64});
         case Op::PsqLoad: return Make("PsqLoad", R::Fixed, Type::V128, kOpMemory | kOpFloat, {K::I32, K::I32});

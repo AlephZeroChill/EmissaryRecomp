@@ -29,19 +29,14 @@ HostSymbols::HostSymbols() noexcept {
     const uint64_t fixed[] = {
         Addr(&PoyoRtLookup),
         Addr(&PoyoRtHook),
-        Addr(&PoyoThunkCmpF),
         Addr(&PoyoThunkSingleToDouble),
         Addr(&PoyoThunkDoubleToSingle),
-        Addr(&PoyoThunkPsqLoad),
         Addr(&PoyoThunkPsqStore),
-        Addr(&PoyoThunkSlowStore),
         Addr(&PoyoThunkDcbz),
         Addr(&PoyoThunkInvalidate),
         Addr(&PoyoThunkInterp),
         Addr(&PoyoThunkHelper),
         Addr(&PoyoThunkSyncFpEnv),
-        Addr(&PoyoThunkPsqUnpackF64),
-        Addr(&PoyoThunkPsqUnpackF32),
         Addr(&PoyoThunkPsqPackF64),
         Addr(&PoyoThunkPsqPackF32),
     };
@@ -51,7 +46,6 @@ HostSymbols::HostSymbols() noexcept {
         const auto op = static_cast<ir::Op>(i);
         byId_.push_back(Addr(backend::F64ThunkFor(op)));
         byId_.push_back(Addr(backend::PairThunkFor(op)));
-        byId_.push_back(Addr(backend::PairCmpThunkFor(op)));
     }
     Hasher h(0x53594D424F4C5331ull);  // "SYMBOLS1"
     h.Add32(static_cast<uint32_t>(byId_.size()));

@@ -47,14 +47,6 @@ std::unique_ptr<backend::Backend> CreateHostBackend() noexcept {
 #endif
 }
 
-// Halves a region's size limits after an allocation / compile failure. False when it cannot get smaller.
-bool Shrink(frontend::RegionOptions& o) noexcept {
-    if (o.maxInstructions <= 1) return false;
-    o.maxInstructions = std::max<uint32_t>(1, o.maxInstructions / 2);
-    o.maxBlocks = std::max<uint32_t>(2, o.maxBlocks / 2);
-    return true;
-}
-
 uint64_t HashCodeRanges(const uint8_t* base, const std::vector<ir::CodeRange>& ranges,
                         uint64_t seed = 0) noexcept {
     Hasher h(seed);
@@ -265,7 +257,7 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
 #endif
         ir::Allocation alloc;
         if (!ir::Allocate(f, target, alloc, &error)) {
-            if (!Shrink(opt)) break;
+            if (!ShrinkRegionOptions(opt)) break;
             ++counters_.shrinks;
             continue;
         }
@@ -298,7 +290,7 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
                 *exhausted = true;
                 return nullptr;
             }
-            if (!Shrink(opt)) break;
+            if (!ShrinkRegionOptions(opt)) break;
             ++counters_.shrinks;
             continue;
         }

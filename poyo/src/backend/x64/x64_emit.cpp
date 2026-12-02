@@ -262,11 +262,11 @@ void Emitter::BeginInstTemps(ValueId v, BlockId b) {
         }
     } else if (in.op == Op::Branch && (in.flags & kFlagFusedCmp) && f_.insts[in.a].op == Op::RegionValid) {
         // no value operands
-    } else if (IsPlainMemoryOp(in.op) && (f_.insts[in.a].flags & kFlagFusedAddr) && f_.insts[in.a].op == Op::Add) {
+    } else if (IsPlainMemoryOp(in) && (f_.insts[in.a].flags & kFlagFusedAddr) && f_.insts[in.a].op == Op::Add) {
         const Inst& add = f_.insts[in.a];
         mark(add.a);
         mark(add.b);
-        if (in.op >= Op::Store8) mark(in.b);
+        if (IsStoreOp(in.op)) mark(in.b);
     } else {
         ValueId ops[3];
         const uint32_t n = ValueOperands(in, ops);
@@ -1254,19 +1254,17 @@ void Emitter::EmitInst(ValueId v, BlockId b, BlockId next) {
         }
         case Op::Load8: case Op::Load16: case Op::Load16S: case Op::Load32: case Op::Load64:
         case Op::LoadRev16: case Op::LoadRev32: case Op::LoadRev64:
-            EmitLoad(v);
+            if (in.flags & kFlagGuarded) EmitGLoad(v);
+            else EmitLoad(v);
             return;
         case Op::Store8: case Op::Store16: case Op::Store32: case Op::Store64: case Op::StoreRev16:
         case Op::StoreRev32: case Op::StoreRev64:
-            EmitStore(v);
+            if (in.flags & kFlagGuarded) EmitGStore(v);
+            else EmitStore(v);
             return;
         case Op::Dcbz: EmitDcbz(v); return;
         case Op::StoreGuard: EmitStoreGuard(v); return;
         case Op::LoadGuard: EmitLoadGuard(v); return;
-        case Op::GLoad8: case Op::GLoad16: case Op::GLoad16S: case Op::GLoad32: case Op::GLoad64:
-        case Op::GLoadRev16: case Op::GLoadRev32: case Op::GLoadRev64:
-            EmitGLoad(v);
-            return;
         case Op::RegionValid: {  // the validity byte (as a call's return checks it); a poll: and the region's entry
             const Reg64 r = Res(v);
             if (!(in.imm & 1)) {
@@ -1287,10 +1285,6 @@ void Emitter::EmitInst(ValueId v, BlockId b, BlockId next) {
             Done(v, r);
             return;
         }
-        case Op::GStore8: case Op::GStore16: case Op::GStore32: case Op::GStore64: case Op::GStoreRev16:
-        case Op::GStoreRev32: case Op::GStoreRev64:
-            EmitGStore(v);
-            return;
         case Op::Icbi:
         case Op::DcbFlush: {
             Label& cold = NewLabel();
@@ -2075,66 +2069,16 @@ void Emitter::Canon(const Reg32& dst, ValueId addr, uint32_t mask) {
 
 void Emitter::EmitLoad(ValueId v) {
     const Inst& in = f_.insts[v];
-    const CpuFeatures& cpu = cfg_.features;
     const Src sa = AddrSrc(in.a);
     const Reg64 r = Res(v);
-    const Reg32 r32 = r.cvt32();
-    // Prefer eax for the canonical address when free: `and eax, kMask` uses the 5-byte short form and avoids REX
-    // prefixes when r is an extended register. Otherwise Load* is not tied, so r holds the address directly.
-    const Reg64 addr = (sa.kind != SrcKind::Imm && (iFree_ & (1u << kRax))) ? rax : r;
-    if (sa.kind != SrcKind::Imm) Canon(addr.cvt32(), in.a, kMask);
-    auto sized = [&](int bits) {
-        if (sa.kind == SrcKind::Imm) {
-            const int32_t c = static_cast<int32_t>(sa.imm & kMask);
-            switch (bits) {
-                case 8: return byte[r15 + c];
-                case 16: return word[r15 + c];
-                case 32: return dword[r15 + c];
-                default: return qword[r15 + c];
-            }
-        }
-        switch (bits) {
-            case 8: return byte[r15 + addr];
-            case 16: return word[r15 + addr];
-            case 32: return dword[r15 + addr];
-            default: return qword[r15 + addr];
-        }
-    };
-    switch (in.op) {
-        case Op::Load8: g.movzx(r32, sized(8)); break;
-        case Op::Load16:
-            g.movzx(r32, sized(16));
-            g.rol(R16(r.getIdx()), 8);
-            break;
-        case Op::Load16S:
-            if (cpu.movbe) {
-                g.movbe(R16(r.getIdx()), sized(16));
-            } else {
-                g.movzx(r32, sized(16));
-                g.rol(R16(r.getIdx()), 8);
-            }
-            g.movsx(r32, R16(r.getIdx()));
-            break;
-        case Op::Load32:
-            if (cpu.movbe) {
-                g.movbe(r32, sized(32));
-            } else {
-                g.mov(r32, sized(32));
-                g.bswap(r32);
-            }
-            break;
-        case Op::Load64:
-            if (cpu.movbe) {
-                g.movbe(r, sized(64));
-            } else {
-                g.mov(r, sized(64));
-                g.bswap(r);
-            }
-            break;
-        case Op::LoadRev16: g.movzx(r32, sized(16)); break;
-        case Op::LoadRev32: g.mov(r32, sized(32)); break;
-        case Op::LoadRev64: g.mov(r, sized(64)); break;
-        default: Fatal("x64: EmitLoad");
+    if (sa.kind == SrcKind::Imm) {
+        EmitLoadFrom(in.op, r, r15 + static_cast<int32_t>(sa.imm & kMask));
+    } else {
+        // Prefer eax for the canonical address when free: `and eax, kMask` uses the 5-byte short form and avoids REX
+        // prefixes when r is an extended register. Otherwise Load* is not tied, so r holds the address directly.
+        const Reg64 addr = (iFree_ & (1u << kRax)) ? rax : r;
+        Canon(addr.cvt32(), in.a, kMask);
+        EmitLoadFrom(in.op, r, r15 + addr);
     }
     Done(v, r);
 }
@@ -2143,12 +2087,12 @@ void Emitter::EmitLoadFrom(Op op, const Reg64& r, const RegExp& at) {
     const CpuFeatures& cpu = cfg_.features;
     const Reg32 r32 = r.cvt32();
     switch (op) {
-        case Op::GLoad8: g.movzx(r32, byte[at]); break;
-        case Op::GLoad16:
+        case Op::Load8: g.movzx(r32, byte[at]); break;
+        case Op::Load16:
             g.movzx(r32, word[at]);
             g.rol(R16(r.getIdx()), 8);
             break;
-        case Op::GLoad16S:
+        case Op::Load16S:
             if (cpu.movbe) {
                 g.movbe(R16(r.getIdx()), word[at]);
             } else {
@@ -2157,7 +2101,7 @@ void Emitter::EmitLoadFrom(Op op, const Reg64& r, const RegExp& at) {
             }
             g.movsx(r32, R16(r.getIdx()));
             break;
-        case Op::GLoad32:
+        case Op::Load32:
             if (cpu.movbe) {
                 g.movbe(r32, dword[at]);
             } else {
@@ -2165,7 +2109,7 @@ void Emitter::EmitLoadFrom(Op op, const Reg64& r, const RegExp& at) {
                 g.bswap(r32);
             }
             break;
-        case Op::GLoad64:
+        case Op::Load64:
             if (cpu.movbe) {
                 g.movbe(r, qword[at]);
             } else {
@@ -2173,9 +2117,9 @@ void Emitter::EmitLoadFrom(Op op, const Reg64& r, const RegExp& at) {
                 g.bswap(r);
             }
             break;
-        case Op::GLoadRev16: g.movzx(r32, word[at]); break;
-        case Op::GLoadRev32: g.mov(r32, dword[at]); break;
-        case Op::GLoadRev64: g.mov(r, qword[at]); break;
+        case Op::LoadRev16: g.movzx(r32, word[at]); break;
+        case Op::LoadRev32: g.mov(r32, dword[at]); break;
+        case Op::LoadRev64: g.mov(r, qword[at]); break;
         default: Fatal("x64: EmitLoadFrom");
     }
 }
@@ -2639,7 +2583,7 @@ void Emitter::EmitStoreGuard(ValueId v) {
 void Emitter::EmitGStore(ValueId v) {
     const Inst& in = f_.insts[v];
     const uint32_t size = StoreBytes(in.op);
-    const bool swap = in.op != Op::GStoreRev16 && in.op != Op::GStoreRev32 && in.op != Op::GStoreRev64;
+    const bool swap = in.op != Op::StoreRev16 && in.op != Op::StoreRev32 && in.op != Op::StoreRev64;
     const int32_t rel = static_cast<int32_t>(in.imm);
     Label& slow = NewLabel();
     Label& done = NewLabel();
@@ -2672,7 +2616,7 @@ void Emitter::EmitGStoreRun(BlockId b, ValueId tok, const ValueId* run, uint32_t
         const ValueId v = run[k];
         const Inst& in = f_.insts[v];
         const uint32_t size = StoreBytes(in.op);
-        const bool swap = in.op != Op::GStoreRev16 && in.op != Op::GStoreRev32 && in.op != Op::GStoreRev64;
+        const bool swap = in.op != Op::StoreRev16 && in.op != Op::StoreRev32 && in.op != Op::StoreRev64;
         const int32_t rel = static_cast<int32_t>(in.imm);
         const Src sv = Get(in.b);
         const uint64_t imm64 = swap ? Bswap64(sv.imm) : sv.imm;
@@ -2713,7 +2657,7 @@ void Emitter::EmitGStoreRun(BlockId b, ValueId tok, const ValueId* run, uint32_t
         for (ValueId v : members) {
             const Inst& si = f_.insts[v];
             const uint32_t size = StoreBytes(si.op);
-            const bool swap = si.op != Op::GStoreRev16 && si.op != Op::GStoreRev32 && si.op != Op::GStoreRev64;
+            const bool swap = si.op != Op::StoreRev16 && si.op != Op::StoreRev32 && si.op != Op::StoreRev64;
             const int32_t rel = static_cast<int32_t>(si.imm);
             if ((saveInt >> tokReg) & 1) g.mov(r11d, dword[rsp + savedOff(tokReg)]);
             else g.mov(r11d, R32(tokReg));
@@ -2797,9 +2741,9 @@ bool Emitter::Run(std::string* error) {
                 if (k == LocKind::None || k == LocKind::Remat) continue;
                 if (k == LocKind::StateRemat && in.op == Op::LoadReg) continue;  // State already holds it
             }
-            // Coalesced consecutive GStore* run sharing one StoreGuard token: one test+js covers the whole run.
+            // Coalesced consecutive guarded Store* run sharing one StoreGuard token: one test+js covers the whole run.
             // Skip zero-emission instructions (Remat constants, dead ops) between stores so constant runs coalesce too.
-            if (IsGroupedStore(in.op) && a_.loc[in.a].kind == LocKind::Int) {
+            if (IsGuardedStore(in) && a_.loc[in.a].kind == LocKind::Int) {
                 std::vector<ValueId> srun;
                 srun.push_back(v);
                 size_t end = ii + 1;
@@ -2807,7 +2751,7 @@ bool Emitter::Run(std::string* error) {
                 while (end < binsts.size()) {
                     const ValueId ev = binsts[end];
                     const Inst& ein = f_.insts[ev];
-                    if (IsGroupedStore(ein.op) && ein.a == in.a) {
+                    if (IsGuardedStore(ein) && ein.a == in.a) {
                         srun.push_back(ev);
                         ++end;
                         lastStoreEnd = end;

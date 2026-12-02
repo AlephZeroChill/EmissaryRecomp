@@ -11,8 +11,8 @@ namespace poyo::a64 {
 
 // Relocation symbols (backend::Reloc::symbol) of Abs64 references: which host function the movz/movk sequence holds.
 enum class Sym : uint32_t {
-    Lookup, Hook, Interp, Helper, SlowStore, Dcbz, Invalidate, PsqLoad, PsqStore, PsqUnpackF64, PsqUnpackF32,
-    PsqPackF64, PsqPackF32, SyncFpEnv, SingleToDouble, DoubleToSingle, F64Op, PairOp, PairCmp, CmpF,
+    Lookup, Hook, Interp, Helper, Dcbz, Invalidate, PsqStore, PsqPackF64, PsqPackF32, SyncFpEnv, SingleToDouble,
+    DoubleToSingle, F64Op, PairOp,
 };
 
 // Shared helper stubs (StubOffsets::helpers[...]).

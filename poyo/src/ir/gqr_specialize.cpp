@@ -154,7 +154,7 @@ uint32_t FoldReadOnlySda2(Function& f, FoldReadFn readBytes, void* user) {
             const Inst& in = f.insts[v];
             const uint32_t sz = StoreBytes(in.op);
             if (sz == 0) continue;
-            if (!IsGroupedStore(in.op) && in.a != kNoValue && f.insts[in.a].op == Op::ConstI32) {
+            if (!IsGuardedStore(in) && in.a != kNoValue && f.insts[in.a].op == Op::ConstI32) {
                 const uint64_t addr = static_cast<uint32_t>(f.insts[in.a].imm);
                 constStores.push_back({addr, addr + sz});
             }
@@ -174,7 +174,7 @@ uint32_t FoldReadOnlySda2(Function& f, FoldReadFn readBytes, void* user) {
     for (const Block& blk : f.blocks) {
         for (ValueId v : blk.insts) {
             Inst& in = f.insts[v];
-            if (IsGroupedLoad(in.op)) continue;
+            if (IsGuardedLoad(in)) continue;
             const uint32_t sz = LoadBytes(in.op);
             if (sz == 0 || in.a == kNoValue || f.insts[in.a].op != Op::ConstI32) continue;
             const uint32_t addr = static_cast<uint32_t>(f.insts[in.a].imm);

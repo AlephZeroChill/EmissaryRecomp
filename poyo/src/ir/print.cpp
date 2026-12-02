@@ -168,6 +168,7 @@ std::string PrintInstImpl(const Function& f, ValueId v, const Block* holder) {
     if (inst.flags & kFlagFusedCmp) s += " !fused";
     if (inst.flags & kFlagFusedAddr) s += " !addr";
     if (inst.flags & kFlagNoSnan) s += " !nosnan";
+    if (inst.flags & kFlagGuarded) s += " !guarded";
     return s;
 }
 

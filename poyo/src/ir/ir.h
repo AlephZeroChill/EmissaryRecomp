@@ -124,27 +124,14 @@ enum class Op : uint16_t {
     Icbi,                            // invalidate code in the 32-byte line holding a (may end the region)
     DcbFlush,                        // dcbst / dcbf / dcbi: as Icbi (Dolphin's heuristic with the dcache off)
 
-    // --- grouped stores (passes.h CoalesceStores): one store-policy check and one set of dirty marks for a group of
-    // stores into one small guest range, instead of one per store. Rules (the verifier checks them): every GStore's
-    // `a` is a StoreGuard placed earlier in the same block; its bytes lie in the guard's range; nothing between the
-    // guard and the GStore is a barrier, CallHelper, Interp, Icbi, DcbFlush or terminator (nothing that can add a
-    // store-policy byte or leave the region). The pass also guarantees that the group's stores touch every 64-byte
-    // block of the range and all execute once the guard has (so a backend may set the range's dirty bytes there).
-    StoreGuard,      // -> I64 token for the guest range [a + lo, a + lo + span), lo = int32(imm), span = imm >> 32
-                     // (1 .. kMaxGuardSpan). The token is opaque: only GStore* read it (the IR interpreter makes it
-                     // the address a + lo; a backend may encode "fast path allowed" and a host address in it).
-    GStore8, GStore16, GStore32, GStore64, GStoreRev16, GStoreRev32, GStoreRev64,
-                     // a = a StoreGuard's token, b = value (GStore64 / GStoreRev64: I64), imm = offset in the guard's
-                     // range: exactly Store* / StoreRev* to guest address (guard.a + lo + imm), every effect included
-
-    // --- grouped loads (passes.h CoalesceLoads): one canonical host-pointer / wrap check shared across multiple loads
-    // from one SSA base inside a single block. Rules (checked by verify.cpp): every GLoad's `a` is a LoadGuard placed
-    // earlier in the same block and its bytes lie in [0, span).
-    LoadGuard,       // -> I64 token for the guest range [a + lo, a + lo + span), lo = int32(imm), span = imm >> 32
-                     // (1 .. kMaxLoadGuardSpan). Only GLoad* read it.
-    GLoad8, GLoad16, GLoad16S, GLoad32, GLoad64, GLoadRev16, GLoadRev32, GLoadRev64,
-                     // a = a LoadGuard's token, imm = offset in the guard's range: exactly Load* / LoadRev* at
-                     // guest address (guard.a + lo + imm).
+    // --- grouped stores / loads (passes.h CoalesceStores / CoalesceLoads): a guard produces an opaque I64 token
+    // covering [a + lo, a + lo + span). Guarded Load* / Store* carry kFlagGuarded, with `a` = the guard token (I64)
+    // and `imm` = byte offset in [0, span). Rules (checked by verify.cpp):
+    //   - StoreGuard: every guarded Store* lies after it in the same block, within [0, span), with no BreaksStoreGroup
+    //     instruction in between. The pass also guarantees the group's stores touch every 64-byte block of the range.
+    //   - LoadGuard: every guarded Load* lies after it in the same block, within [0, span).
+    StoreGuard,      // -> I64 token for [a + lo, a + lo + span), lo = int32(imm), span = imm >> 32 (1 .. kMaxGuardSpan)
+    LoadGuard,       // -> I64 token for [a + lo, a + lo + span), lo = int32(imm), span = imm >> 32 (1 .. kMaxLoadGuardSpan)
 
     // --- single <-> double bit conversions of loads and stores
     SingleToDouble,  // F64 from the 32-bit single bits a (lfs, isa::ConvertToDouble)
@@ -248,10 +235,9 @@ inline constexpr uint8_t kFlagFusedAddr = 0x08;
 // this SingleToDouble (transitively through lane/sign/select/phi ops) either quiets NaNs or only tests NaN-ness, so
 // backends may emit a plain cvtss2sd / fcvt without the signaling-NaN check or cold stub.
 inline constexpr uint8_t kFlagNoSnan = 0x10;
-// Whether op is a Load* / Store* whose operand `a` may be a fused address.
-inline bool IsPlainMemoryOp(Op op) noexcept {
-    return (op >= Op::Load8 && op <= Op::LoadRev64) || (op >= Op::Store8 && op <= Op::StoreRev64);
-}
+// Guarded Load* / Store* (set by CoalesceLoads / CoalesceStores): operand `a` is a LoadGuard / StoreGuard I64 token
+// rather than an I32 guest address, and `imm` is the byte offset within the guard's range.
+inline constexpr uint8_t kFlagGuarded = 0x20;
 
 struct Inst {
     Op op = Op::Count;
@@ -262,15 +248,21 @@ struct Inst {
 };
 static_assert(sizeof(Inst) == 24);
 
-// Grouped stores (StoreGuard / GStore*) and grouped loads (LoadGuard / GLoad*).
+// Memory op predicates and guarded access helpers (LoadGuard / StoreGuard + kFlagGuarded).
 inline constexpr uint32_t kMaxGuardSpan = 512;        // bytes: at most 2 pages and 9 dirty blocks per store guard
 inline constexpr uint32_t kMaxLoadGuardSpan = 4096;   // bytes: load cluster span (only wraparound checked)
-inline bool IsGroupedStore(Op op) noexcept { return op >= Op::GStore8 && op <= Op::GStoreRev64; }
-inline bool IsGroupedLoad(Op op) noexcept { return op >= Op::GLoad8 && op <= Op::GLoadRev64; }
+inline bool IsLoadOp(Op op) noexcept { return op >= Op::Load8 && op <= Op::LoadRev64; }
+inline bool IsStoreOp(Op op) noexcept { return op >= Op::Store8 && op <= Op::StoreRev64; }
+// Whether inst is an unguarded Load* / Store* whose operand `a` may be a fused address.
+inline bool IsPlainMemoryOp(const Inst& inst) noexcept {
+    return (IsLoadOp(inst.op) || IsStoreOp(inst.op)) && !(inst.flags & kFlagGuarded);
+}
+inline bool IsGuardedLoad(const Inst& inst) noexcept { return IsLoadOp(inst.op) && (inst.flags & kFlagGuarded) != 0; }
+inline bool IsGuardedStore(const Inst& inst) noexcept { return IsStoreOp(inst.op) && (inst.flags & kFlagGuarded) != 0; }
 // Whether inst ends every store group: a barrier, CallHelper, Interp, Icbi, DcbFlush or terminator.
 bool BreaksStoreGroup(const Inst& inst);
-uint32_t StoreBytes(Op op);                           // bytes written by Store* / GStore* (0 for anything else)
-uint32_t LoadBytes(Op op);                            // bytes read by Load* / GLoad* (0 for anything else)
+uint32_t StoreBytes(Op op);                           // bytes written by Store* (0 for anything else)
+uint32_t LoadBytes(Op op);                            // bytes read by Load* (0 for anything else)
 inline int32_t GuardLo(const Inst& guard) { return static_cast<int32_t>(static_cast<uint32_t>(guard.imm)); }
 inline uint32_t GuardSpan(const Inst& guard) { return static_cast<uint32_t>(guard.imm >> 32); }
 

@@ -39,10 +39,6 @@ struct A64Options {
     // Emit every label branch in its long form (tests the far-branch path; also chosen automatically when a region
     // does not fit the short ranges).
     bool farBranches = false;
-    // Native FAdd / FSub / FMul / FDiv, their single forms, FMadd / FMsub / FNmadd / FNmsub, FRsp, SingleToDouble,
-    // DoubleToSingle, PsAdd / PsSub / PsMul / PsDiv / PsMuls0 / PsMuls1, each with a never-taken check that sends NaN, tiny and other special results to the thunk;
-    // false = always the thunk.
-    bool nativeFp = true;
 };
 
 std::unique_ptr<backend::Backend> CreateA64Backend(const A64Options& options) noexcept;

@@ -706,7 +706,7 @@ void FuseCompareBranches(Function& f) {
         for (const Block& block : f.blocks)
             for (ValueId v : block.insts) {
                 const Inst& inst = f.insts[v];
-                if (IsPlainMemoryOp(inst.op) && inst.a < f.insts.size() && (inst.op < Op::Store8 || inst.b != inst.a))
+                if (IsPlainMemoryOp(inst) && inst.a < f.insts.size() && (!IsStoreOp(inst.op) || inst.b != inst.a))
                     ++addrUses[inst.a];
             }
         for (const Block& block : f.blocks)
@@ -815,20 +815,6 @@ RootOffset ResolveAddress(const Function& f, ValueId a) {
     return {a, off};
 }
 
-bool IsPlainStore(Op op) { return op >= Op::Store8 && op <= Op::StoreRev64; }
-
-Op GroupedOp(Op op) {
-    switch (op) {
-        case Op::Store8: return Op::GStore8;
-        case Op::Store16: return Op::GStore16;
-        case Op::Store32: return Op::GStore32;
-        case Op::Store64: return Op::GStore64;
-        case Op::StoreRev16: return Op::GStoreRev16;
-        case Op::StoreRev32: return Op::GStoreRev32;
-        default: return Op::GStoreRev64;
-    }
-}
-
 struct StoreMember {
     uint32_t pos;   // index in the block
     ValueId v;
@@ -887,10 +873,9 @@ void EmitClusters(Function& f, const StoreGroup& g, uint32_t minMembers, std::ve
             for (size_t k = start; k < end; ++k) {
                 const StoreMember& m = g.members[order[k]];
                 Inst& st = f.insts[m.v];
-                st.op = GroupedOp(st.op);
                 st.a = gv;
                 st.imm = static_cast<uint64_t>(m.rel - lo);
-                st.flags = kFlagSideEffect;
+                st.flags = kFlagSideEffect | kFlagGuarded;
             }
         }
         start = end;
@@ -917,7 +902,7 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
                 closeAll();
                 continue;
             }
-            if (!IsPlainStore(inst.op)) continue;
+            if (!IsStoreOp(inst.op) || (inst.flags & kFlagGuarded)) continue;
             const RootOffset ro = ResolveAddress(f, inst.a);
             // Constant addresses in the MMIO window stay single stores: a guard there always fails (policy slow), and a
             // store to the write-gather pipe must stay a plain store at a constant address, which the backends append
@@ -965,7 +950,7 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
         for (size_t i = 0; i < block.insts.size();) {
             const ValueId v = block.insts[i];
             const Inst& in = f.insts[v];
-            if (!IsGroupedStore(in.op)) {
+            if (!IsGuardedStore(in)) {
                 clustered.push_back(v);
                 ++i;
                 continue;
@@ -981,7 +966,7 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
             while (j < block.insts.size()) {
                 const ValueId w = block.insts[j];
                 const Inst& win = f.insts[w];
-                if (IsGroupedStore(win.op) && win.a == tok) {
+                if (IsGuardedStore(win) && win.a == tok) {
                     stores.push_back(w);
                     lastStorePos = j;
                     puresAtLastStore = pures.size();
@@ -1226,9 +1211,7 @@ bool OptimizeEndianNeutral(Function& f) {
                 work.pop_back();
                 for (ValueId u : uses[x]) {
                     const Inst& ui = f.insts[u];
-                    const bool isStore =
-                        width == 32u ? (ui.op == Op::Store32 || ui.op == Op::GStore32)
-                                     : (ui.op == Op::Store16 || ui.op == Op::GStore16);
+                    const bool isStore = width == 32u ? (ui.op == Op::Store32) : (ui.op == Op::Store16);
                     if (isStore) {
                         if (ui.b == x && ui.a != x) {
                             storeSinks.push_back(u);
@@ -1339,9 +1322,7 @@ bool OptimizeEndianNeutral(Function& f) {
             for (ValueId u : storeSinks) {
                 Inst& ui = f.insts[u];
                 if (ui.op == Op::Store32) ui.op = Op::StoreRev32;
-                else if (ui.op == Op::GStore32) ui.op = Op::GStoreRev32;
                 else if (ui.op == Op::Store16) ui.op = Op::StoreRev16;
-                else if (ui.op == Op::GStore16) ui.op = Op::GStoreRev16;
             }
             std::sort(cmpSinks.begin(), cmpSinks.end());
             cmpSinks.erase(std::unique(cmpSinks.begin(), cmpSinks.end()), cmpSinks.end());
@@ -1390,19 +1371,6 @@ bool OptimizeEndianNeutral(Function& f) {
 
 bool CoalesceLoads(Function& f, uint32_t minMembers) {
     if (minMembers < 2) minMembers = 2;
-    auto isPlainLoad = [](Op op) { return op >= Op::Load8 && op <= Op::LoadRev64; };
-    auto groupedLoad = [](Op op) {
-        switch (op) {
-            case Op::Load8: return Op::GLoad8;
-            case Op::Load16: return Op::GLoad16;
-            case Op::Load16S: return Op::GLoad16S;
-            case Op::Load32: return Op::GLoad32;
-            case Op::Load64: return Op::GLoad64;
-            case Op::LoadRev16: return Op::GLoadRev16;
-            case Op::LoadRev32: return Op::GLoadRev32;
-            default: return Op::GLoadRev64;
-        }
-    };
     auto breaksSegment = [](const Inst& inst) {
         return (inst.flags & kFlagBarrier) || IsTerminator(inst.op) || inst.op == Op::CallHelper ||
                inst.op == Op::Interp;
@@ -1457,15 +1425,14 @@ bool CoalesceLoads(Function& f, uint32_t minMembers) {
                         guard.imm = static_cast<uint64_t>(guardLo) | (static_cast<uint64_t>(hi - lo) << 32);
                         f.insts.push_back(guard);
                         const ValueId gv = static_cast<ValueId>(f.insts.size() - 1);
-                        // Place LoadGuard right before its first member; every GLoad* stays in place so stores in
+                        // Place LoadGuard right before its first member; every guarded Load* stays in place so stores in
                         // between observe exact program order.
                         for (size_t k = start; k < end; ++k) {
                             const LoadMember& m = g.members[k];
                             Inst& ld = f.insts[m.v];
-                            ld.op = groupedLoad(ld.op);
                             ld.a = gv;
                             ld.imm = static_cast<uint64_t>(m.rel - lo);
-                            ld.flags = 0;
+                            ld.flags = kFlagGuarded;
                         }
                         inserts.push_back({g.members[start].pos, gv});
                     }
@@ -1481,7 +1448,7 @@ bool CoalesceLoads(Function& f, uint32_t minMembers) {
                 flushOpen();
                 continue;
             }
-            if (!isPlainLoad(inst.op)) continue;
+            if (!IsLoadOp(inst.op) || (inst.flags & kFlagGuarded)) continue;
             const RootOffset ro = ResolveAddress(f, inst.a);
             if (ro.root == kConstRoot) continue;
             LoadGroup* g = nullptr;
@@ -1512,12 +1479,14 @@ bool CoalesceLoads(Function& f, uint32_t minMembers) {
 }
 
 bool PairMemoryOps(Function& f) {
+    auto isGuardedStore32 = [](const Inst& in) {
+        return (in.flags & kFlagGuarded) && (in.op == Op::Store32 || in.op == Op::StoreRev32);
+    };
     bool anyCandidate = false;
     for (const Block& b : f.blocks) {
         if (b.insts.size() < 2) continue;
         for (ValueId v : b.insts) {
-            const Op op = f.insts[v].op;
-            if (op == Op::GStore32 || op == Op::GStoreRev32) {
+            if (isGuardedStore32(f.insts[v])) {
                 anyCandidate = true;
                 break;
             }
@@ -1550,8 +1519,7 @@ bool PairMemoryOps(Function& f) {
         if (n < 2) continue;
         bool blkHasStore = false;
         for (ValueId v : b.insts) {
-            const Op op = f.insts[v].op;
-            if (op == Op::GStore32 || op == Op::GStoreRev32) {
+            if (isGuardedStore32(f.insts[v])) {
                 blkHasStore = true;
                 break;
             }
@@ -1560,14 +1528,14 @@ bool PairMemoryOps(Function& f) {
         removed.assign(n, 0);
         inserts.clear();
 
-        // Scan runs of GStore* sharing one StoreGuard token (skipping pure non-memory ops like ConstI32 in between).
+        // Scan runs of guarded Store* sharing one StoreGuard token (skipping pure non-memory ops like ConstI32).
         auto isPureNonMem = [](Op op) {
             return !IsTerminator(op) && !(GetOpInfo(op).flags & (kOpMemory | kOpSideEffect | kOpBarrier));
         };
         size_t i = 0;
         while (i < n) {
             const ValueId v0 = b.insts[i];
-            if (!IsGroupedStore(f.insts[v0].op)) {
+            if (!IsGuardedStore(f.insts[v0])) {
                 ++i;
                 continue;
             }
@@ -1577,7 +1545,7 @@ bool PairMemoryOps(Function& f) {
             size_t end = i + 1;
             while (end < n) {
                 const Inst& ein = f.insts[b.insts[end]];
-                if (IsGroupedStore(ein.op) && ein.a == tok) {
+                if (IsGuardedStore(ein) && ein.a == tok) {
                     run.push_back(end);
                     ++end;
                 } else if (isPureNonMem(ein.op)) {
@@ -1587,13 +1555,13 @@ bool PairMemoryOps(Function& f) {
                 }
             }
 
-            // Within `run`, look for adjacent-offset GStore32/GStoreRev32 pairs with no overlapping store between.
+            // Within `run`, look for adjacent-offset guarded Store32/StoreRev32 pairs with no overlapping store between.
             for (size_t rp = 0; rp < run.size(); ++rp) {
                 const size_t p = run[rp];
                 if (removed[p]) continue;
                 const ValueId svA = b.insts[p];
                 const Op opA = f.insts[svA].op;
-                if (opA != Op::GStore32 && opA != Op::GStoreRev32) continue;
+                if (opA != Op::Store32 && opA != Op::StoreRev32) continue;
                 const uint64_t relA = f.insts[svA].imm;
 
                 // Find the next store in run[rp+1..] at relA + 4 or relA - 4 without an intervening overlap.
@@ -1639,19 +1607,19 @@ bool PairMemoryOps(Function& f) {
                 const ValueId valLo = f.insts[svLo].b;
                 const ValueId valHi = f.insts[svHi].b;
 
-                // Case 1: ConstI32 + ConstI32 -> GStore64 / GStoreRev64.
+                // Case 1: ConstI32 + ConstI32 -> guarded Store64 / StoreRev64.
                 if (f.insts[valLo].op == Op::ConstI32 && f.insts[valHi].op == Op::ConstI32) {
                     const uint32_t kLo = static_cast<uint32_t>(f.insts[valLo].imm);
                     const uint32_t kHi = static_cast<uint32_t>(f.insts[valHi].imm);
                     Inst c64;
                     c64.op = Op::ConstI64;
                     c64.type = Type::I64;
-                    c64.imm = opA == Op::GStore32 ? ((uint64_t{kLo} << 32) | kHi) : (uint64_t{kLo} | (uint64_t{kHi} << 32));
+                    c64.imm = opA == Op::Store32 ? ((uint64_t{kLo} << 32) | kHi) : (uint64_t{kLo} | (uint64_t{kHi} << 32));
                     f.insts.push_back(c64);
                     const ValueId cid = static_cast<ValueId>(f.insts.size() - 1);
                     // Keep the store at `p` (removing `match`); place ConstI64 right before `p`.
                     Inst& keep = f.insts[svA];
-                    keep.op = opA == Op::GStore32 ? Op::GStore64 : Op::GStoreRev64;
+                    keep.op = opA == Op::Store32 ? Op::Store64 : Op::StoreRev64;
                     keep.b = cid;
                     keep.imm = loRel;
                     inserts.emplace_back(p, cid);
@@ -1660,11 +1628,11 @@ bool PairMemoryOps(Function& f) {
                     continue;
                 }
 
-                // Case 2: GLoadRev32(lg, s_rel) + GLoadRev32(lg, s_rel + 4) -> GLoadRev64 + GStoreRev64.
-                if (opA == Op::GStoreRev32 && valLo < nv && valHi < nv && useCount[valLo] == 1 &&
-                    useCount[valHi] == 1 && f.insts[valLo].op == Op::GLoadRev32 &&
-                    f.insts[valHi].op == Op::GLoadRev32 && f.insts[valLo].a == f.insts[valHi].a &&
-                    f.insts[valHi].imm == f.insts[valLo].imm + 4) {
+                // Case 2: guarded LoadRev32(lg, s_rel) + LoadRev32(lg, s_rel + 4) -> guarded LoadRev64 + StoreRev64.
+                if (opA == Op::StoreRev32 && valLo < nv && valHi < nv && useCount[valLo] == 1 &&
+                    useCount[valHi] == 1 && IsGuardedLoad(f.insts[valLo]) && IsGuardedLoad(f.insts[valHi]) &&
+                    f.insts[valLo].op == Op::LoadRev32 && f.insts[valHi].op == Op::LoadRev32 &&
+                    f.insts[valLo].a == f.insts[valHi].a && f.insts[valHi].imm == f.insts[valLo].imm + 4) {
                     // Locate both loads in this block and verify no memory write / barrier sits between them.
                     size_t loadLoIdx = n, loadHiIdx = n;
                     for (size_t k = 0; k < i; ++k) {
@@ -1687,11 +1655,11 @@ bool PairMemoryOps(Function& f) {
                     }
                     if (cleanBetween) {
                         Inst& lKeep = f.insts[valLo];
-                        lKeep.op = Op::GLoadRev64;
+                        lKeep.op = Op::LoadRev64;
                         lKeep.type = Type::I64;
                         removed[loadHiIdx] = 1;
                         Inst& sKeep = f.insts[svA];
-                        sKeep.op = Op::GStoreRev64;
+                        sKeep.op = Op::StoreRev64;
                         sKeep.b = valLo;
                         sKeep.imm = loRel;
                         removed[match] = 1;
@@ -1791,25 +1759,12 @@ bool LowerFloatPsqK(Function& f) {
 }
 
 bool ForwardGuestMemory(Function& f) {
-    auto canonLoadOp = [](Op op) -> Op {
-        switch (op) {
-            case Op::Load8: case Op::GLoad8: return Op::Load8;
-            case Op::Load16: case Op::GLoad16: return Op::Load16;
-            case Op::Load16S: case Op::GLoad16S: return Op::Load16S;
-            case Op::Load32: case Op::GLoad32: return Op::Load32;
-            case Op::Load64: case Op::GLoad64: return Op::Load64;
-            case Op::LoadRev16: case Op::GLoadRev16: return Op::LoadRev16;
-            case Op::LoadRev32: case Op::GLoadRev32: return Op::LoadRev32;
-            case Op::LoadRev64: case Op::GLoadRev64: return Op::LoadRev64;
-            default: return Op::Count;
-        }
-    };
     auto forwardLoadOpForStore = [](Op op) -> Op {
         switch (op) {
-            case Op::Store32: case Op::GStore32: return Op::Load32;
-            case Op::StoreRev32: case Op::GStoreRev32: return Op::LoadRev32;
-            case Op::Store64: case Op::GStore64: return Op::Load64;
-            case Op::StoreRev64: case Op::GStoreRev64: return Op::LoadRev64;
+            case Op::Store32: return Op::Load32;
+            case Op::StoreRev32: return Op::LoadRev32;
+            case Op::Store64: return Op::Load64;
+            case Op::StoreRev64: return Op::LoadRev64;
             default: return Op::Count;
         }
     };
@@ -1865,11 +1820,10 @@ bool ForwardGuestMemory(Function& f) {
                 known.clear();
                 continue;
             }
-            const Op lop = canonLoadOp(in.op);
-            if (lop != Op::Count) {
+            if (IsLoadOp(in.op)) {
                 const uint32_t sz = LoadBytes(in.op);
                 MemAddr m;
-                if (IsGroupedLoad(in.op)) {
+                if (in.flags & kFlagGuarded) {
                     const Inst& g = f.insts[in.a];
                     m = resolveMem(g.a, static_cast<uint32_t>(GuardLo(g)) + static_cast<uint32_t>(in.imm), sz);
                 } else {
@@ -1877,7 +1831,7 @@ bool ForwardGuestMemory(Function& f) {
                 }
                 bool hit = false;
                 for (const Entry& e : known) {
-                    if (e.loadOp == lop && e.addr.root == m.root && e.addr.off == m.off &&
+                    if (e.loadOp == in.op && e.addr.root == m.root && e.addr.off == m.off &&
                         e.addr.canonConst == m.canonConst) {
                         repl.Replace(v, e.val);
                         changed = true;
@@ -1887,14 +1841,14 @@ bool ForwardGuestMemory(Function& f) {
                 }
                 if (!hit) {
                     if (known.size() >= 64) known.erase(known.begin());
-                    known.push_back(Entry{m, lop, v});
+                    known.push_back(Entry{m, in.op, v});
                 }
                 continue;
             }
-            const uint32_t ssz = StoreBytes(in.op);
-            if (ssz != 0) {
+            if (IsStoreOp(in.op)) {
+                const uint32_t ssz = StoreBytes(in.op);
                 MemAddr m;
-                if (IsGroupedStore(in.op)) {
+                if (in.flags & kFlagGuarded) {
                     const Inst& g = f.insts[in.a];
                     m = resolveMem(g.a, static_cast<uint32_t>(GuardLo(g)) + static_cast<uint32_t>(in.imm), ssz);
                 } else {
@@ -1922,7 +1876,15 @@ bool ForwardGuestMemory(Function& f) {
     return changed;
 }
 
-void RunDefaultPasses(Function& f, bool fuse) {
+void ApplyValueMap(Function& f, std::vector<ValueId>& map) {
+    Replacer r(f);
+    r.map = std::move(map);
+    r.any = true;
+    ApplyReplacements(f, r);
+    map = std::move(r.map);
+}
+
+void RunCorePasses(Function& f) {
     ElideValidityChecks(f);
     for (int i = 0; i < 8; ++i) {
         bool changed = false;
@@ -1944,12 +1906,16 @@ void RunDefaultPasses(Function& f, bool fuse) {
         c |= EliminateDeadStores(f);
         if (c) EliminateDeadCode(f);
     }
+}
+
+void RunDefaultPasses(Function& f) {
+    RunCorePasses(f);
     if (OptimizeEndianNeutral(f)) EliminateDeadCode(f);
     if (ForwardGuestMemory(f)) EliminateDeadCode(f);
     if (CoalesceStores(f)) EliminateDeadCode(f);
     if (CoalesceLoads(f)) EliminateDeadCode(f);
     if (PairMemoryOps(f)) EliminateDeadCode(f);
-    if (fuse) FuseCompareBranches(f);
+    FuseCompareBranches(f);
 }
 
 }  // namespace poyo::ir

@@ -170,7 +170,11 @@ bool Verify(const Function& f, std::string* error) {
                     const ValueId u = fields[i];
                     if (u >= nv || where[u] == kNoBlock)
                         return c.Fail("block%u v%u (%s): operand %u (v%u) is not a placed value", b, v, info.name, i, u);
-                    if (!TypeMatches(k, f.insts[u].type, inst))
+                    const OperandKind expected =
+                        (i == 0 && (inst.flags & kFlagGuarded) && (IsLoadOp(inst.op) || IsStoreOp(inst.op)))
+                            ? OperandKind::I64
+                            : k;
+                    if (!TypeMatches(expected, f.insts[u].type, inst))
                         return c.Fail("block%u v%u (%s): operand %u (v%u) has type %s", b, v, info.name, i, u,
                                       TypeName(f.insts[u].type));
                 }
@@ -280,6 +284,9 @@ bool Verify(const Function& f, std::string* error) {
             if ((inst.flags & kFlagNoSnan) && inst.op != Op::SingleToDouble && inst.op != Op::DoubleToSingle)
                 return c.Fail("block%u v%u (%s): kFlagNoSnan on an op other than SingleToDouble/DoubleToSingle", b, v,
                               OpName(inst.op));
+            if ((inst.flags & kFlagGuarded) && !IsLoadOp(inst.op) && !IsStoreOp(inst.op))
+                return c.Fail("block%u v%u (%s): kFlagGuarded on an op other than Load*/Store*", b, v,
+                              OpName(inst.op));
             if (!(inst.flags & kFlagFusedCmp)) continue;
             if (inst.op == Op::Branch) {
                 const Inst& cond = f.insts[inst.a];
@@ -336,13 +343,13 @@ bool Verify(const Function& f, std::string* error) {
             bool bad = false;
             ForEachUse(f, v, [&](ValueId u) {
                 if (u < f.insts.size() && (f.insts[u].flags & kFlagFusedAddr) &&
-                    (!IsPlainMemoryOp(inst.op) || inst.a != u || (inst.op >= Op::Store8 && inst.b == u)))
+                    (!IsPlainMemoryOp(inst) || inst.a != u || (IsStoreOp(inst.op) && inst.b == u)))
                     bad = true;
             });
             if (bad) return c.Fail("block%u v%u (%s): uses a fused address other than as its address", b, v, OpName(inst.op));
         }
-    // Grouped stores (ir.h): a StoreGuard's token is read only by GStores placed after it in its block, with nothing
-    // in between that ends a store group, each inside the guard's range.
+    // Guarded stores / loads (ir.h): a guard token is read only by guarded accesses placed after it in its block,
+    // within the guard's range, and for StoreGuard with nothing in between that ends a store group.
     for (BlockId b = 0; b < nb; ++b) {
         const Block& block = f.blocks[b];
         for (uint32_t i = 0; i < block.insts.size(); ++i) {
@@ -354,18 +361,18 @@ bool Verify(const Function& f, std::string* error) {
                 return c.Fail("block%u v%u (LoadGuard): span %u out of range", b, v, GuardSpan(inst));
             bool badStoreTok = false, badLoadTok = false;
             ForEachUse(f, v, [&](ValueId u) {
-                if (u < nv && f.insts[u].op == Op::StoreGuard && (!IsGroupedStore(inst.op) || inst.a != u || inst.b == u))
+                if (u < nv && f.insts[u].op == Op::StoreGuard && (!IsGuardedStore(inst) || inst.a != u || inst.b == u))
                     badStoreTok = true;
-                if (u < nv && f.insts[u].op == Op::LoadGuard && (!IsGroupedLoad(inst.op) || inst.a != u))
+                if (u < nv && f.insts[u].op == Op::LoadGuard && (!IsGuardedLoad(inst) || inst.a != u))
                     badLoadTok = true;
             });
             if (badStoreTok)
-                return c.Fail("block%u v%u (%s): uses a StoreGuard token other than as a GStore's", b, v,
+                return c.Fail("block%u v%u (%s): uses a StoreGuard token other than as a guarded Store's", b, v,
                               OpName(inst.op));
             if (badLoadTok)
-                return c.Fail("block%u v%u (%s): uses a LoadGuard token other than as a GLoad's", b, v,
+                return c.Fail("block%u v%u (%s): uses a LoadGuard token other than as a guarded Load's", b, v,
                               OpName(inst.op));
-            if (IsGroupedStore(inst.op)) {
+            if (IsGuardedStore(inst)) {
                 const ValueId g = inst.a;
                 if (f.insts[g].op != Op::StoreGuard || where[g] != b || index[g] >= i)
                     return c.Fail("block%u v%u (%s): its guard is not an earlier StoreGuard of the block", b, v,
@@ -379,7 +386,7 @@ bool Verify(const Function& f, std::string* error) {
                         return c.Fail("block%u v%u (%s): v%u between it and its guard ends the group", b, v,
                                       OpName(inst.op), block.insts[k]);
             }
-            if (IsGroupedLoad(inst.op)) {
+            if (IsGuardedLoad(inst)) {
                 const ValueId g = inst.a;
                 if (f.insts[g].op != Op::LoadGuard || where[g] != b || index[g] >= i)
                     return c.Fail("block%u v%u (%s): its guard is not an earlier LoadGuard of the block", b, v,

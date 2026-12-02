@@ -173,8 +173,7 @@ Engine& Get() {
 #if defined(POYO_E2E_X64)
     e->be = backend::CreateX64Backend();
 #else
-    a64::A64Options opt;  // debugging knobs: POYO_A64_E2E_NOFP=1 (FP through thunks), POYO_A64_E2E_FAR=1
-    opt.nativeFp = EnvCount("POYO_A64_E2E_NOFP", 0) == 0;
+    a64::A64Options opt;  // debugging knob: POYO_A64_E2E_FAR=1
     opt.farBranches = EnvCount("POYO_A64_E2E_FAR", 0) != 0;
     e->be = a64::CreateA64Backend(opt);
 #endif

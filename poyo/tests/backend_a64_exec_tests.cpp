@@ -69,7 +69,7 @@ Ctx g;
 struct World {
     std::unique_ptr<GuestMemory> mem, ref;
     std::unique_ptr<ExecMemory> exec;
-    std::unique_ptr<backend::Backend> be, beFar, beNoFp;
+    std::unique_ptr<backend::Backend> be, beFar;
     backend::StubOffsets stubs;
     uint32_t validity = 0;
     Bus bus, refBus;
@@ -146,9 +146,6 @@ World& GetWorld() {
     w->be = a64::CreateA64Backend(o);
     o.farBranches = true;
     w->beFar = a64::CreateA64Backend(o);
-    o.farBranches = false;
-    o.nativeFp = false;
-    w->beNoFp = a64::CreateA64Backend(o);
     backend::RuntimeSymbols sym;
     sym.lookup = &TestLookup;
     sym.hook = &TestHook;
@@ -1712,7 +1709,7 @@ void FuzzOne(Function f, Rng& rng, const std::vector<uint64_t>& fv, FuzzStats& s
     const TargetRegs& full = wd.be->Target();
     const TargetRegs targets[] = {full, Restricted(full, {19, 20, 0, 1, 2}, {0, 1, 2}), Restricted(full, {0}, {0})};
     for (uint32_t t = 0; t < 3; ++t) {
-        backend::Backend& be = t == 2 && rng.Chance(50) ? *wd.beFar : (rng.Chance(20) ? *wd.beNoFp : *wd.be);
+        backend::Backend& be = t == 2 && rng.Chance(50) ? *wd.beFar : *wd.be;
         Allocation alloc;
         bool skipped = false;
         const uint32_t off = CompileWith(be, f, targets[t], alloc, &skipped);

@@ -307,7 +307,8 @@ IrResult Run(const Function& f, State& s, const Bus& bus, BlockId start, const I
                 }
             }
             Val out;
-            const uint32_t addr = static_cast<uint32_t>(a.lo);
+            const uint32_t addr =
+                static_cast<uint32_t>(a.lo) + ((inst.flags & kFlagGuarded) ? static_cast<uint32_t>(inst.imm) : 0u);
             switch (inst.op) {
                 case Op::LoadReg: out = LoadRegValue(s, static_cast<Reg>(inst.imm)); break;
                 case Op::StoreReg: StoreRegValue(s, static_cast<Reg>(inst.imm), a); break;
@@ -337,55 +338,14 @@ IrResult Run(const Function& f, State& s, const Bus& bus, BlockId start, const I
                 case Op::DcbFlush:
                     if (bus.invalidate) bus.invalidate(bus.user, addr & ~31u, 32);
                     break;
-                // The IR's own token encoding: the guest address of the range's first byte (no check needed: every
-                // GStore performs the complete store).
                 case Op::RegionValid:
                     out.lo = !options.valid || options.valid(options.validUser, (inst.imm & 1) != 0) ? 1 : 0;
                     break;
-                case Op::StoreGuard: out.lo = static_cast<uint32_t>(addr + static_cast<uint32_t>(GuardLo(inst))); break;
-                case Op::GStore8:
-                case Op::GStore16:
-                case Op::GStore32:
-                case Op::GStore64:
-                case Op::GStoreRev16:
-                case Op::GStoreRev32:
-                case Op::GStoreRev64: {
-                    const uint32_t ga = static_cast<uint32_t>(a.lo) + static_cast<uint32_t>(inst.imm);
-                    switch (inst.op) {
-                        case Op::GStore8: BusWrite8(bus, ga, static_cast<uint8_t>(bv.lo)); break;
-                        case Op::GStore16: BusWrite16(bus, ga, static_cast<uint16_t>(bv.lo)); break;
-                        case Op::GStore32: BusWrite32(bus, ga, static_cast<uint32_t>(bv.lo)); break;
-                        case Op::GStore64: BusWrite64(bus, ga, bv.lo); break;
-                        case Op::GStoreRev16: BusWrite16(bus, ga, Bswap16(static_cast<uint16_t>(bv.lo))); break;
-                        case Op::GStoreRev32: BusWrite32(bus, ga, Bswap32(static_cast<uint32_t>(bv.lo))); break;
-                        default: BusWrite64(bus, ga, Bswap64(bv.lo)); break;
-                    }
+                // The IR's own guard token encoding: the guest address of the range's first byte.
+                case Op::StoreGuard:
+                case Op::LoadGuard:
+                    out.lo = static_cast<uint32_t>(addr + static_cast<uint32_t>(GuardLo(inst)));
                     break;
-                }
-                case Op::LoadGuard: out.lo = static_cast<uint32_t>(addr + static_cast<uint32_t>(GuardLo(inst))); break;
-                case Op::GLoad8:
-                case Op::GLoad16:
-                case Op::GLoad16S:
-                case Op::GLoad32:
-                case Op::GLoad64:
-                case Op::GLoadRev16:
-                case Op::GLoadRev32:
-                case Op::GLoadRev64: {
-                    const uint32_t ga = static_cast<uint32_t>(a.lo) + static_cast<uint32_t>(inst.imm);
-                    switch (inst.op) {
-                        case Op::GLoad8: out.lo = BusRead8(bus, ga); break;
-                        case Op::GLoad16: out.lo = BusRead16(bus, ga); break;
-                        case Op::GLoad16S:
-                            out.lo = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(BusRead16(bus, ga))));
-                            break;
-                        case Op::GLoad32: out.lo = BusRead32(bus, ga); break;
-                        case Op::GLoad64: out.lo = BusRead64(bus, ga); break;
-                        case Op::GLoadRev16: out.lo = Bswap16(BusRead16(bus, ga)); break;
-                        case Op::GLoadRev32: out.lo = Bswap32(BusRead32(bus, ga)); break;
-                        default: out.lo = Bswap64(BusRead64(bus, ga)); break;
-                    }
-                    break;
-                }
 
                 case Op::SingleToDouble: out.lo = B(isa::ConvertToDouble(static_cast<uint32_t>(a.lo))); break;
                 case Op::DoubleToSingle: out.lo = isa::ConvertToSingle(D(a.lo)); break;
