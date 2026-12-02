@@ -106,3 +106,8 @@ target_include_directories(os_alloc_tests PRIVATE
 target_compile_definitions(os_alloc_tests PRIVATE AURORA TARGET_PC)
 target_link_libraries(os_alloc_tests PRIVATE gtest gtest_main fmt::fmt)
 gtest_discover_tests(os_alloc_tests)
+
+add_executable(exclusive_mode_tests exclusive_mode_test.cpp)
+target_include_directories(exclusive_mode_tests PRIVATE ../lib)
+target_link_libraries(exclusive_mode_tests PRIVATE gtest gtest_main ${AURORA_SDL3_TARGET})
+gtest_discover_tests(exclusive_mode_tests)
