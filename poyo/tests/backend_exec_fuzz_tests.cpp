@@ -1,10 +1,10 @@
-// x86-64 backend fuzz: random well-formed IR functions (tests/ir_test_support's generator: loops, diamonds, calls,
+// Host backend fuzz: random well-formed IR functions (tests/ir_test_support's generator: loops, diamonds, calls,
 // barriers, memory, CR, FP) through the default passes (compare/branch fusion included), sometimes critical-edge
 // splitting, allocation with the backend's registers or fewer (forcing spills, rematerialized constants and edge-move
 // cycles), compiled and run natively; compared with the IR interpreter (RunFake: FakeInterp, FakeCallee) on random
-// states and memory. POYO_X64_FUZZ_COUNT sets the number of functions per CPU-feature set; POYO_TEST_SEED the corpus.
+// states and memory. POYO_BACKEND_FUZZ_COUNT (or POYO_X64_FUZZ_COUNT) sets functions per config; POYO_TEST_SEED seed.
 #include "harness.h"
-#include "backend_x64_test_support.h"
+#include "backend_exec_support.h"
 #include "ir_test_support.h"
 
 #include "ir/passes.h"
@@ -18,15 +18,21 @@
 
 using namespace poyo;
 using namespace poyo::ir;
-using namespace poyo_x64;
+using namespace poyo_exec;
 using poyo_test_ir::Rng;
 
 namespace {
 
 int Count() {
-    const char* e = std::getenv("POYO_X64_FUZZ_COUNT");
-    const int v = e ? std::atoi(e) : 4000;
-    return v > 0 ? v : 4000;
+#if POYO_HOST_X64
+    constexpr int kDefault = 4000;
+#else
+    constexpr int kDefault = 1000;
+#endif
+    const char* e = std::getenv("POYO_BACKEND_FUZZ_COUNT");
+    if (!e) e = std::getenv("POYO_X64_FUZZ_COUNT");
+    const int v = e ? std::atoi(e) : kDefault;
+    return v > 0 ? v : kDefault;
 }
 
 // Swaps the targets of some branches (condition replaced by Select(cond, 0, 1)) so loop back edges become taken
@@ -62,10 +68,8 @@ void SwapSomeBranches(Function& f, Rng& rng) {
     FuseCompareBranches(f);
 }
 
-void Fuzz(const FeatureSet& fs, uint64_t seedBase) {
-    backend::X64Options o;
-    o.features = fs.features;
-    Harness h(o);
+void Fuzz(const BackendConfig& cfg, uint64_t seedBase) {
+    Harness h(cfg.options);
     REQUIRE(h.ok());
     const int count = Count();
     Rng rng(seedBase);
@@ -87,7 +91,7 @@ void Fuzz(const FeatureSet& fs, uint64_t seedBase) {
         if (rng.Chance(50)) SplitCriticalEdges(g);
         std::string err;
         if (!Verify(g, &err)) {
-            CHECK_MSG(false, "%s function %d: verify after passes: %s", fs.name, i, err.c_str());
+            CHECK_MSG(false, "%s function %d: verify after passes: %s", cfg.name, i, err.c_str());
             return;
         }
         const int vi = i % 4;
@@ -96,7 +100,7 @@ void Fuzz(const FeatureSet& fs, uint64_t seedBase) {
         if (!h.Compile(g, variants[vi], &offset, &err, &alloc)) {
             // A starved allocation of a huge function may exceed the spill area: that is the allocator's answer.
             if (err.find("spill area too small") != std::string::npos) continue;
-            CHECK_MSG(false, "%s function %d variant %d: %s\n%s", fs.name, i, vi, err.c_str(), Print(g).c_str());
+            CHECK_MSG(false, "%s function %d variant %d: %s\n%s", cfg.name, i, vi, err.c_str(), Print(g).c_str());
             return;
         }
         for (const Move& m : alloc.moves) {
@@ -126,7 +130,7 @@ void Fuzz(const FeatureSet& fs, uint64_t seedBase) {
             std::string diff;
             ++runs;
             if (!h.DifferentialCompiled(g, offset, s, &diff, sr.Next() | 1)) {
-                CHECK_MSG(false, "%s function %d variant %d run %d%s: %s\n%s", fs.name, i, vi, run,
+                CHECK_MSG(false, "%s function %d variant %d run %d%s: %s\n%s", cfg.name, i, vi, run,
                           slow ? " (slow stores)" : "", diff.c_str(), Print(g).c_str());
                 failed = true;
             }
@@ -138,10 +142,10 @@ void Fuzz(const FeatureSet& fs, uint64_t seedBase) {
         if (failed) return;
         h.MaybeReset();
     }
-    std::printf("x64 fuzz %s: %d functions, %llu runs; shapes: %llu cycle moves, %llu / %llu taken / fall-through "
+    std::printf("backend fuzz %s: %d functions, %llu runs; shapes: %llu cycle moves, %llu / %llu taken / fall-through "
                 "branch edges with moves, %llu spilled and %llu rematerialized values, %llu values in State homes (%llu edge "
                 "moves into homes), %llu fused branches, %llu calls\n",
-                fs.name, count, static_cast<unsigned long long>(runs), (unsigned long long)shapes.scratch,
+                cfg.name, count, static_cast<unsigned long long>(runs), (unsigned long long)shapes.scratch,
                 (unsigned long long)shapes.takenEdge, (unsigned long long)shapes.fallEdge,
                 (unsigned long long)shapes.spill, (unsigned long long)shapes.remat, (unsigned long long)shapes.homed,
                 (unsigned long long)shapes.homeMoves, (unsigned long long)shapes.fused,
@@ -156,7 +160,7 @@ void Fuzz(const FeatureSet& fs, uint64_t seedBase) {
 
 }  // namespace
 
-TEST(x64_fuzz) {
+TEST(backend_fuzz) {
     uint64_t seed = poyo_test::Seed() * 7919 + 11;
-    for (const FeatureSet& fs : FeatureSets()) Fuzz(fs, ++seed);
+    for (const BackendConfig& cfg : BackendConfigs(false, /*includeFar=*/true)) Fuzz(cfg, ++seed);
 }

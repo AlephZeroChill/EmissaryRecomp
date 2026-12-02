@@ -1,6 +1,6 @@
 // Poyo AArch64 backend: one region (an allocated ir::Function) to machine code, per the register allocator's
 // backend contract (ir/regalloc.h) and the machine contract (runtime/jit_abi.h). Semantics are the IR interpreter's
-// (ir/ir_interp.cpp, ir/eval.cpp) bit for bit; tests/backend_a64_exec_tests.cpp checks it differentially.
+// (ir/ir_interp.cpp, ir/eval.cpp) bit for bit; tests/backend_exec_*_tests.cpp check it differentially.
 //
 // Code shape: blocks in Allocation::order; edge moves on the edge (a stub for a Branch's taken side); cold paths
 // (store slow paths, page-crossing checks, FP fix-ups, depth-guard resets, stale continuations, interpreter exits,

@@ -1,8 +1,14 @@
-#include "backend_x64_test_support.h"
+#include "backend_exec_support.h"
 
 #include "ir_test_support.h"
 
+#if POYO_HOST_X64
+#include "backend/x64/x64_backend.h"
 #include "backend/x64/x64_emitter.h"
+#else
+#include "backend/a64/a64_backend.h"
+#include "backend/a64/a64_emitter.h"
+#endif
 #include "ir/verify.h"
 #include "ir/print.h"
 #include "isa/fpenv.h"
@@ -14,17 +20,18 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace poyo_x64 {
+namespace poyo_exec {
 
 using namespace poyo;
 using namespace poyo::ir;
-using poyo::backend::X64Options;
 
 namespace {
 
 thread_local Harness* t_current = nullptr;
 
 void FakeCalleeC(State* s, uint32_t target) noexcept { poyo_test_ir::FakeCallee(*s, target); }
+
+uint64_t FixedTimebase(void*) noexcept { return 0x0123456789ABCDEFull; }
 
 void RecordingSlowStore(void* user, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept {
     auto* u = static_cast<Harness::BusUser*>(user);
@@ -65,7 +72,7 @@ uint32_t TestHook(State* s, uint32_t pc) noexcept {
     return h->hookFn ? h->hookFn(s, pc) : 0;
 }
 
-Harness::Harness(const X64Options& options) {
+Harness::Harness(const BackendOptions& options) {
     std::string err;
     nat_ = GuestMemory::Create(&err);
     ref_ = GuestMemory::Create(&err);
@@ -82,13 +89,24 @@ Harness::Harness(const X64Options& options) {
     userRef_ = {this, ref_.get(), false};
     natBus_ = nat_->MakeBus();
     natBus_.slowStore = &RecordingSlowStore;
+    natBus_.timebase = &FixedTimebase;
     natBus_.user = &userNat_;
     refBus_ = ref_->MakeBus();
     refBus_.slowStore = &RecordingSlowStore;
+    refBus_.timebase = &FixedTimebase;
     refBus_.user = &userRef_;
-    X64Options opt = options;
-    if (!opt.interpThunk) opt.interpThunk = &FakeInterpThunk;
+    auto* const interpThunk = options.interpThunk ? options.interpThunk : &FakeInterpThunk;
+#if POYO_HOST_X64
+    poyo::backend::X64Options opt;
+    opt.features = options.features;
+    opt.interpThunk = interpThunk;
     backend_ = poyo::backend::CreateX64Backend(opt);
+#else
+    poyo::a64::A64Options opt;
+    opt.interp = interpThunk;
+    opt.farBranches = options.farBranches;
+    backend_ = poyo::a64::CreateA64Backend(opt);
+#endif
     poyo::backend::RuntimeSymbols sym;
     sym.lookup = &TestLookup;
     sym.hook = &TestHook;
@@ -106,6 +124,7 @@ Harness::Harness(const X64Options& options) {
 Harness::~Harness() = default;
 
 bool Harness::EmitFakeStub() {
+#if POYO_HOST_X64
     using namespace poyo::backend::x64;
     using namespace poyo::backend::x64::regs;
     CodeWriter g(256);
@@ -143,6 +162,38 @@ bool Harness::EmitFakeStub() {
     std::memcpy(exec_->Writable(fakeStub_), g.data(), size);
     exec_->Publish(fakeStub_, size);
     return true;
+#else
+    using namespace poyo::a64;
+    Emitter e;
+    const Label stop = e.NewLabel();
+    e.LdSt(LS::LDR_W, 17, SP, 0);
+    e.MovImm32(16, abi::kSentinelPc);
+    e.CmpReg(false, 17, 16);
+    e.BCond(Cond::EQ, stop);
+    e.LdSt(LS::STR_X, 30, SP, 8);
+    e.Mov(false, 1, kNpc);
+    e.Mov(true, 0, kCtx);
+    e.MovImm64Fixed(16, reinterpret_cast<uint64_t>(&FakeCalleeC));
+    e.Blr(16);
+    e.LdSt(LS::LDR_X, 30, SP, 8);
+    e.AddImm(true, SP, SP, 16);
+    e.Ret();
+    e.Bind(stop);
+    e.LdSt(LS::STR_W, kNpc, kCtx, static_cast<uint32_t>(offsetof(State, pc)));
+    e.Movz(false, 0, abi::kStatusStop);
+    e.MovImm64Fixed(16, reinterpret_cast<uint64_t>(exec_->Executable(stubs_.exitStub)));
+    e.Br(16);
+    if (!e.Finish()) {
+        error_ = std::string("fake stub: ") + (e.error() ? e.error() : "emitter error");
+        return false;
+    }
+    const uint32_t size = e.Pos();
+    fakeStub_ = exec_->AllocCode(size, 16);
+    exec_->BeginWrite();
+    std::memcpy(exec_->Writable(fakeStub_), e.words().data(), size);
+    exec_->Publish(fakeStub_, size);
+    return true;
+#endif
 }
 
 void Harness::MaybeReset() {
@@ -305,11 +356,13 @@ TargetRegs Limited(const TargetRegs& full, uint32_t nInt, uint32_t nVec) {
     return t;
 }
 
-std::vector<FeatureSet> FeatureSets(bool eachOff) {
-    std::vector<FeatureSet> out;
+std::vector<BackendConfig> BackendConfigs(bool eachOff, bool includeFar) {
+    std::vector<BackendConfig> out;
+#if POYO_HOST_X64
+    (void)includeFar;
     const CpuFeatures host = HostCpuFeatures();
-    out.push_back({"host", host});
-    out.push_back({"baseline", CpuFeatures{}});
+    out.push_back({"host", BackendOptions{host, false, nullptr}});
+    out.push_back({"baseline", BackendOptions{CpuFeatures{}, false, nullptr}});
     if (eachOff) {
         static std::string names[static_cast<int>(CpuFeature::Count)];
         for (int i = 0; i < static_cast<int>(CpuFeature::Count); ++i) {
@@ -318,10 +371,19 @@ std::vector<FeatureSet> FeatureSets(bool eachOff) {
             CpuFeatures c = host;
             SetFeature(c, f, false);
             names[i] = std::string("no-") + FeatureName(f);
-            out.push_back({names[i].c_str(), c});
+            out.push_back({names[i].c_str(), BackendOptions{c, false, nullptr}});
         }
     }
+#else
+    (void)eachOff;
+    out.push_back({"default", BackendOptions{}});
+    if (includeFar) {
+        BackendOptions farOpt;
+        farOpt.farBranches = true;
+        out.push_back({"far", farOpt});
+    }
+#endif
     return out;
 }
 
-}  // namespace poyo_x64
+}  // namespace poyo_exec

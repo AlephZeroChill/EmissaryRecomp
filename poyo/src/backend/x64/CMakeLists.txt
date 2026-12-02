@@ -16,13 +16,13 @@ if(POYO_BUILD_TESTS)
   poyo_test(poyo_backend_x64_encoder_tests SOURCES
     ${POYO_ROOT}/tests/backend_x64_encoder_tests.cpp
   DEPS poyo_backend_x64)
-  set(POYO_X64_TEST_SUPPORT
-    ${POYO_ROOT}/tests/backend_x64_test_support.cpp
+  set(POYO_EXEC_TEST_SUPPORT
+    ${POYO_ROOT}/tests/backend_exec_support.cpp
     ${POYO_ROOT}/tests/ir_test_support.cpp)
-  foreach(t IN ITEMS poyo_backend_x64_ops_tests poyo_backend_x64_fp_tests
-                     poyo_backend_x64_flow_tests poyo_backend_x64_fuzz_tests)
-    string(REPLACE "poyo_" "" src_stem "${t}")
-    poyo_test(${t} SOURCES ${POYO_ROOT}/tests/${src_stem}.cpp ${POYO_X64_TEST_SUPPORT}
+  foreach(shard IN ITEMS ops fp flow fuzz)
+    poyo_test(poyo_backend_x64_${shard}_tests SOURCES
+      ${POYO_ROOT}/tests/backend_exec_${shard}_tests.cpp
+      ${POYO_EXEC_TEST_SUPPORT}
     DEPS poyo_backend_x64)
   endforeach()
 endif()

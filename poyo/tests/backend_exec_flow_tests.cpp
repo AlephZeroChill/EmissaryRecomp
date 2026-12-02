@@ -1,14 +1,15 @@
-// x86-64 backend: control flow and the runtime ABI (jit_abi.h): edge-move cycles, calls between compiled regions
-// (frames, `ret 8`, the LR mismatch path, the depth-guard reset under a tiny stack limit, the continuation validity
-// byte), the hook stub, host exits, interpreter exits, the sentinel, entering through the compile stub, and
-// relocating compiled code with its Reloc list.
+// Host backend: control flow and the runtime ABI (jit_abi.h): edge-move cycles, calls between compiled regions
+// (frames, returns, the LR mismatch path, the depth-guard reset under a tiny stack limit, the continuation validity
+// byte), the hook stub, host exits, interpreter exits, the sentinel, entering through the compile stub, x64
+// relocation rebasing, and AArch64 far-branch retry.
 #include "harness.h"
-#include "backend_x64_test_support.h"
+#include "backend_exec_support.h"
 #include "ir_test_support.h"
 
 #include "ir/builder.h"
 #include "ir/passes.h"
 #include "ir/print.h"
+#include "mem/layout.h"
 #include "runtime/jit_abi.h"
 
 #include <cstring>
@@ -16,7 +17,7 @@
 
 using namespace poyo;
 using namespace poyo::ir;
-using namespace poyo_x64;
+using namespace poyo_exec;
 using poyo_test_ir::Rng;
 
 namespace {
@@ -64,7 +65,7 @@ uint32_t MustCompile(Harness& h, const Function& f, const TargetRegs& t) {
 
 }  // namespace
 
-TEST(x64_call_between_regions) {
+TEST(backend_call_between_regions) {
     Harness h;
     REQUIRE(h.ok());
     h.stopOnUnknown = true;
@@ -87,7 +88,7 @@ TEST(x64_call_between_regions) {
     }
 }
 
-TEST(x64_return_mismatch) {
+TEST(backend_return_mismatch) {
     Harness h;
     REQUIRE(h.ok());
     h.stopOnUnknown = true;
@@ -103,7 +104,7 @@ TEST(x64_return_mismatch) {
     CHECK_EQ(s.gpr[4], 0u);
 }
 
-TEST(x64_depth_guard_reset) {
+TEST(backend_depth_guard_reset) {
     Harness h;
     REQUIRE(h.ok());
     h.stopOnUnknown = true;
@@ -123,7 +124,7 @@ TEST(x64_depth_guard_reset) {
 
 // Deep recursion through the host return stack, with and without a stack limit that forces resets mid-way; the
 // continuation region at the return pc picks up after a reset, so the result is the same.
-TEST(x64_recursion_with_resets) {
+TEST(backend_recursion_with_resets) {
     constexpr uint32_t kP = 0x80008000u, kE = 0x80009000u;
     auto cont = [](Builder& b) {
         b.Set(GprReg(5), b.Add(b.Get(GprReg(5)), b.ConstI32(1)));
@@ -187,7 +188,7 @@ TEST(x64_recursion_with_resets) {
     }
 }
 
-TEST(x64_stale_continuation) {
+TEST(backend_stale_continuation) {
     Harness h;
     REQUIRE(h.ok());
     h.stopOnUnknown = true;
@@ -223,16 +224,22 @@ uint32_t HookContinues(State* s, uint32_t pc) noexcept {
 // Points the topmost frame's host return (the caller's continuation) at the stale-return stub, as a reclamation
 // does, then returns like blr: the return must dispatch to the return pc instead of running the continuation.
 uint32_t HookStales(State* s, uint32_t pc) noexcept {
+    (void)pc;
     const uintptr_t sp = static_cast<uintptr_t>(s->scratch[abi::kSlotFrameSp]);
     const uintptr_t stale = reinterpret_cast<uintptr_t>(g_hookHarness->exec().codeBase()) +
                             g_hookHarness->stubs().staleReturnStub;
-    std::memcpy(reinterpret_cast<void*>(sp + abi::kFrameHostReturnX64), &stale, 8);
+#if POYO_HOST_X64
+    constexpr uint32_t kFrameHostReturn = abi::kFrameHostReturnX64;
+#else
+    constexpr uint32_t kFrameHostReturn = abi::kFrameHostReturnA64;
+#endif
+    std::memcpy(reinterpret_cast<void*>(sp + kFrameHostReturn), &stale, 8);
     s->gpr[7] = 0x57A1E;
     return 0;
 }
 }  // namespace
 
-TEST(x64_hooks) {
+TEST(backend_hooks) {
     Harness h;
     REQUIRE(h.ok());
     h.stopOnUnknown = true;
@@ -299,7 +306,7 @@ TEST(x64_hooks) {
     h.hooks.clear();
 }
 
-TEST(x64_sentinel_and_compile_stub_entry) {
+TEST(backend_sentinel_and_compile_stub_entry) {
     Harness h;
     REQUIRE(h.ok());
     h.stopOnUnknown = true;
@@ -313,8 +320,9 @@ TEST(x64_sentinel_and_compile_stub_entry) {
         CHECK_EQ(r.status, abi::kStatusReturned);
         CHECK_EQ(s.gpr[3], 100u);
     }
+#if POYO_HOST_X64
     {
-        // Entering at the compile stub dispatches State::pc.
+        // Entering at the compile stub dispatches State::pc (x86-64 trampoline loads State::pc into NPC).
         State s{};
         s.pc = kB;
         s.lr = abi::kSentinelPc;
@@ -322,6 +330,7 @@ TEST(x64_sentinel_and_compile_stub_entry) {
         CHECK_EQ(r.status, abi::kStatusReturned);
         CHECK_EQ(s.gpr[3], 100u);
     }
+#endif
     {
         // The sentinel stub as a dispatch target (what the runtime installs for kSentinelPc).
         h.Register(abi::kSentinelPc, h.stubs().sentinelStub);
@@ -347,8 +356,8 @@ uint32_t InterpLeaves(State* s, uint32_t pc, uint32_t word) noexcept {
 }
 }  // namespace
 
-TEST(x64_host_and_interp_exits) {
-    backend::X64Options o;
+TEST(backend_host_and_interp_exits) {
+    BackendOptions o;
     o.interpThunk = &InterpLeaves;
     Harness h(o);
     REQUIRE(h.ok());
@@ -390,7 +399,7 @@ TEST(x64_host_and_interp_exits) {
 
 // Edge-move cycles: a loop that rotates three GPRs and swaps two FPRs each iteration, so the back edge's phi moves
 // form cycles (broken through the edge-scratch registers), under every register budget.
-TEST(x64_edge_move_cycles) {
+TEST(backend_edge_move_cycles) {
     Harness h;
     REQUIRE(h.ok());
     Builder b(kA);
@@ -436,6 +445,7 @@ TEST(x64_edge_move_cycles) {
     CHECK(sawScratch);
 }
 
+#if POYO_HOST_X64
 // Compiled code moved elsewhere in the arena and patched from its Reloc list behaves the same (the disk cache's
 // rebasing: a rel32 to a fixed target changes by minus the displacement; absolute thunk addresses stay).
 TEST(x64_relocations_rebase) {
@@ -497,11 +507,51 @@ TEST(x64_relocations_rebase) {
         CHECK_EQ(s.gpr[4], 212u);
     }
 }
+#endif
+
+#if POYO_HOST_A64
+// More than 1 MiB of code between a store's policy test and its cold slow path: the short conditional branch cannot
+// reach, so Compile retries with long forms automatically.
+TEST(a64_far_branch_retry) {
+    Harness h;
+    REQUIRE(h.ok());
+    Builder b(kA);
+    b.NoteCode(kA);
+    b.Store32(b.Add(b.And(b.Get(GprReg(3)), b.ConstI32(0xFFC)), b.ConstI32(poyo_test_ir::kMemBase)), b.Get(GprReg(4)));
+    ValueId x = b.Get(GprReg(5));
+    for (uint32_t i = 0; i < 280000; ++i) x = b.Xor(x, b.ConstI32(1u << (i & 31)));
+    b.Set(GprReg(6), x);
+    b.Exit(kExitPc);
+    const Function f = b.Finish();
+    const uint32_t before = h.exec().codeUsed();
+    uint32_t off = 0;
+    std::string err;
+    REQUIRE(h.Compile(f, h.target(), &off, &err));
+    CHECK(h.exec().codeUsed() - before > (1u << 20));
+    Rng rng(4);
+    for (int config : {0, 1}) {
+        if (config) {
+            h.nat().SetPolicy(poyo_test_ir::kMemBase, 0x2000, layout::kPolicyCode);
+            h.ref().SetPolicy(poyo_test_ir::kMemBase, 0x2000, layout::kPolicyCode);
+        }
+        State s;
+        poyo_test_ir::RandomState(s, rng);
+        std::string diff;
+        CHECK_MSG(h.DifferentialCompiled(f, off, s, &diff, rng.Next() | 1), "far retry config %d: %s", config,
+                  diff.c_str());
+        CHECK_EQ(h.natSlowStores, config ? 1u : 0u);
+        if (config) {
+            h.nat().ClearPolicy(poyo_test_ir::kMemBase, 0x2000, layout::kPolicyCode);
+            h.ref().ClearPolicy(poyo_test_ir::kMemBase, 0x2000, layout::kPolicyCode);
+        }
+    }
+}
+#endif
 
 // ir::Op::RegionValid (the checks around inlined calls): the validity byte, and for a poll also the region's own
 // dispatch entry (RequestStop unpublishes every entry). Built without passes (ElideValidityChecks would fold a check
 // at the region's entry), under full and no registers.
-TEST(x64_region_valid_checks) {
+TEST(backend_region_valid_checks) {
     Harness h;
     REQUIRE(h.ok());
     h.stopOnUnknown = true;

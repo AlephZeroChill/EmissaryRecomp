@@ -1,10 +1,10 @@
-// x86-64 backend: floating-point and paired-single ops, native and thunk paths, against the IR interpreter
+// Host backend: floating-point and paired-single ops, native and thunk paths, against the IR interpreter
 // (isa/fp.h). Every op: special values x special values (x a third operand), random values, constructed
 // single-precision madd ties, in all 4 rounding modes with NI off and on, operands in registers / spill slots /
-// constants, for the host CPU features, baseline SSE2 (no FMA3: fused ops become thunks) and thunks only.
-// POYO_X64_FP_SCALE (default 1) multiplies the random case counts.
+// constants, across all backend configurations.
+// POYO_BACKEND_FP_SCALE (or POYO_X64_FP_SCALE, default 1) multiplies the random case counts.
 #include "harness.h"
-#include "backend_x64_test_support.h"
+#include "backend_exec_support.h"
 #include "ir_test_support.h"
 #include "psq_test_util.h"
 
@@ -24,7 +24,7 @@
 
 using namespace poyo;
 using namespace poyo::ir;
-using namespace poyo_x64;
+using namespace poyo_exec;
 using poyo_test_ir::Rng;
 
 namespace {
@@ -50,7 +50,8 @@ constexpr uint32_t kNSpecial = sizeof kSpecial / sizeof kSpecial[0];
 uint64_t g_checks = 0;
 
 uint64_t Scale() {
-    const char* e = std::getenv("POYO_X64_FP_SCALE");
+    const char* e = std::getenv("POYO_BACKEND_FP_SCALE");
+    if (!e) e = std::getenv("POYO_X64_FP_SCALE");
     const long v = e ? std::atol(e) : 1;
     return v > 0 ? static_cast<uint64_t>(v) : 1;
 }
@@ -256,7 +257,11 @@ bool RunSpec(Harness& h, const FpSpec& sp, const char* fsName, uint64_t seed) {
                                 if (!check("special")) return false;
                             }
                     }
+#if POYO_HOST_X64
                     const uint32_t randomRuns = static_cast<uint32_t>((mask == 0 && vi == 0 ? 300 : 40) * scale);
+#else
+                    const uint32_t randomRuns = static_cast<uint32_t>((mask == 0 && vi == 0 ? 80 : 15) * scale);
+#endif
                     for (uint32_t run = 0; run < randomRuns; ++run) {
                         for (uint32_t k = 0; k < sp.n; ++k)
                             SetOperand(s, sp.ops[k], k, RandomOperand(sp.ops[k], rng), RandomOperand(sp.ops[k], rng));
@@ -278,31 +283,24 @@ bool RunSpec(Harness& h, const FpSpec& sp, const char* fsName, uint64_t seed) {
     return true;
 }
 
-void RunAll(const backend::X64Options& o, const char* name) {
+void RunAll(const BackendOptions& o, const char* name) {
     Harness h(o);
     REQUIRE(h.ok());
     uint64_t seed = poyo_test::Seed() + 1000;
     g_checks = 0;
     for (const FpSpec& sp : Specs())
         if (!RunSpec(h, sp, name, ++seed)) return;
-    std::printf("x64 fp %s: %llu cases\n", name, static_cast<unsigned long long>(g_checks));
+    std::printf("backend fp %s: %llu cases\n", name, static_cast<unsigned long long>(g_checks));
 }
 
 }  // namespace
 
-TEST(x64_fp_ops_host) {
-    backend::X64Options o;
-    RunAll(o, "host");
-}
-
-TEST(x64_fp_ops_baseline) {
-    backend::X64Options o;
-    o.features = CpuFeatures{};
-    RunAll(o, "baseline");
+TEST(backend_fp_ops) {
+    for (const BackendConfig& cfg : BackendConfigs()) RunAll(cfg.options, cfg.name);
 }
 
 // SyncFpEnv in the middle of a region changes the rounding of what follows (both sides).
-TEST(x64_sync_fp_env) {
+TEST(backend_sync_fp_env) {
     Harness h;
     REQUIRE(h.ok());
     Rng rng(poyo_test::Seed() + 5);
@@ -340,7 +338,7 @@ TEST(x64_sync_fp_env) {
 
 // Quantized loads / stores (thunks) with every GQR type, known and unknown, through memory.
 namespace {
-void PsqOps(const backend::X64Options& o) {
+void PsqOps(const BackendOptions& o) {
     Harness h(o);
     REQUIRE(h.ok());
     Rng rng(poyo_test::Seed() + 9);
@@ -395,20 +393,17 @@ void PsqOps(const backend::X64Options& o) {
 
 }  // namespace
 
-TEST(x64_psq_ops) {
-    PsqOps(backend::X64Options{});
-    backend::X64Options base;
-    base.features = CpuFeatures{};
-    PsqOps(base);
+TEST(backend_psq_ops) {
+    for (const BackendConfig& cfg : BackendConfigs()) PsqOps(cfg.options);
 }
 
-// Native quantized loads / stores (x64_emit_psq.cpp) against the IR interpreter (isa::PsqLoadValue / PsqStoreValue):
+// Native quantized loads / stores against the IR interpreter (isa::PsqLoadValue / PsqStoreValue):
 // every type (the illegal 1-3 included) x every scale x W, with a known GQR (PsqLoadK / PsqStoreK) and a run-time one
 // (PsqLoad / PsqStore: the inline float path and the kStubPsq* stubs), register values on each (type, scale)'s
 // boundaries plus specials, every rounding mode with NI off and on, aligned / misaligned / slow-path (policy) stores,
 // operands in registers and spilled.
 namespace {
-void PsqExhaustive(const backend::X64Options& o, const char* name, uint32_t runsPerFn) {
+void PsqExhaustive(const BackendOptions& o, const char* name, uint32_t runsPerFn) {
     Harness h(o);
     REQUIRE(h.ok());
     Rng rng(poyo_test::Seed() + 0x5051);
@@ -494,12 +489,13 @@ void PsqExhaustive(const backend::X64Options& o, const char* name, uint32_t runs
 }
 }  // namespace
 
-TEST(x64_psq_native_exhaustive) {
+TEST(backend_psq_native_exhaustive) {
+#if POYO_HOST_X64
     const uint32_t n = static_cast<uint32_t>(12 * Scale());
-    PsqExhaustive(backend::X64Options{}, "host", n);
-    backend::X64Options base;
-    base.features = CpuFeatures{};
-    PsqExhaustive(base, "baseline", n);
+#else
+    const uint32_t n = static_cast<uint32_t>(3 * Scale());
+#endif
+    for (const BackendConfig& cfg : BackendConfigs()) PsqExhaustive(cfg.options, cfg.name, n);
 }
 
 // frC with single-precision provenance (ir::SingleLanes): the multiplies and fused ops skip Force25Bit for the lanes
@@ -518,7 +514,7 @@ uint32_t RandomSingleBits(Rng& rng) {
     }
 }
 
-void SingleProvenance(const backend::X64Options& o, const char* name) {
+void SingleProvenance(const BackendOptions& o, const char* name) {
     Harness h(o);
     REQUIRE(h.ok());
     Rng rng(poyo_test::Seed() + 21);
@@ -556,7 +552,12 @@ void SingleProvenance(const backend::X64Options& o, const char* name) {
                         CHECK_MSG(false, "%s %s: %s", name, OpName(op), err.c_str());
                         return;
                     }
-                    for (int run = 0; run < 1500; ++run) {
+#if POYO_HOST_X64
+                    constexpr int kProvRuns = 1500;
+#else
+                    constexpr int kProvRuns = 400;
+#endif
+                    for (int run = 0; run < kProvRuns; ++run) {
                         State s;
                         poyo_test_ir::RandomState(s, rng);
                         s.fpscr = rng.Below(8);
@@ -600,15 +601,12 @@ void SingleProvenance(const backend::X64Options& o, const char* name) {
             }
         }
     }
-    std::printf("x64 fp single provenance %s: %llu cases\n", name, static_cast<unsigned long long>(checks));
+    std::printf("backend fp single provenance %s: %llu cases\n", name, static_cast<unsigned long long>(checks));
 }
 }  // namespace
 
-TEST(x64_fp_single_provenance) {
-    SingleProvenance(backend::X64Options{}, "host");
-    backend::X64Options base;
-    base.features = CpuFeatures{};
-    SingleProvenance(base, "baseline");
+TEST(backend_fp_single_provenance) {
+    for (const BackendConfig& cfg : BackendConfigs()) SingleProvenance(cfg.options, cfg.name);
 }
 
 // Directed tests for:
@@ -621,7 +619,7 @@ TEST(x64_fp_single_provenance) {
 // 4. AVX 3-op NaN operand order, vblendvpd FSel/PsSel boundaries, and vfmadd213/vfmsub213 with spilled addend `b`.
 namespace {
 
-void DirectedFpBoundaries(const backend::X64Options& o, const char* name) {
+void DirectedFpBoundaries(const BackendOptions& o, const char* name) {
     Harness h(o);
     REQUIRE(h.ok());
     constexpr uint32_t kFx = 1u << 31, kZx = 1u << 26, kVxSqrt = 1u << 9;
@@ -863,18 +861,14 @@ void DirectedFpBoundaries(const backend::X64Options& o, const char* name) {
 
 }  // namespace
 
-TEST(x64_fp_estimate_fpscr_and_boundaries) {
-    DirectedFpBoundaries(backend::X64Options{}, "host");
-    backend::X64Options base;
-    base.features = CpuFeatures{};
-    DirectedFpBoundaries(base, "baseline");
+TEST(backend_fp_estimate_fpscr_and_boundaries) {
+    for (const BackendConfig& cfg : BackendConfigs()) DirectedFpBoundaries(cfg.options, cfg.name);
 }
 
-// Regression test for Wave 2C (13 allocatable GPRs + 16 XMMs): keep all 13 GPRs live across ops that used to touch
-// rax/rcx/rdx/r11 directly (FMulS force25Scalar, FCtiw/FCtiwz, PsqLoadK W=1 scale=0, PsqLoad/PsqStore cold stubs,
-// Store32 cold stub, and Interp). Any accidental clobber corrupts the live GPRs or triggers a false interp exit.
-TEST(x64_fp_psq_all_regs_live) {
-    auto run = [](const backend::X64Options& o, const char* name) {
+// Regression test: keep 13 GPRs live across ops that may touch scratch / call-clobbered registers
+// (FMulS force25Scalar, FCtiw/FCtiwz, PsqLoadK W=1 scale=0, PsqLoad/PsqStore cold stubs, Store32 cold stub, Interp).
+TEST(backend_fp_psq_all_regs_live) {
+    auto run = [](const BackendOptions& o, const char* name) {
         Harness h(o);
         REQUIRE(h.ok());
         h.RandomizeMemory(0x12345u);
@@ -926,14 +920,11 @@ TEST(x64_fp_psq_all_regs_live) {
         std::string diff;
         CHECK_MSG(h.Differential(f, h.target(), s, &diff), "%s: %s", name, diff.c_str());
     };
-    run(backend::X64Options{}, "host");
-    backend::X64Options base;
-    base.features = CpuFeatures{};
-    run(base, "baseline");
+    for (const BackendConfig& cfg : BackendConfigs()) run(cfg.options, cfg.name);
 }
 
-TEST(x64_fp_psq_pack_unpack_boundaries) {
-    auto run = [](const backend::X64Options& o, const char* name) {
+TEST(backend_fp_psq_pack_unpack_boundaries) {
+    auto run = [](const BackendOptions& o, const char* name) {
         Harness h(o);
         REQUIRE(h.ok());
         // Lowered float PsqLoadK / PsqStoreK ops across normal, denormal, smallest-normal, +/-0, Inf, SNaN, QNaN,
@@ -986,5 +977,5 @@ TEST(x64_fp_psq_pack_unpack_boundaries) {
             }
         }
     };
-    run(backend::X64Options{}, "host");
+    run(BackendOptions{}, "default");
 }

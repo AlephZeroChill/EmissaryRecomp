@@ -1,8 +1,8 @@
-// x86-64 backend: every integer / CR / memory IR op, compiled alone (operands from guest registers or constants,
+// Host backend: every integer / CR / memory IR op, compiled alone (operands from guest registers or constants,
 // under full, scarce and no registers so operands and results land in registers, spill slots and immediates), run
-// natively and compared with the IR interpreter over operand tables, for the host CPU features and baseline SSE2.
+// natively and compared with the IR interpreter over operand tables, across all backend configurations.
 #include "harness.h"
-#include "backend_x64_test_support.h"
+#include "backend_exec_support.h"
 #include "ir_test_support.h"
 
 #include "ir/builder.h"
@@ -18,7 +18,7 @@
 
 using namespace poyo;
 using namespace poyo::ir;
-using namespace poyo_x64;
+using namespace poyo_exec;
 using poyo_test_ir::Rng;
 
 namespace {
@@ -161,17 +161,15 @@ bool RunOp(Harness& h, const OpSpec& sp, const char* fsName, uint64_t seed, bool
 
 }  // namespace
 
-TEST(x64_int_ops) {
-    // Host and baseline: the full matrix; each optional feature alone off: a reduced one.
+TEST(backend_int_ops) {
+    // Primary configs: the full matrix; each optional feature alone off (x64): a reduced one.
     int set = 0;
-    for (const FeatureSet& fs : FeatureSets(true)) {
-        backend::X64Options o;
-        o.features = fs.features;
-        Harness h(o);
+    for (const BackendConfig& cfg : BackendConfigs(true)) {
+        Harness h(cfg.options);
         REQUIRE(h.ok());
         uint64_t seed = poyo_test::Seed();
         for (const OpSpec& sp : IntSpecs())
-            if (!RunOp(h, sp, fs.name, ++seed, set >= 2)) return;
+            if (!RunOp(h, sp, cfg.name, ++seed, set >= 2)) return;
         ++set;
     }
 }
@@ -258,23 +256,64 @@ bool RunMem(Harness& h, Op op, const char* fsName, uint64_t seed, bool policy) {
 
 }  // namespace
 
-TEST(x64_memory_ops) {
-    for (const FeatureSet& fs : FeatureSets()) {
-        backend::X64Options o;
-        o.features = fs.features;
-        Harness h(o);
+TEST(backend_memory_ops) {
+    for (const BackendConfig& cfg : BackendConfigs()) {
+        Harness h(cfg.options);
         REQUIRE(h.ok());
         uint64_t seed = poyo_test::Seed() + 100;
         for (Op op : {Op::Load8, Op::Load16, Op::Load16S, Op::Load32, Op::Load64, Op::LoadRev16, Op::LoadRev32,
                       Op::Store8, Op::Store16, Op::Store32, Op::Store64, Op::StoreRev16, Op::StoreRev32, Op::Dcbz,
                       Op::Icbi, Op::DcbFlush})
             for (bool policy : {false, true})
-                if (!RunMem(h, op, fs.name, ++seed, policy)) return;
+                if (!RunMem(h, op, cfg.name, ++seed, policy)) return;
     }
 }
 
+// A store crossing the window's end wraps (last < first): must take the slow path, even with a zero policy byte on
+// the last page (forced here; real non-RAM pages always have kPolicySlow).
+TEST(backend_store_at_window_end) {
+    Harness h;
+    REQUIRE(h.ok());
+    Rng rng(poyo_test::Seed() + 555);
+    uint8_t* policy[2] = {h.nat().PolicyMap() + 0x3FFFF, h.ref().PolicyMap() + 0x3FFFF};
+    const uint8_t saved = *policy[0];
+    for (int config = 0; config < 2; ++config) {
+        *policy[0] = *policy[1] = config ? 0 : saved;
+        for (Op op : {Op::Store16, Op::Store32, Op::Store64}) {
+            const Function f = BuildMem(op, 0, 0, 0);
+            uint32_t offset = 0;
+            std::string err;
+            REQUIRE(h.Compile(f, h.target(), &offset, &err));
+            const uint32_t size = op == Op::Store16 ? 2 : op == Op::Store32 ? 4 : 8;
+            std::vector<uint32_t> addrs;
+            for (uint32_t k = 1; k < size; ++k) addrs.push_back(0xC0000000u - k);  // wraps
+            addrs.push_back(0x40000000u - size + 1);                               // physical view: wraps too
+            if (config == 0) {
+                addrs.push_back(0xBFFFF000u);
+                addrs.push_back(0xBFFFEFFEu);
+            }
+            for (uint32_t a : addrs) {
+                if (config == 1 && ((a & layout::kWindowMask) + size - 1) <= layout::kWindowMask) continue;
+                State s;
+                poyo_test_ir::RandomState(s, rng);
+                s.gpr[3] = a;
+                s.gpr[4] = 0xA1B2C3D4u;
+                s.cr[3] = 0x1122334455667788ll;
+                std::string diff;
+                if (!h.DifferentialCompiled(f, offset, s, &diff, rng.Next() | 1)) {
+                    *policy[0] = *policy[1] = saved;
+                    CHECK_MSG(false, "%s at %08x: %s", OpName(op), a, diff.c_str());
+                    return;
+                }
+                CHECK_MSG(h.natSlowStores == 1u, "%s at %08x: %u slow stores", OpName(op), a, h.natSlowStores);
+            }
+        }
+    }
+    *policy[0] = *policy[1] = saved;
+}
+
 // A slow-path store must reach the Bus's slowStore exactly once per store (and nothing else).
-TEST(x64_slow_store_counts) {
+TEST(backend_slow_store_counts) {
     Harness h;
     REQUIRE(h.ok());
     Builder b(0x80001000u);
@@ -301,8 +340,8 @@ TEST(x64_slow_store_counts) {
     h.nat().ClearPolicy(poyo_test_ir::kMemBase, 0x1000, layout::kPolicyCode);
 }
 
-// CallHelper (MfSpr / MtSpr) with operands and results in every location.
-TEST(x64_call_helper) {
+// CallHelper (MfSpr / MtSpr / MfTbl / MfTbu) with operands and results in every location.
+TEST(backend_call_helper) {
     Harness h;
     REQUIRE(h.ok());
     Rng rng(poyo_test::Seed() + 7);
@@ -313,7 +352,9 @@ TEST(x64_call_helper) {
         const ValueId keep = b.Add(b.Get(GprReg(3)), b.Get(GprReg(4)));  // lives across the calls
         b.CallHelper(HelperId::MtSpr, 272, b.Get(GprReg(5)));
         const ValueId x = b.CallHelper(HelperId::MfSpr, 273);
-        b.Set(GprReg(6), b.Xor(x, keep));
+        const ValueId tbl = b.CallHelper(HelperId::MfTbl, 0);
+        const ValueId tbu = b.CallHelper(HelperId::MfTbu, 0);
+        b.Set(GprReg(6), b.Xor(b.Xor(x, keep), b.Add(tbl, tbu)));
         b.Set(GprReg(7), b.CallHelper(HelperId::MfSpr, 272));
         b.Exit(0x80002000u);
         const Function f = b.Finish();
@@ -352,11 +393,9 @@ void LoggingSlowStore(void* user, uint32_t address, const uint8_t* bytes, uint32
 
 }  // namespace
 
-TEST(x64_grouped_stores) {
-    for (const FeatureSet& fs : FeatureSets()) {
-        backend::X64Options o;
-        o.features = fs.features;
-        Harness h(o);
+TEST(backend_grouped_stores) {
+    for (const BackendConfig& cfg : BackendConfigs()) {
+        Harness h(cfg.options);
         REQUIRE(h.ok());
         auto* const natSlow = h.natBus().slowStore;
         auto* const refSlow = h.refBus().slowStore;
@@ -376,7 +415,7 @@ TEST(x64_grouped_stores) {
                 uint32_t offset;
                 std::string err;
                 if (!h.Compile(f, variants[vi], &offset, &err)) {
-                    CHECK_MSG(false, "%s shape %d variant %d: %s", fs.name, shape, vi, err.c_str());
+                    CHECK_MSG(false, "%s shape %d variant %d: %s", cfg.name, shape, vi, err.c_str());
                     ++failures;
                     break;
                 }
@@ -405,7 +444,7 @@ TEST(x64_grouped_stores) {
                                 diff = "slow store " + std::to_string(k) + " differs";
                             }
                         if (!ok) {
-                            CHECK_MSG(false, "%s shape %d variant %d policy %d base 0x%08x: %s\n%s", fs.name, shape, vi,
+                            CHECK_MSG(false, "%s shape %d variant %d policy %d base 0x%08x: %s\n%s", cfg.name, shape, vi,
                                       config, base, diff.c_str(), Print(f).c_str());
                             ++failures;
                             break;
@@ -422,7 +461,7 @@ TEST(x64_grouped_stores) {
     }
 }
 
-TEST(x64_tier1_ops_and_grouped_loads) {
+TEST(backend_tier1_ops_and_grouped_loads) {
     Harness h;
     REQUIRE(h.ok());
     Rng rng(poyo_test::Seed() + 7331);

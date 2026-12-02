@@ -1,15 +1,16 @@
-// Shared harness for the x86-64 backend tests: real guest memory (one for native code, one for the IR interpreter
-// reference), an executable arena with the backend's stubs, test runtime symbols, and a differential runner that
-// compiles an IR Function, runs it natively through the trampoline and compares State, guest memory and the dirty
-// map with the IR interpreter (src/ir/ir_interp.h) on the same inputs.
+// Shared harness for the host-backend execution tests (x86-64 and AArch64): real guest memory (one for native code,
+// one for the IR interpreter reference), an executable arena with the backend's stubs, test runtime symbols, and a
+// differential runner that compiles an IR Function, runs it natively through the trampoline and compares State, guest
+// memory and the dirty map with the IR interpreter (src/ir/ir_interp.h) on the same inputs.
 //
 // Native calls: the test lookup returns a registered region's offset for its pc, else the "fake stub": entered by a
-// guest call it runs poyo_test_ir::FakeCallee and returns (`ret 8`) like the IR tests' fake callee; entered by a jump
-// (an exit: the top frame is the trampoline's sentinel frame) it stores the pc and stops (kStatusStop).
+// guest call it runs poyo_test_ir::FakeCallee and returns like the IR tests' fake callee; entered by a jump (an exit:
+// the top frame is the trampoline's sentinel frame) it stores the pc and stops (kStatusStop).
 #pragma once
 
 #include "backend/backend.h"
-#include "backend/x64/x64_backend.h"
+#include "base/base.h"
+#include "base/cpu_features.h"
 #include "ir/ir.h"
 #include "ir/ir_interp.h"
 #include "ir/regalloc.h"
@@ -23,13 +24,24 @@
 #include <unordered_map>
 #include <vector>
 
-namespace poyo_x64 {
+namespace poyo_exec {
 
 using poyo::State;
 
 // The guest range tests touch and compare (memory + dirty map): kMemBase - 0x1000 .. kMemBase + 0x2000.
 inline constexpr uint32_t kCmpBase = 0x8000F000u;
 inline constexpr uint32_t kCmpSize = 0x3000u;
+
+struct BackendOptions {
+    poyo::CpuFeatures features = poyo::HostCpuFeatures();  // x86-64 only
+    bool farBranches = false;                              // AArch64 only
+    uint32_t (*interpThunk)(State* s, uint32_t pc, uint32_t word) noexcept = nullptr;
+};
+
+struct BackendConfig {
+    const char* name;
+    BackendOptions options;
+};
 
 struct RunResult {
     uint32_t status = 0;      // trampoline status (native) / the equivalent for the reference
@@ -40,7 +52,7 @@ struct RunResult {
 class Harness {
 public:
     // options.interpThunk defaults to FakeInterpThunk (the IR tests' FakeInterp, as RunFake uses).
-    explicit Harness(const poyo::backend::X64Options& options = {});
+    explicit Harness(const BackendOptions& options = {});
     ~Harness();
     bool ok() const { return ok_; }
     const std::string& error() const { return error_; }
@@ -126,14 +138,11 @@ private:
 // non-constant value spilled, constants rematerialized).
 poyo::ir::TargetRegs Limited(const poyo::ir::TargetRegs& full, uint32_t nInt, uint32_t nVec);
 
-// The CPU-feature configurations every test runs: all host features, none (baseline SSE2), and each optional feature
-// alone off. Names for messages.
-struct FeatureSet {
-    const char* name;
-    poyo::CpuFeatures features;
-};
-std::vector<FeatureSet> FeatureSets(bool eachOff = false);
+// Backend configurations every test runs:
+//   x86-64: host features, baseline SSE2, and optionally each optional host feature alone off.
+//   AArch64: default, and optionally far-branch mode (`includeFar`).
+std::vector<BackendConfig> BackendConfigs(bool eachOff = false, bool includeFar = false);
 
 uint32_t FakeInterpThunk(State* s, uint32_t pc, uint32_t word) noexcept;
 
-}  // namespace poyo_x64
+}  // namespace poyo_exec

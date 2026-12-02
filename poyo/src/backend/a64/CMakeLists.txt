@@ -13,10 +13,15 @@ if(POYO_BUILD_TESTS)
     ${POYO_ROOT}/tests/backend_a64_encoder_tests.cpp
   DEPS poyo_backend_a64)
   if(POYO_HOST_A64)
-    poyo_test(poyo_backend_a64_exec_tests SOURCES
-      ${POYO_ROOT}/tests/backend_a64_exec_tests.cpp
-      ${POYO_ROOT}/tests/ir_test_support.cpp
-    DEPS poyo_backend_a64 poyo_ir poyo_interp poyo_mem poyo_isa)
+    set(POYO_EXEC_TEST_SUPPORT
+      ${POYO_ROOT}/tests/backend_exec_support.cpp
+      ${POYO_ROOT}/tests/ir_test_support.cpp)
+    foreach(shard IN ITEMS ops fp flow fuzz)
+      poyo_test(poyo_backend_a64_${shard}_tests SOURCES
+        ${POYO_ROOT}/tests/backend_exec_${shard}_tests.cpp
+        ${POYO_EXEC_TEST_SUPPORT}
+      DEPS poyo_backend_a64 poyo_ir poyo_interp poyo_mem poyo_isa)
+    endforeach()
   endif()
 endif()
 
