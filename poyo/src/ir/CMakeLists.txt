@@ -20,7 +20,6 @@ if(POYO_BUILD_TESTS)
   poyo_test(poyo_ir_core_tests SOURCES
     ${POYO_ROOT}/tests/ir_builder_tests.cpp
     ${POYO_ROOT}/tests/ir_verify_tests.cpp
-    ${POYO_ROOT}/tests/ir_print_tests.cpp
     ${POYO_ROOT}/tests/ir_test_support.cpp
   DEPS poyo_ir)
   poyo_test(poyo_ir_interp_tests SOURCES

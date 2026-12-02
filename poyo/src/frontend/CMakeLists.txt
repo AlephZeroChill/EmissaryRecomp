@@ -9,9 +9,8 @@ if(POYO_BUILD_TESTS)
   poyo_test(poyo_frontend_diff_tests SOURCES
     ${POYO_ROOT}/tests/frontend_diff_tests.cpp
     ${POYO_FE_TEST_SUPPORT}
-    ${POYO_ROOT}/tools/dolphin_oracle/case_gen.cpp
+    ${POYO_ROOT}/tests/case_gen.cpp
   DEPS poyo_frontend)
-  target_include_directories(poyo_frontend_diff_tests PRIVATE ${POYO_ROOT}/tools/dolphin_oracle)
 endif()
 if(POYO_BUILD_TESTS)
   poyo_test(poyo_frontend_cfg_tests SOURCES

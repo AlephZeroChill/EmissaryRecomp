@@ -42,7 +42,7 @@ message(STATUS "poyo_bench: engine from ${POYO_ROOT}")
 find_package(Threads REQUIRED)
 add_executable(poyo_bench poyo_bench.cpp workloads.cpp)
 poyo_defaults(poyo_bench)
-target_include_directories(poyo_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../dolphin_oracle)
+target_include_directories(poyo_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../tests)
 target_link_libraries(poyo_bench PRIVATE poyo_runtime poyo_interp poyo_mem Threads::Threads)
 
 # poyo_dump (the engine's own region dump tool), for looking at the code of a hot region.

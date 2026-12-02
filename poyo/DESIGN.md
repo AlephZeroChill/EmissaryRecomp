@@ -35,8 +35,8 @@ poyo/
   src/backend/a64/  AArch64 emitter (own encoder)
   src/runtime/      engine: dispatch, code cache, invalidation, hooks, disk cache
   src/loader/       DOL / REL parsing, Gecko code handling, AOT lifting
-  tests/            harness and cross-module tests
-  tools/dolphin_oracle/  differential oracle against Brawl Online's Dolphin (dev tool, separate build)
+  tests/            harness and module tests
+  tools/            poyo_dump IR/codegen inspector and microbenchmarks
 ```
 
 Build: `cmake --preset x64 && cmake --build --preset x64 && ctest --preset x64` (also `x64-asan`, `x64-tsan`,

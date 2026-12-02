@@ -27,23 +27,13 @@ if(POYO_BUILD_TESTS)
   endforeach()
 endif()
 
-# End to end through the frontend (when it is built): real PPC programs, native vs the reference interpreter.
-if(POYO_BUILD_TESTS AND TARGET poyo_frontend)
-  poyo_test(poyo_backend_x64_e2e_tests SOURCES
-    ${POYO_ROOT}/tests/backend_x64_e2e_tests.cpp ${POYO_X64_TEST_SUPPORT}
-    ${POYO_ROOT}/tools/dolphin_oracle/case_gen.cpp
-  DEPS poyo_backend_x64 poyo_frontend)
-  target_include_directories(poyo_backend_x64_e2e_tests PRIVATE ${POYO_ROOT}/tools/dolphin_oracle)
-endif()
-
-# The AArch64 end-to-end test (families and Brawl's main.dol functions, natively) built for this backend. POSIX only
-# (it makes the guard page readable with mprotect).
+# End to end through the frontend (families, small regions, and Brawl's main.dol functions, natively vs the reference
+# interpreter). POSIX only (it makes the guard page readable with mprotect).
 if(POYO_BUILD_TESTS AND TARGET poyo_frontend AND NOT WIN32)
   poyo_test(poyo_backend_x64_dol_tests SOURCES
     ${POYO_ROOT}/tests/backend_a64_e2e_tests.cpp
     ${POYO_ROOT}/tests/frontend_test_util.cpp
-    ${POYO_ROOT}/tools/dolphin_oracle/case_gen.cpp
+    ${POYO_ROOT}/tests/case_gen.cpp
   DEPS poyo_backend_x64 poyo_frontend poyo_interp poyo_mem poyo_isa)
-  target_include_directories(poyo_backend_x64_dol_tests PRIVATE ${POYO_ROOT}/tools/dolphin_oracle)
   target_compile_definitions(poyo_backend_x64_dol_tests PRIVATE POYO_E2E_X64 POYO_DISC_DIR="${POYO_ROOT}/../Disc")
 endif()

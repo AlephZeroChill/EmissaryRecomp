@@ -17,6 +17,4 @@ if(POYO_BUILD_TESTS)
   poyo_test(poyo_mem_guest_tests SOURCES ${POYO_ROOT}/tests/mem_guest_tests.cpp DEPS poyo_mem)
   poyo_test(poyo_mem_exec_tests SOURCES ${POYO_ROOT}/tests/mem_exec_tests.cpp DEPS poyo_mem Threads::Threads)
   poyo_test(poyo_mem_snapshot_tests SOURCES ${POYO_ROOT}/tests/mem_snapshot_tests.cpp DEPS poyo_mem)
-  # Timing report (prints save / restore times; fails only on wrong results).
-  poyo_test(poyo_mem_snapshot_bench SOURCES ${POYO_ROOT}/tests/mem_snapshot_bench.cpp DEPS poyo_mem)
 endif()

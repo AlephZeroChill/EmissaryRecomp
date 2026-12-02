@@ -25,9 +25,8 @@ if(POYO_BUILD_TESTS AND POYO_HOST_A64 AND TARGET poyo_frontend)
   poyo_test(poyo_backend_a64_e2e_tests SOURCES
     ${POYO_ROOT}/tests/backend_a64_e2e_tests.cpp
     ${POYO_ROOT}/tests/frontend_test_util.cpp
-    ${POYO_ROOT}/tools/dolphin_oracle/case_gen.cpp
+    ${POYO_ROOT}/tests/case_gen.cpp
   DEPS poyo_backend_a64 poyo_frontend poyo_interp poyo_mem poyo_isa)
-  target_include_directories(poyo_backend_a64_e2e_tests PRIVATE ${POYO_ROOT}/tools/dolphin_oracle)
 endif()
 if(TARGET poyo_backend_a64_e2e_tests)
   target_compile_definitions(poyo_backend_a64_e2e_tests PRIVATE POYO_DISC_DIR="${POYO_ROOT}/../Disc")
