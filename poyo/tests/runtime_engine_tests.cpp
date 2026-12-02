@@ -756,6 +756,77 @@ TEST(Runtime_FetchOnlyFromCachedView) {
     });
 }
 
+// EngineOptions::mapLowBranchesToMem1: Wii mod IBAT1 aliasing of virtual [0, MEM1) onto 0x80000000.. for direct
+// absolute branches (ba / bla / bca), used by Gecko codes such as Project+ / Cobalt ("BA and BLA are usable").
+TEST(Runtime_MapLowBranchesToMem1) {
+    ForBothModes([](Mode mode) {
+        EngineOptions opt;
+        opt.mapLowBranchesToMem1 = true;
+        auto m = Machine::Create(mode, opt);
+        constexpr uint32_t kCallee = 0x800249E4u;
+        constexpr uint32_t kLowCallee = kCallee & 0x01FFFFFFu;
+        constexpr uint32_t kShortCallee = 0x80005100u;
+        constexpr uint32_t kLowShort = kShortCallee & 0x01FFFFFFu;
+        // Callee at 0x800249E4: addi r3, r3, 40; blr.
+        {
+            Asm g(kCallee);
+            g.addi(r3, r3, 40);
+            g.blr();
+            g.Finish();
+            m->Load(g);
+        }
+        // Callee at 0x80005100 (within 16-bit bca reach): addi r3, r3, 9; blr.
+        {
+            Asm g(kShortCallee);
+            g.addi(r3, r3, 9);
+            g.blr();
+            g.Finish();
+            m->Load(g);
+        }
+        // 1. ba 0x000249E4 (tail jump to 0x800249E4)
+        {
+            Asm a(kCode);
+            a.addi(r3, r3, 2);
+            a.Word(interp_test::B(static_cast<int32_t>(kLowCallee), false, true));
+            a.Finish();
+            m->Load(a);
+            CHECK_EQ(CallR3(*m, a.org(), 5), 47u);
+        }
+        // 2. bla 0x000249E4 (call to 0x800249E4, returns to caller)
+        {
+            Asm a(kCode + 0x100);
+            Prologue(a);
+            a.addi(r3, r3, 3);
+            a.Word(interp_test::B(static_cast<int32_t>(kLowCallee), true, true));
+            a.addi(r3, r3, 1);
+            Epilogue(a);
+            a.Finish();
+            m->Load(a);
+            CHECK_EQ(CallR3(*m, a.org(), 10), 54u);
+        }
+        // 3. bca 20, 0, 0x00005100 (absolute conditional branch to 0x80005100)
+        {
+            Asm a(kCode + 0x200);
+            a.addi(r3, r3, 4);
+            a.Word(interp_test::Bc(20, 0, static_cast<int32_t>(kLowShort), false, true));
+            a.blr();
+            a.Finish();
+            m->Load(a);
+            CHECK_EQ(CallR3(*m, a.org(), 7), 20u);
+        }
+        // 4. Out-of-MEM1 absolute target (negative sign-extended LI -> 0xFFF00000) still faults with Invalid.
+        {
+            Asm a(kCode + 0x300);
+            a.Word(interp_test::B(-0x100000, false, true));
+            a.Finish();
+            m->Load(a);
+            State s = NewState();
+            CHECK(m->engine->Call(s, a.org()).kind == ExitKind::Invalid);
+            CHECK_EQ(s.pc, 0xFFF00000u);
+        }
+    });
+}
+
 TEST(Runtime_Icbi) {
     ForBothModes([](Mode mode) {
         auto m = Machine::Create(mode);

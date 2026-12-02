@@ -43,7 +43,7 @@
 namespace poyo::frontend {
 
 // Bumped whenever the lowering of any word may change, so content hashes (and disk-cache keys) change with it.
-inline constexpr uint32_t kFrontendVersion = 6;  // 2: small-leaf inlining; 3: unfetchable pcs; 4: tail-leaf inlining; 6: leaf-only inlining
+inline constexpr uint32_t kFrontendVersion = 7;  // 2: small-leaf inlining; 3: unfetchable pcs; 4: tail-leaf inlining; 6: leaf-only inlining; 7: mapLowBranchesToMem1
 
 struct RegionOptions {
     uint32_t maxInstructions = 4096;  // decoded words per region; beyond it the region exits to the next pc
@@ -51,6 +51,7 @@ struct RegionOptions {
     uint32_t followWindow = 0x10000;  // an unconditional non-linking `b` is followed into the region when its target
                                       // lies within [entryPc, entryPc + followWindow); otherwise it is an Exit
     uint32_t inlineMaxInstructions = 16;  // inlining: callee words at most (0: no inlining; straight-line leaves allow headroom)
+    bool mapLowBranchesToMem1 = false;    // alias direct branches targeting [0, MEM1) into 0x80000000.. (Wii IBAT1 mod code)
     // Whether a hook is registered at pc: a region boundary, never inlined (see "Hook boundaries"). Null: no hooks.
     // Called during BuildRegion / DiscoverRegion only (the runtime calls them under its lock, or with a private copy of
     // the hook set). Not hashed itself: the content hash records every decoded word and inlined call.

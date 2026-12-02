@@ -1019,6 +1019,7 @@ void Initialize() {
     options.compileThreads = EnvU32("BRAWL_POYO_COMPILE_THREADS", 0);
     g_pipe = EnvU32("BRAWL_POYO_PIPE", 1) != 0;
     options.gatherPipeAddress = g_pipe ? kGatherPipe : 0;
+    options.mapLowBranchesToMem1 = true;
     if (EnvU32("BRAWL_POYO_DISK_CACHE", 1) != 0) {
         std::error_code error;
         const auto dir = RuntimeConfigFile::ApplicationDataDirectory() / "Cache" / "poyo";

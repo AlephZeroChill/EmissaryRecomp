@@ -99,7 +99,7 @@ const char* HostTag() noexcept {
 
 // Everything compiled code depends on besides the guest words it was compiled from.
 uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& exec, const io::ModuleIdentity& module,
-                          uint32_t gatherPipe) noexcept {
+                          uint32_t gatherPipe, bool mapLowBranchesToMem1) noexcept {
     Hasher h(0x504F594F43414348ull);  // "POYOCACH"
     h.Add32(kCacheFormat);
     for (const char* t = HostTag(); *t; ++t) h.Add32(static_cast<uint8_t>(*t));
@@ -146,6 +146,7 @@ uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& e
     h.Add32(mask);
     // The write-gather pipe: stores to its constant address compile to inline appends (backend.h RegionEnv).
     h.Add32(gatherPipe & layout::kWindowMask);
+    h.Add32(mapLowBranchesToMem1 ? 1u : 0u);
     return h.Finish();
 }
 
@@ -157,7 +158,7 @@ uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& e
 void Runtime::OpenDiskCache() noexcept {
     const io::ModuleIdentity module = io::CurrentModuleIdentity();
     if (!module.ok) return;  // no way to tell engine builds apart: no cache
-    const uint64_t fp = CacheFingerprint(stubs_, *exec_, module, pipe_);
+    const uint64_t fp = CacheFingerprint(stubs_, *exec_, module, pipe_, options_.mapLowBranchesToMem1);
     char dir[64];
     std::snprintf(dir, sizeof dir, "%s-%016" PRIx64, HostTag(), fp);
     disk_ = DiskCache::Open(options_.diskCacheDir, dir, fp, nullptr);
@@ -191,7 +192,7 @@ const RegionRecord* Runtime::PickLocked(uint32_t pc, const std::vector<RegionRec
         // Several versions of the code at this pc: try those whose hash matches memory under the default options
         // first (a cheap discovery instead of a word comparison per candidate).
         frontend::RegionShape shape;
-        if (frontend::DiscoverRegion(bus_, pc, frontend::RegionOptions{}, shape)) {
+        if (frontend::DiscoverRegion(bus_, pc, BaseRegionOptions(), shape)) {
             want = shape.contentHash;
             filter = true;
         }
@@ -530,7 +531,7 @@ static frontend::RegionOptions BuildOptions(frontend::RegionOptions o, const fro
 }
 
 int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept {
-    frontend::RegionOptions opt;
+    frontend::RegionOptions opt = BaseRegionOptions();
     const ir::TargetRegs& target = backend_->Target();
     std::string error;
     uint64_t requestHash = 0;
@@ -645,13 +646,13 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             bool present = false;
-            if (!SnapshotLocked(pc, frontend::RegionOptions{}, shape, snap, &present)) {
+            if (!SnapshotLocked(pc, BaseRegionOptions(), shape, snap, &present)) {
                 ++counters_.precompileSkipped;
                 return;
             }
         }
         auto f = std::make_unique<ir::Function>();
-        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions({}, shape), snap.hooks), *f) ||
+        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(BaseRegionOptions(), shape), snap.hooks), *f) ||
             f->contentHash != shape.contentHash)
             return skip();
         ir::RunDefaultPasses(*f);

@@ -765,7 +765,7 @@ void Runtime::PublishHooksLocked() noexcept {
 }
 
 frontend::RegionOptions Runtime::CompileOptionsLocked() const noexcept {
-    frontend::RegionOptions opt;
+    frontend::RegionOptions opt = BaseRegionOptions();
     opt.isHooked = [](void* user, uint32_t pc) {
         return static_cast<Runtime*>(user)->FindHookLocked(guest::Canonical(pc) & ~3u) != nullptr;
     };

@@ -90,6 +90,9 @@ struct EngineOptions {
     // Guest address of a write-gather pipe in the MMIO window (StoreHandler), e.g. 0xCC008000 for the GX FIFO; 0: none
     // (every MMIO store reaches the handler on its own). Create fails for an address outside the window.
     uint32_t gatherPipeAddress = 0;
+    // Map direct absolute branches (`ba`/`bla`/`bca`/`bcla`) targeting low MEM1 addresses (< 32 MiB) into 0x80000000..
+    // for Wii mods (Project+, Cobalt, BrawlEx) whose Gecko IBAT1 code aliases virtual 0x00000000 onto physical MEM1.
+    bool mapLowBranchesToMem1 = false;
 };
 
 // Counters of the code cache, ahead-of-time compilation and the disk cache.

@@ -293,6 +293,11 @@ private:
     bool GqrFastMatches(const State& s) const noexcept;
     // The options of the engine's own compiles: the defaults plus the hook set (hooked pcs are never inlined;
     // frontend.h). Only for builds under mutex_.
+    frontend::RegionOptions BaseRegionOptions() const noexcept {
+        frontend::RegionOptions opt;
+        opt.mapLowBranchesToMem1 = options_.mapLowBranchesToMem1;
+        return opt;
+    }
     frontend::RegionOptions CompileOptionsLocked() const noexcept;
     // Whether a hooked pc lies in the code ranges (a region compiled while it was not hooked may have inlined it).
     bool HookInRangesLocked(const std::vector<ir::CodeRange>& code) const noexcept;

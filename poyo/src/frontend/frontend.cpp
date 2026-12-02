@@ -32,7 +32,7 @@ static_assert(kStatOpcodes >= isa::kOpcodeCount);
 
 namespace detail {
 
-FlowInfo Classify(uint32_t word, uint32_t pc) noexcept {
+FlowInfo Classify(uint32_t word, uint32_t pc, bool mapLowBranchesToMem1) noexcept {
     const Opcode op = isa::Decode(word);
     switch (op) {
         case Opcode::Invalid:
@@ -45,13 +45,15 @@ FlowInfo Classify(uint32_t word, uint32_t pc) noexcept {
         case Opcode::Bclr:
         case Opcode::Bcctr: {
             const isa::BranchInfo bi = isa::AnalyzeBranch(word, pc);
+            uint32_t target = bi.target;
+            if (mapLowBranchesToMem1 && !bi.indirect && target < layout::kMem1.size) target |= guest::kFetchBase;
             if (bi.link) {
                 // `bl pc+4` / `bcl 20,31,pc+4` read the pc into LR: no call, the code goes on.
-                if (!bi.indirect && bi.target == pc + 4) return {Flow::Normal, 0};
-                return {bi.conditional ? Flow::CondCall : Flow::Call, bi.target};
+                if (!bi.indirect && target == pc + 4) return {Flow::Normal, 0};
+                return {bi.conditional ? Flow::CondCall : Flow::Call, target};
             }
             if (bi.indirect) return {bi.conditional ? Flow::CondIndirect : Flow::End, 0};
-            return {bi.conditional ? Flow::CondBranch : Flow::Jump, bi.target};
+            return {bi.conditional ? Flow::CondBranch : Flow::Jump, target};
         }
         default: return {Flow::Normal, 0};
     }
@@ -245,7 +247,7 @@ private:
                 // the IR makes an Invalid exit at that pc (a branch to another view, a run past 0x9FFFFFFF).
                 if (!guest::IsFetchable(pc)) break;
                 const uint32_t word = BusRead32(bus_, pc);
-                const Insn in{pc, word, isa::Decode(word), Classify(word, pc)};
+                const Insn in{pc, word, isa::Decode(word), Classify(word, pc, opt_.mapLowBranchesToMem1)};
                 s.index = static_cast<uint32_t>(insns_.size());
                 insns_.push_back(in);
                 bool next = false;
@@ -311,7 +313,7 @@ private:
                 if (Hooked(pc)) return kNotDecoded;  // a mid-function hook inside the callee
                 if (!guest::IsFetchable(pc)) return kNotDecoded;
                 const uint32_t word = BusRead32(bus_, pc);
-                const Insn in{pc, word, isa::Decode(word), Classify(word, pc)};
+                const Insn in{pc, word, isa::Decode(word), Classify(word, pc, opt_.mapLowBranchesToMem1)};
                 if (!InlinableInsn(in, tail)) return kNotDecoded;
                 if (tail && in.flow.kind != Flow::Normal && in.flow.kind != Flow::End) return kNotDecoded;
                 body.push_back(CalleeInsn{in});
@@ -763,6 +765,7 @@ private:
         h.Add32(opt_.maxBlocks);
         h.Add32(opt_.followWindow);
         h.Add32(opt_.inlineMaxInstructions);
+        if (opt_.mapLowBranchesToMem1) h.Add32(0x4C4F5742u);  // "LOWB"
         if (hookedEntry_) h.Add32(0x484F4F4Bu);  // "HOOK": the same words lowered with Exits to the entry
         for (const Insn& in : insns_) h.Add64((uint64_t{in.pc} << 32) | in.word);
         for (const InlineSite& site : inlines_) {  // which calls were inlined, and the callee's words
