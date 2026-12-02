@@ -86,7 +86,6 @@ struct Placement {
     uint32_t validity = 0;  // data-arena offset of the region's validity byte
     uint32_t (*linkSlot)(void* user, uint32_t canon) noexcept = nullptr;
     void* linkSlotUser = nullptr;
-    Tier tier = Tier::Baseline;   // Dragoon: place hot code in ExecMemory::AllocDragoon
 };
 
 // Field width in bytes of a relocation kind (0: not a kind of this host).
@@ -116,15 +115,14 @@ struct RegionRecord {
     uint32_t gqrAssumed[8] = {};
     uint8_t sdaMask = 0;
     uint32_t sdaAssumed[2] = {};
-    Tier tier = Tier::Baseline;
-    uint8_t unspecGqrMask = 0;  // in-memory only (not serialized): GQRs read unspecialized at Precompile time
-    uint8_t unspecSdaMask = 0;  // in-memory only (not serialized): r2/r13 read unspecialized at Precompile time
+    uint8_t unspecGqrMask = 0;  // GQRs read unspecialized when compiled (skipped once those GQRs become known)
+    uint8_t unspecSdaMask = 0;  // r2/r13 read unspecialized when compiled (skipped once r2/r13 initialize)
     PortableCode native;
 };
 
-// The requestHash of a region compiled under GQR / SDA / Dragoon assumptions: distinct cache entries.
+// The requestHash of a region compiled under GQR / SDA assumptions: distinct cache entries.
 uint64_t GqrRequestHash(uint64_t requestHash, uint8_t mask, const uint32_t* values) noexcept;
-uint64_t DragoonRequestHash(uint64_t requestHash, uint8_t sdaMask, const uint32_t* sdaValues) noexcept;
+uint64_t SdaRequestHash(uint64_t requestHash, uint8_t sdaMask, const uint32_t* sdaValues) noexcept;
 
 // Record body (little-endian, versioned by the cache directory's fingerprint). Parse validates every count, size
 // and field against the body's length and the host's relocation kinds; it never reads out of bounds.

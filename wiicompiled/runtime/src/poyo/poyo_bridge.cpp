@@ -1371,10 +1371,9 @@ void LogStats(const char* when) {
     if (!g_engine) return;
     const poyo::CompileStats st = g_engine->GetCompileStats();
     RT_LOGF(RT_TAG_RUNTIME,
-            "[poyo] %s: %llu regions compiled (%llu ahead of time, %llu Dragoon), %llu from the disk "
+            "[poyo] %s: %llu regions compiled (%llu ahead of time), %llu from the disk "
             "cache (%llu rejected, %llu stored, %llu known), %llu unportable\n",
             when, (unsigned long long)st.compiled, (unsigned long long)st.precompiled,
-            (unsigned long long)st.dragoonCompiled,
             (unsigned long long)st.diskLoaded, (unsigned long long)st.diskRejected, (unsigned long long)st.diskStored,
             (unsigned long long)st.diskEntries, (unsigned long long)st.unportable);
 }

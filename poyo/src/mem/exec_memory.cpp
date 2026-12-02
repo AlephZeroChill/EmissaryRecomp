@@ -66,17 +66,6 @@ bool ExecMemory::Build(uint64_t codeBytes, uint64_t dataBytes, std::string* erro
 #endif
     codeSize_ = code;
     uint64_t coldBase = code >= 4 * granule ? AlignUp(code * 5 / 8, granule) : code;
-    uint64_t dragoonBase = coldBase;
-    if (code >= (16ull << 20)) {
-        // Reserve a 2 MiB-aligned contiguous Dragoon hot zone right below coldBase (12.5% of code = 32 MiB on 256 MiB).
-        constexpr uint64_t kHuge = 2ull << 20;
-        const uint64_t alignedCold = AlignUp(code * 5 / 8, kHuge);
-        const uint64_t alignedDragoon = AlignUp(code / 2, kHuge);
-        if (alignedDragoon < alignedCold && alignedCold < code) {
-            dragoonBase = alignedDragoon;
-            coldBase = alignedCold;
-        }
-    }
     const auto initZone = [](uint64_t base, uint64_t limit) noexcept {
         CodeZone z;
         z.base = base;
@@ -89,14 +78,13 @@ bool ExecMemory::Build(uint64_t codeBytes, uint64_t dataBytes, std::string* erro
         z.used = static_cast<uint32_t>(base);
         return z;
     };
-    baseline_ = initZone(0, dragoonBase);
-    dragoon_ = initZone(dragoonBase, coldBase);
+    hot_ = initZone(0, coldBase);
     cold_ = initZone(coldBase, code);
     dataSize_ = data;
     commitGranule_ = granule;
-    if (dragoon_.base < dragoon_.limit) {
-        vm::AdviseHugePages(rx_ + dragoon_.base, dragoon_.limit - dragoon_.base);
-        if (rw_ != rx_) vm::AdviseHugePages(rw_ + dragoon_.base, dragoon_.limit - dragoon_.base);
+    if (code >= (16ull << 20) && hot_.limit > 0) {
+        vm::AdviseHugePages(rx_, hot_.limit);
+        if (rw_ != rx_) vm::AdviseHugePages(rw_, hot_.limit);
     }
 #if defined(_WIN32)
     dataCommitted_ = 0;
@@ -122,11 +110,7 @@ uint32_t ExecMemory::AllocInZone(CodeZone& zone, uint64_t size, uint64_t align) 
     return static_cast<uint32_t>(at);
 }
 
-uint32_t ExecMemory::AllocCode(uint64_t size, uint64_t align) noexcept { return AllocInZone(baseline_, size, align); }
-
-uint32_t ExecMemory::AllocDragoon(uint64_t size, uint64_t align) noexcept {
-    return dragoon_.base == dragoon_.limit ? AllocCode(size, align) : AllocInZone(dragoon_, size, align);
-}
+uint32_t ExecMemory::AllocCode(uint64_t size, uint64_t align) noexcept { return AllocInZone(hot_, size, align); }
 
 uint32_t ExecMemory::AllocCold(uint64_t size, uint64_t align) noexcept {
     return cold_.base == cold_.limit ? AllocCode(size, align) : AllocInZone(cold_, size, align);
@@ -140,8 +124,7 @@ void ExecMemory::Publish(uint32_t offset, uint64_t size) noexcept {
 }
 
 void ExecMemory::Reset(uint32_t keep) noexcept {
-    baseline_.used = keep <= baseline_.limit ? keep : static_cast<uint32_t>(baseline_.limit);
-    dragoon_.used = static_cast<uint32_t>(dragoon_.base);
+    hot_.used = keep <= hot_.limit ? keep : static_cast<uint32_t>(hot_.limit);
     cold_.used = static_cast<uint32_t>(cold_.base);
 }
 

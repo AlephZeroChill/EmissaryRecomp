@@ -81,7 +81,7 @@ public:
         }
         std::vector<uint32_t>& words = rc.e.words();
         const uint32_t size = static_cast<uint32_t>(words.size() * 4);
-        const uint32_t at = env.tier == Tier::Dragoon ? exec.AllocDragoon(size, 16) : exec.AllocCode(size, 16);
+        const uint32_t at = exec.AllocCode(size, 16);
         if (at == ExecMemory::kNoSpace) {
             if (error) *error = "a64: code arena full";
             return false;

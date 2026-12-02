@@ -411,7 +411,7 @@ bool Place(const PortableCode& code, const Placement& at, uint32_t* offset, bool
     std::vector<uint8_t> buf = code.bytes;
     std::vector<uint8_t> coldBuf = code.coldBytes;
     ExecMemory& ex = *at.exec;
-    const uint32_t off = at.tier == Tier::Dragoon ? ex.AllocDragoon(size, 16) : ex.AllocCode(size, 16);
+    const uint32_t off = ex.AllocCode(size, 16);
     if (off == ExecMemory::kNoSpace) {
         *full = true;
         return Fail(why, "code arena full");
@@ -446,14 +446,14 @@ constexpr uint32_t kMaxCode = 64u << 20;
 constexpr uint32_t kMaxRelocs = 1u << 22;
 constexpr size_t kFixedBytes = 4 + 4 + 8 + 8 + 12 + 4 * 5;  // 60
 // Record flags:
-//   kFlagGqr:   the reserved word holds the GQR mask and 8 assumed GQR values follow the fixed part.
-//   kFlagCold:  a uint32_t coldSize follows (after GQR if present), and padded cold bytes follow hot bytes.
-//   kFlagSda:     3 uint32_t words (sdaMask, sdaAssumed[0], sdaAssumed[1]) follow coldSize (if present).
-//   kFlagDragoon: region was compiled with the Dragoon (Tier 2) optimizing pipeline (placed in ExecMemory::AllocDragoon).
+//   kFlagGqr:    the reserved word holds the GQR mask and 8 assumed GQR values follow the fixed part.
+//   kFlagCold:   a uint32_t coldSize follows (after GQR if present), and padded cold bytes follow hot bytes.
+//   kFlagSda:    3 uint32_t words (sdaMask, sdaAssumed[0], sdaAssumed[1]) follow coldSize (if present).
+//   kFlagUnspec: a uint32_t (unspecGqrMask | (unspecSdaMask << 8)) follows SDA (if present).
 constexpr uint32_t kFlagGqr = 1;
 constexpr uint32_t kFlagCold = 2;
 constexpr uint32_t kFlagSda = 4;
-constexpr uint32_t kFlagDragoon = 8;
+constexpr uint32_t kFlagUnspec = 8;
 constexpr size_t kRelocBytes = 16;
 
 class Writer {
@@ -517,9 +517,10 @@ void SerializeRecord(const RegionRecord& r, std::vector<uint8_t>& out) {
     Writer w(out);
     const bool hasCold = !r.native.coldBytes.empty();
     const bool hasSda = r.sdaMask != 0;
+    const bool hasUnspec = r.unspecGqrMask != 0 || r.unspecSdaMask != 0;
     w.U32(r.entryPc);
     w.U32((r.gqrMask ? kFlagGqr : 0u) | (hasCold ? kFlagCold : 0u) | (hasSda ? kFlagSda : 0u) |
-          (r.tier == Tier::Dragoon ? kFlagDragoon : 0u));  // flags
+          (hasUnspec ? kFlagUnspec : 0u));  // flags
     w.U64(r.requestHash);
     w.U64(r.contentHash);
     w.U32(r.options.maxInstructions);
@@ -538,6 +539,7 @@ void SerializeRecord(const RegionRecord& r, std::vector<uint8_t>& out) {
         w.U32(r.sdaAssumed[0]);
         w.U32(r.sdaAssumed[1]);
     }
+    if (hasUnspec) w.U32(uint32_t{r.unspecGqrMask} | (uint32_t{r.unspecSdaMask} << 8));
     for (const ir::CodeRange& c : r.code) {
         w.U32(c.start);
         w.U32(c.end);
@@ -574,8 +576,7 @@ bool ParseRecord(const uint8_t* data, size_t size, RegionRecord& out) noexcept {
     Reader rd(data, size);
     out.entryPc = rd.U32();
     const uint32_t flags = rd.U32();
-    if (flags & ~(kFlagGqr | kFlagCold | kFlagSda | kFlagDragoon)) return false;
-    out.tier = (flags & kFlagDragoon) != 0 ? Tier::Dragoon : Tier::Baseline;
+    if (flags & ~(kFlagGqr | kFlagCold | kFlagSda | kFlagUnspec)) return false;
     out.unspecGqrMask = 0;
     out.unspecSdaMask = 0;
     out.requestHash = rd.U64();
@@ -608,6 +609,13 @@ bool ParseRecord(const uint8_t* data, size_t size, RegionRecord& out) noexcept {
         out.sdaMask = static_cast<uint8_t>(sm);
         out.sdaAssumed[0] = rd.U32();
         out.sdaAssumed[1] = rd.U32();
+    }
+    if (flags & kFlagUnspec) {
+        if (rd.left() < 4) return false;
+        const uint32_t um = rd.U32();
+        if (um == 0 || (um & ~0x3FFu) != 0) return false;
+        out.unspecGqrMask = static_cast<uint8_t>(um & 0xFFu);
+        out.unspecSdaMask = static_cast<uint8_t>((um >> 8) & 3u);
     }
     if ((out.entryPc & 3) || nWords > kMaxWords || nRanges > nWords || nRanges == 0 || codeSize > kMaxCode ||
         codeSize == 0 || nRelocs > kMaxRelocs)
@@ -685,8 +693,8 @@ uint64_t GqrRequestHash(uint64_t requestHash, uint8_t mask, const uint32_t* valu
     return h.Finish();
 }
 
-uint64_t DragoonRequestHash(uint64_t requestHash, uint8_t sdaMask, const uint32_t* sdaValues) noexcept {
-    Hasher h(0x50594452474E5231ull);  // "PYDRGNR1"
+uint64_t SdaRequestHash(uint64_t requestHash, uint8_t sdaMask, const uint32_t* sdaValues) noexcept {
+    Hasher h(0x5059534441525131ull);  // "PYSDARQ1"
     h.Add64(requestHash);
     h.Add32(sdaMask);
     for (uint32_t k = 0; k < 2; ++k) h.Add32((sdaMask >> k) & 1u ? sdaValues[k] : 0u);

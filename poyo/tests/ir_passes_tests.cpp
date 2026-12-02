@@ -6,7 +6,7 @@
 #include "ir/builder.h"
 #include "ir/gqr_specialize.h"
 #include "ir/passes.h"
-#include "ir/dragoon.h"
+#include "ir/pipeline.h"
 #include "ir/print.h"
 #include "ir/verify.h"
 #include "mem/guest_memory.h"
@@ -1070,115 +1070,8 @@ TEST(ir_passes_lower_float_psq_and_forward_mem) {
     }
 }
 
-TEST(Passes_Dragoon_GVN_LICM_Bswap_Sda) {
-    // 1. Dominator-tree GVN across dominating blocks (including commutative Add and pure ops).
-    {
-        Builder b(0x80001000u);
-        b.NoteCode(0x80001000u);
-        const ValueId x = b.Get(GprReg(3));
-        const ValueId y = b.Get(GprReg(4));
-        // 1. Dominator-tree GVN across dominating blocks (commutative Mul and pure expensive ops).
-        const ValueId s0 = b.Mul(x, y);
-        const BlockId t = b.NewBlock(0x80001008u);
-        const BlockId fl = b.NewBlock(0x80001010u);
-        const BlockId m = b.NewBlock(0x80001018u);
-        b.Branch(b.Get(GprReg(5)), t, fl);
-        b.Seal(t);
-        b.SetInsertBlock(t);
-        const ValueId s1 = b.Mul(y, x);  // commutative duplicate of s0 from dominating entry
-        b.Set(GprReg(6), b.Add(s1, b.ConstI32(3)));
-        b.Jump(m);
-        b.Seal(fl);
-        b.SetInsertBlock(fl);
-        b.Set(GprReg(6), s0);
-        b.Jump(m);
-        b.Seal(m);
-        b.SetInsertBlock(m);
-        b.Exit(0x80002000u);
-
-        Function before = b.Finish();
-        Function after = before;
-        REQUIRE(GlobalValueNumbering(after));
-        EliminateDeadCode(after);
-        REQUIRE(VerifyOk(after, "GVN"));
-        CHECK_EQ(CountOp(after, Op::Mul), 1u);
-        TestWindow w;
-        for (uint32_t cond : {0u, 1u}) {
-            State a{}, c{};
-            a.gpr[3] = c.gpr[3] = 17;
-            a.gpr[4] = c.gpr[4] = 25;
-            a.gpr[5] = c.gpr[5] = cond;
-            RunIr(before, a, w.bus());
-            RunIr(after, c, w.bus());
-            CHECK_EQ(a.gpr[6], c.gpr[6]);
-        }
-    }
-
-    // 2. Natural-loop LICM: hoists invariant pure ops and guaranteed loads out of a store-free loop (splitting a
-    // branch-guarded preheader cleanly), and does NOT hoist loads when the loop writes memory.
-    for (bool loopWrites : {false, true}) {
-        Builder b(0x80001000u);
-        b.NoteCode(0x80001000u);
-        const ValueId base = b.Get(GprReg(3));
-        const ValueId n = b.Get(GprReg(4));
-        const BlockId hdr = b.NewBlock(0x80001008u);
-        const BlockId exitB = b.NewBlock(0x80001020u);
-        b.Branch(b.CrBit(b.CmpS(n, b.ConstI32(0)), 1), hdr, exitB);
-        b.SetInsertBlock(hdr);
-        const ValueId i = b.Get(GprReg(4));
-        const ValueId acc = b.Get(GprReg(5));
-        const ValueId invLoad = b.Load32(base);  // loop-invariant guaranteed load
-        const ValueId invMul = b.Mul(b.Get(GprReg(6)), b.ConstI32(7));
-        if (loopWrites) b.Store32(b.Add(base, b.ConstI32(0)), b.Add(acc, invMul));
-        b.Set(GprReg(5), b.Add(acc, b.Add(invLoad, invMul)));
-        const ValueId nextI = b.Sub(i, b.ConstI32(1));
-        b.Set(GprReg(4), nextI);
-        b.Branch(b.CrBit(b.CmpS(nextI, b.ConstI32(0)), 1), hdr, exitB);
-        b.Seal(hdr);
-        b.Seal(exitB);
-        b.SetInsertBlock(exitB);
-        b.Exit(0x80002000u);
-
-        Function before = b.Finish();
-        Function after = before;
-        REQUIRE(HoistLoopInvariants(after));
-        REQUIRE(VerifyOk(after, "LICM"));
-        // Verify invMul hoisted out of hdr, and invLoad hoisted ONLY when !loopWrites.
-        auto inBlock = [&](BlockId blk, Op op) {
-            for (ValueId v : after.blocks[blk].insts)
-                if (after.insts[v].op == op) return true;
-            return false;
-        };
-        CHECK(!inBlock(hdr, Op::Mul));
-        CHECK_EQ(inBlock(hdr, Op::Load32), loopWrites);
-
-        auto mem0 = GuestMemory::Create();
-        auto mem1 = GuestMemory::Create();
-        REQUIRE(mem0 && mem1);
-        const uint32_t initBe = Bswap32(10u);
-        mem0->Write(0x80010000u, &initBe, 4);
-        mem1->Write(0x80010000u, &initBe, 4);
-        auto makeBus = [](GuestMemory& gm) {
-            Bus bus{};
-            bus.base = gm.base();
-            bus.user = &gm;
-            bus.slowStore = [](void* u, uint32_t addr, const uint8_t* bytes, uint32_t sz) noexcept {
-                auto* m = static_cast<GuestMemory*>(u);
-                if (guest::IsRam(addr)) m->Write(addr, bytes, sz);
-            };
-            return bus;
-        };
-        State s0{}, s1{};
-        s0.gpr[3] = s1.gpr[3] = 0x80010000u;
-        s0.gpr[4] = s1.gpr[4] = 5u;
-        s0.gpr[5] = s1.gpr[5] = 0u;
-        s0.gpr[6] = s1.gpr[6] = 3u;
-        RunIr(before, s0, makeBus(*mem0));
-        RunIr(after, s1, makeBus(*mem1));
-        CHECK_EQ(s0.gpr[5], s1.gpr[5]);
-    }
-
-    // 3. Software 32-bit byte-swap recognition on Load32 -> LoadRev32.
+TEST(Passes_Bswap_Sda_DeadCallStores) {
+    // 1. Software 32-bit byte-swap recognition on Load32 -> LoadRev32.
     {
         Builder b(0x80001000u);
         b.NoteCode(0x80001000u);

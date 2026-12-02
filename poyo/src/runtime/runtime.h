@@ -61,10 +61,9 @@ struct Region {
     bool live = false;
     bool irForced = false;         // the backend could not compile it (not a full arena): stays an IR region
     uint8_t gqrMask = 0;           // native: GQRs whose assumed values the code relies on (gqr.h)
-    uint8_t sdaMask = 0;           // native: SDA bases (bit 0 = r2, bit 1 = r13) assumed by Dragoon code
+    uint8_t sdaMask = 0;           // native: SDA bases (bit 0 = r2, bit 1 = r13) assumed by specialized code
     uint8_t unspecGqrMask = 0;     // native: GQRs read without specialization (dropped when those GQRs become known)
     uint8_t unspecSdaMask = 0;     // native: SDA bases read without specialization (dropped when r2/r13 initialize)
-    Tier tier = Tier::Baseline;    // native: Baseline (Tier 1) or Dragoon (Tier 2)
     bool original = false;         // the RunOriginal region of its (hooked) entry pc: keyed in originals_
     std::atomic<uint8_t> alive{0};      // IR regions: 1 while valid (read by IR frames without the lock)
     std::atomic<uint32_t> irRefs{0};    // IR regions: IR loop frames holding it (a retired region is freed at 0)
@@ -77,7 +76,7 @@ struct Region {
 
 // An invalidated native region whose code bytes still live in the arena until the next reclaim. Self-modifying /
 // toggling code (e.g. Gecko patches that flip a word between two values across a frame) revives in O(ranges) without
-// disk-cache I/O, arena allocation, relocation, recompilation, or losing Dragoon code.
+// disk-cache I/O, arena allocation, relocation, or recompilation.
 struct ParkedRegion {
     uint32_t entryPc = 0;
     uint32_t canon = 0;
@@ -87,7 +86,6 @@ struct ParkedRegion {
     uint8_t sdaMask = 0;
     uint8_t unspecGqrMask = 0;
     uint8_t unspecSdaMask = 0;
-    Tier tier = Tier::Baseline;
     uint64_t codeHash = 0;
     uint64_t codeHash2 = 0;
     std::vector<ir::CodeRange> ranges;
@@ -147,7 +145,6 @@ struct EngineCounters {
     uint64_t framesRewritten = 0;  // host-return slots pointed at the stale-return stub
     uint64_t lastWorldStopNs = 0;  // the last such reclaim: waiting for the activations, walking, resetting
     uint64_t maxWorldStopNs = 0;
-    uint64_t dragoonCompiled = 0;  // regions compiled with Dragoon
 };
 
 class Runtime final : public Engine {
@@ -313,7 +310,6 @@ private:
     Region* ParkReviveOrStagedLocked(uint32_t pc, bool* exhausted) noexcept;
     void ClearStagedLocked() noexcept;
     void ClearParkedLocked() noexcept;
-    void DropParkedBaselineLocked() noexcept;
     void DropParkedByGqrLocked(uint8_t bit) noexcept;
     void DropParkedBySdaLocked(uint8_t bit) noexcept;
     // Kills the regions overlapping the guest range. Returns whether it killed `current` (kNil: none tracked) or,
@@ -340,7 +336,6 @@ private:
     ir::SdaAssumption SdaAssumptionLocked() const noexcept;
     bool SdaHoldsLocked(uint8_t mask, const uint32_t* values) const noexcept;
     void SdaDependLocked(Region& r, uint8_t mask) noexcept;
-    bool DirectDragoonActiveLocked() const noexcept;
     backend::RuntimeSymbols MakeRuntimeSymbols() const noexcept;
 
     // ---- ahead of time / disk cache (precompile.cpp)
@@ -352,8 +347,7 @@ private:
     // Reads and parses the disk records for pc (file I/O only: no guest memory, no engine lock needed).
     void ReadCandidates(uint32_t pc, std::vector<RegionRecord>& out) noexcept;
     // Under mutex_: the candidate whose words match guest memory now (null: none).
-    const RegionRecord* PickLocked(uint32_t pc, const std::vector<RegionRecord>& cands,
-                                   bool dragoonOnly = false) noexcept;
+    const RegionRecord* PickLocked(uint32_t pc, const std::vector<RegionRecord>& cands) noexcept;
     Region* LoadFromDiskLocked(uint32_t pc, bool* full) noexcept;
     // Builds the record of a region compiled at `code` (in `exec` with `stubs`, validity byte `validity`) from f and
     // the shape (words) discovered from the same bytes; false when it is not portable or the words differ from the
@@ -361,8 +355,7 @@ private:
     bool MakeRecord(const ir::Function& f, const frontend::RegionOptions& opt, uint64_t requestHash,
                     const backend::CompiledCode& code, ExecMemory& exec, const backend::StubOffsets& stubs,
                     uint32_t validity, frontend::RegionShape&& shape, RegionRecord& out,
-                    uint32_t (*linkSlot)(void*, uint32_t) noexcept = nullptr, void* linkSlotUser = nullptr,
-                    Tier tier = Tier::Baseline) noexcept;
+                    uint32_t (*linkSlot)(void*, uint32_t) noexcept = nullptr, void* linkSlotUser = nullptr) noexcept;
     void Persist(const RegionRecord& rec) noexcept;
     void StartWorkersLocked() noexcept;  // under poolMu_
     void WorkerLoop(Worker* w) noexcept;

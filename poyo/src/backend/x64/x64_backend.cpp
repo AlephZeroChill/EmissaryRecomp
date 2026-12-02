@@ -588,7 +588,7 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
     const uint32_t totalSize = e.Pos();
     const uint32_t hotSize = e.hotSize();
     const uint32_t coldSize = totalSize - hotSize;
-    const uint32_t hotOff = env.tier == Tier::Dragoon ? exec.AllocDragoon(hotSize, 16) : exec.AllocCode(hotSize, 16);
+    const uint32_t hotOff = exec.AllocCode(hotSize, 16);
     if (hotOff == ExecMemory::kNoSpace) {
         if (error) *error = "x64: code arena full";
         return false;

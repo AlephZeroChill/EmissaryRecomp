@@ -9,7 +9,6 @@ poyo_library(poyo_ir SOURCES
   eval.cpp
   ir_interp.cpp
   passes.cpp
-  dragoon.cpp
   pipeline.cpp
   regalloc.cpp
   gqr_specialize.cpp

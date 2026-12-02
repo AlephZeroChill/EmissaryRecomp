@@ -120,9 +120,9 @@ void Runtime::GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning, bo
         // Defensive: whenever running_ > 0, the running activation already synced all 8 GQRs before EnterCodeLocked.
         if (otherRunning) {
             gqr_.dynamic |= bit;
-        } else if (options_.dragoon) {
+        } else {
             // Drop boot-precompiled regions that read this GQR before it was known so executed ones recompile
-            // specialized into the Tier 2 hot zone.
+            // specialized.
             for (uint32_t id = 0; id < regions_.size(); ++id) {
                 const Region* r = regions_[id].get();
                 if (r && r->live && r->codeOffset != kNoCode && !r->original && (r->unspecGqrMask & bit))
@@ -170,23 +170,16 @@ void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning, bo
     const uint8_t bit = static_cast<uint8_t>(1u << k);
     if (gqr_.sdaDynamic & bit) return;
     const uint32_t selfCount = callerInCode ? 1u : 0u;
-    const bool wasDirectDragoon = DirectDragoonActiveLocked();
     if (!(gqr_.sdaKnown & bit)) {
         gqr_.sdaKnown |= bit;
         gqr_.sdaValue[k] = value;
         if (otherRunning) {
             gqr_.sdaDynamic |= bit;
-        } else if (options_.dragoon && value != 0) {
-            const bool nowDirectDragoon = DirectDragoonActiveLocked();
+        } else if (value != 0) {
             for (uint32_t id = 0; id < regions_.size(); ++id) {
                 const Region* r = regions_[id].get();
-                if (r && r->live && r->codeOffset != kNoCode && !r->original &&
-                    ((r->unspecSdaMask & bit) || (!wasDirectDragoon && nowDirectDragoon && r->tier != Tier::Dragoon)))
+                if (r && r->live && r->codeOffset != kNoCode && !r->original && (r->unspecSdaMask & bit))
                     KillLocked(id);
-            }
-            if (!wasDirectDragoon && nowDirectDragoon) {
-                ClearStagedLocked();
-                DropParkedBaselineLocked();
             }
         }
         SdaPublishLocked(k);
@@ -203,7 +196,7 @@ void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning, bo
     for (uint32_t id = 0; id < regions_.size(); ++id) {
         const Region* r = regions_[id].get();
         if (r && r->live && r->codeOffset != kNoCode &&
-            ((r->sdaMask & bit) || (options_.dragoon && value != 0 && !r->original && (r->unspecSdaMask & bit)))) {
+            ((r->sdaMask & bit) || (value != 0 && !r->original && (r->unspecSdaMask & bit)))) {
             KillLocked(id);
             ++gqr_.invalidations;
         }
@@ -214,14 +207,6 @@ void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning, bo
         gqr_.sdaDynamic |= bit;
     else
         gqr_.sdaValue[k] = value;
-    if (!wasDirectDragoon && DirectDragoonActiveLocked()) {
-        for (uint32_t id = 0; id < regions_.size(); ++id) {
-            const Region* r = regions_[id].get();
-            if (r && r->live && r->codeOffset != kNoCode && !r->original && r->tier != Tier::Dragoon) KillLocked(id);
-        }
-        ClearStagedLocked();
-        DropParkedBaselineLocked();
-    }
     SdaPublishLocked(k);
     if (!(gqr_.sdaDynamic & bit)) {
         AsymBarrierSlow();
@@ -308,12 +293,6 @@ bool Runtime::SdaHoldsLocked(uint8_t mask, const uint32_t* values) const noexcep
 void Runtime::SdaDependLocked(Region& r, uint8_t mask) noexcept {
     r.sdaMask = mask;
     if (mask && !r.gqrMask) ++gqr_.specialized;
-}
-
-bool Runtime::DirectDragoonActiveLocked() const noexcept {
-    if (!backend_ || !options_.dragoon) return false;
-    const ir::SdaAssumption sda = SdaAssumptionLocked();
-    return (sda.usable & 3u) == 3u && sda.value[0] != 0 && sda.value[1] != 0;
 }
 
 GqrStats Runtime::GqrStatsSnapshot() const noexcept {

@@ -298,7 +298,6 @@ TEST(mem_exec_alloc_overflow_guards) {
     auto exec = Make(1 << 20, 64 << 10);
     REQUIRE(exec);
     CHECK_EQ(exec->AllocCode(~uint64_t{0} - 15, 16), ExecMemory::kNoSpace);
-    CHECK_EQ(exec->AllocDragoon(~uint64_t{0} - 15, 16), ExecMemory::kNoSpace);
     CHECK_EQ(exec->AllocCold(~uint64_t{0} - 15, 16), ExecMemory::kNoSpace);
     CHECK_EQ(exec->AllocData(~uint64_t{0} - 15, 16), ExecMemory::kNoSpace);
     CHECK_EQ(exec->AllocCode(16, 0), ExecMemory::kNoSpace);

@@ -906,12 +906,11 @@ TEST(RuntimeGqr_SpecializePass) {
     }
 }
 
-TEST(Runtime_DragoonSdaAndInvalidation) {
-    // End-to-end Direct Dragoon with multi-level non-leaf inlining, SDA r2/r13 specialization, .sdata2 float
-    // constant folding, direct dispatch publication, and live invalidation when r2 or .sdata2 changes.
+TEST(Runtime_SdaSpecializationAndInvalidation) {
+    // End-to-end multi-level non-leaf inlining, SDA r2/r13 specialization, .sdata2 float constant folding,
+    // direct dispatch publication, and live invalidation when r2 or .sdata2 changes.
     poyo::EngineOptions opt;
     opt.jit = true;
-    opt.dragoon = true;
     auto m = Machine::Create(Mode::Native, opt);
     if (!m || !Native(*m)) return;
 
@@ -982,32 +981,30 @@ TEST(Runtime_DragoonSdaAndInvalidation) {
         return s;
     };
 
-    // First call compiles directly through Dragoon with SDA r2/r13 specialized and .sdata2 folded (1.0 + 2.5 + 2.5).
-    for (int i = 0; i < 8; ++i) CallAndCompare(*m, initState(kR2Base), kMain, "dragoon direct");
+    // First call compiles with SDA r2/r13 specialized and .sdata2 folded (1.0 + 2.5 + 2.5).
+    for (int i = 0; i < 8; ++i) CallAndCompare(*m, initState(kR2Base), kMain, "sda specialized");
     const poyo::CompileStats cs = m->engine->GetCompileStats();
-    CHECK(cs.dragoonCompiled >= 1u);
+    CHECK(cs.compiled >= 1u);
     CHECK(__atomic_load_n(m->engine->memory().DispatchEntry(kMain), __ATOMIC_ACQUIRE) != 0u);
 
-    // Patch the folded .sdata2 float constant to 10.0f (0x41200000): must invalidate Dragoon region immediately!
+    // Patch the folded .sdata2 float constant to 10.0f (0x41200000): must invalidate the region immediately!
     m->Write32(kSdata2Slot, 0x41200000u);
-    CallAndCompare(*m, initState(kR2Base), kMain, "dragoon after sdata2 patch");
+    CallAndCompare(*m, initState(kR2Base), kMain, "after sdata2 patch");
 
     // Mutate r2 from compiled code (kMutateR2 shifts r2 by +4, pointing -16(r2) to 0x80027FF4 = 4.0f).
     m->Write32(kSdata2Slot + 4u, 0x40800000u);  // 4.0f
     {
         State s = initState(kR2Base);
         CallAndCompare(*m, s, kMutateR2, "mutate r2");
-        CallAndCompare(*m, initState(kR2Base + 4u), kMain, "dragoon after r2 change");
+        CallAndCompare(*m, initState(kR2Base + 4u), kMain, "after r2 change");
     }
 }
 
-TEST(Runtime_ParkedRegionRevivalAndDirectDragoon) {
-    // Verifies default Direct Dragoon (dragoon=true), ParkedRegion revival on toggled
-    // guest code (no unbounded recompiles), and EliminateDeadCallStores caller invalidation when a callee prologue
-    // changes from overwriting r0 to reading r0.
+TEST(Runtime_ParkedRegionRevivalAndDeadCallStores) {
+    // Verifies ParkedRegion revival on toggled guest code (no unbounded recompiles) and EliminateDeadCallStores
+    // caller invalidation when a callee prologue changes from overwriting r0 to reading r0.
     poyo::EngineOptions opt;
     opt.jit = true;
-    opt.dragoon = true;
     auto m = Machine::Create(Mode::Native, opt);
     if (!m || !Native(*m)) return;
 

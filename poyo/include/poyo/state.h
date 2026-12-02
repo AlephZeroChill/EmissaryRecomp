@@ -137,10 +137,4 @@ constexpr void SetXer(State& s, uint32_t xer) noexcept {
     s.xerByteCount = static_cast<uint8_t>(xer & 0x7Fu);
 }
 
-// Compilation tier for a native region.
-enum class Tier : uint8_t {
-    Baseline = 0,  // Tier 1: fast O(N) baseline compiler
-    Dragoon = 1,   // Tier 2: Dragoon optimizing compiler (SDA/GQR specialization, interprocedural DSE, hugepage zone)
-};
-
 }  // namespace poyo

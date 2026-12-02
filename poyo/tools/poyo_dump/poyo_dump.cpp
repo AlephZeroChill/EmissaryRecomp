@@ -125,8 +125,7 @@ struct Pipeline {
         return true;
     }
 
-    bool Compile(const Bus& bus, uint32_t pc, bool print, uint32_t* guestInsns, uint32_t* hostBytes,
-                 Tier tier = Tier::Baseline) {
+    bool Compile(const Bus& bus, uint32_t pc, bool print, uint32_t* guestInsns, uint32_t* hostBytes) {
         ir::Function f;
         frontend::RegionOptions opt;
         std::string err;
@@ -150,7 +149,7 @@ struct Pipeline {
         pctx.gqr = kGqr;
         pctx.readWord = readWord;
         pctx.readUser = const_cast<Bus*>(&bus);
-        ir::RunPipeline(f, tier, pctx);
+        ir::RunPipeline(f, pctx);
         g_times.ns[1] += NsSince(t);
         if (print) std::printf("==== IR (passes)\n%s\n", ir::Print(f).c_str());
         ir::Allocation a;
@@ -227,14 +226,8 @@ int main(int argc, char** argv) {
     const Bus bus = mem->MakeBus();
     Pipeline p;
     if (!p.Init()) return 1;
-    Tier tier = Tier::Baseline;
-    for (int i = 2; i < argc; ++i)
-        if (std::strcmp(argv[i], "--dragoon") == 0 || std::strcmp(argv[i], "--tier2") == 0) tier = Tier::Dragoon;
     if (std::strcmp(argv[2], "--stats") == 0) {
-        const bool arg3Flag =
-            argc > 3 && (std::strcmp(argv[3], "--dragoon") == 0 || std::strcmp(argv[3], "--tier2") == 0);
-        const uint32_t limit = (argc > 3 && !arg3Flag) ? static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 0))
-                                                       : 1000000;
+        const uint32_t limit = argc > 3 ? static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 0)) : 1000000;
         std::vector<uint32_t> entries;
         for (auto [addr, size] : text)
             for (uint32_t a = addr; a < addr + size; a += 4) {
@@ -250,7 +243,7 @@ int main(int argc, char** argv) {
         for (uint32_t pc : entries) {
             if (n >= limit) break;
             uint32_t gi = 0, hb = 0;
-            if (p.Compile(bus, pc, false, &gi, &hb, tier)) g += gi, h += hb, ++n;
+            if (p.Compile(bus, pc, false, &gi, &hb)) g += gi, h += hb, ++n;
         }
         std::printf("%" PRIu64 " regions, %" PRIu64 " guest instructions, %" PRIu64 " host bytes (%.2f bytes/insn)\n",
                     n, g, h, g ? double(h) / double(g) : 0.0);
@@ -285,5 +278,5 @@ int main(int argc, char** argv) {
         return 0;
     }
     uint32_t gi = 0, hb = 0;
-    return p.Compile(bus, static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 16)), true, &gi, &hb, tier) ? 0 : 1;
+    return p.Compile(bus, static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 16)), true, &gi, &hb) ? 0 : 1;
 }

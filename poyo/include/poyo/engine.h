@@ -90,11 +90,6 @@ struct EngineOptions {
     // Guest address of a write-gather pipe in the MMIO window (StoreHandler), e.g. 0xCC008000 for the GX FIFO; 0: none
     // (every MMIO store reaches the handler on its own). Create fails for an address outside the window.
     uint32_t gatherPipeAddress = 0;
-    // Dragoon (Tier 2 optimizing compiler): applies SDA (r2/r13) specialization, interprocedural dead-on-call StoreReg
-    // elimination, software byte-swap folding, loop-aware block layout, and contiguous hugepage zone placement.
-    // On-demand regions compile directly through Dragoon once SDA (r2/r13) initializes, and boot-precompiled SDA
-    // regions upgrade once when r2/r13 initialize.
-    bool dragoon = true;
 };
 
 // Counters of the code cache, ahead-of-time compilation and the disk cache.
@@ -108,8 +103,6 @@ struct CompileStats {
     uint64_t diskEntries = 0;        // records the disk cache index knows (this and other processes)
     uint64_t unportable = 0;         // compiled regions that cannot be stored (they still run)
     uint64_t precompileSkipped = 0;  // Precompile pcs that already had code (or a hook) or changed meanwhile
-    uint64_t dragoonCompiled = 0;    // regions compiled with Dragoon
-    uint64_t dragoonCodeBytes = 0;   // bytes currently occupied in the Dragoon hot zone
 };
 
 class Engine {

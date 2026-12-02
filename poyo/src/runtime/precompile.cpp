@@ -30,6 +30,7 @@
 #include "runtime/portable.h"
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 #include <cinttypes>
 #include <cstddef>
@@ -38,7 +39,7 @@
 namespace poyo::rt {
 namespace {
 
-constexpr uint32_t kCacheFormat = 6;
+constexpr uint32_t kCacheFormat = 8;
 // Each worker compiles one region at a time into a small reusable scratch arena and passes the engine arena's full
 // capacity through RegionEnv::targetArenaCapacity (so AArch64 picks identical branch forms without allocating 256 MiB
 // per worker). The scratch arena is reset before every compile, so only the stubs plus one region's pages are touched.
@@ -105,7 +106,7 @@ const char* HostTag() noexcept {
 
 // Everything compiled code depends on besides the guest words it was compiled from.
 uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& exec, const io::ModuleIdentity& module,
-                          uint32_t gatherPipe, bool dragoon) noexcept {
+                          uint32_t gatherPipe) noexcept {
     Hasher h(0x504F594F43414348ull);  // "POYOCACH"
     h.Add32(kCacheFormat);
     for (const char* t = HostTag(); *t; ++t) h.Add32(static_cast<uint8_t>(*t));
@@ -152,8 +153,6 @@ uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& e
     h.Add32(mask);
     // The write-gather pipe: stores to its constant address compile to inline appends (backend.h RegionEnv).
     h.Add32(gatherPipe & layout::kWindowMask);
-    // Dragoon tiering enabled (Direct) vs Baseline-only.
-    h.Add32(dragoon ? 1u : 0u);
     return h.Finish();
 }
 
@@ -165,7 +164,7 @@ uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& e
 void Runtime::OpenDiskCache() noexcept {
     const io::ModuleIdentity module = io::CurrentModuleIdentity();
     if (!module.ok) return;  // no way to tell engine builds apart: no cache
-    const uint64_t fp = CacheFingerprint(stubs_, *exec_, module, pipe_, options_.dragoon);
+    const uint64_t fp = CacheFingerprint(stubs_, *exec_, module, pipe_);
     char dir[64];
     std::snprintf(dir, sizeof dir, "%s-%016" PRIx64, HostTag(), fp);
     disk_ = DiskCache::Open(options_.diskCacheDir, dir, fp, nullptr);
@@ -191,12 +190,11 @@ void Runtime::ReadCandidates(uint32_t pc, std::vector<RegionRecord>& out) noexce
     }
 }
 
-const RegionRecord* Runtime::PickLocked(uint32_t pc, const std::vector<RegionRecord>& cands,
-                                        bool dragoonOnly) noexcept {
+const RegionRecord* Runtime::PickLocked(uint32_t pc, const std::vector<RegionRecord>& cands) noexcept {
     if (cands.empty()) return nullptr;
     uint64_t want = 0;
     bool filter = false;
-    if (!dragoonOnly && cands.size() > 1) {
+    if (cands.size() > 1) {
         // Several versions of the code at this pc: try those whose hash matches memory under the default options
         // first (a cheap discovery instead of a word comparison per candidate).
         frontend::RegionShape shape;
@@ -207,27 +205,31 @@ const RegionRecord* Runtime::PickLocked(uint32_t pc, const std::vector<RegionRec
     }
     uint64_t rejected = 0;
     const RegionRecord* found = nullptr;
-    // Prefer Dragoon records over Baseline records when both match current memory & GQR/SDA assumptions.
-    const int maxPass = dragoonOnly ? 1 : 2;
-    for (int dPass = 0; dPass < maxPass && !found; ++dPass) {
-        const Tier wantTier = (dPass == 0) ? Tier::Dragoon : Tier::Baseline;
-        for (int pass = filter ? 0 : 1; pass < 2 && !found; ++pass) {
-            for (const RegionRecord& r : cands) {
-                if (r.tier != wantTier) continue;
-                if (filter) {
-                    const uint64_t expected =
-                        wantTier == Tier::Dragoon
-                            ? DragoonRequestHash(r.gqrMask ? GqrRequestHash(want, r.gqrMask, r.gqrAssumed) : want,
-                                                 r.sdaMask, r.sdaAssumed)
-                            : want;
-                    if ((pass == 0) != (r.requestHash == expected)) continue;
-                }
-                if (!GqrHoldsLocked(r.gqrMask, r.gqrAssumed)) continue;  // compiled under other GQR values (gqr.h)
-                if (!SdaHoldsLocked(r.sdaMask, r.sdaAssumed)) continue;  // compiled under other r2/r13 values
-                if (RecordMatches(bus_, r)) {
-                    found = &r;
-                    break;
-                }
+    int bestSpec = -1;
+    const uint8_t knownGqr = static_cast<uint8_t>(gqr_.known & ~gqr_.dynamic);
+    const uint8_t knownSda = static_cast<uint8_t>(gqr_.sdaKnown & ~gqr_.sdaDynamic);
+    const uint8_t nonZeroSda = static_cast<uint8_t>((gqr_.sdaValue[0] != 0 ? 1u : 0u) |
+                                                    (gqr_.sdaValue[1] != 0 ? 2u : 0u));
+    // Prefer candidates with more specialized SDA/GQR assumptions when multiple valid records exist for `pc`.
+    for (int pass = filter ? 0 : 1; pass < 2 && !found; ++pass) {
+        for (const RegionRecord& r : cands) {
+            if (filter) {
+                uint64_t expected = r.gqrMask ? GqrRequestHash(want, r.gqrMask, r.gqrAssumed) : want;
+                if (r.sdaMask) expected = SdaRequestHash(expected, r.sdaMask, r.sdaAssumed);
+                if ((pass == 0) != (r.requestHash == expected)) continue;
+            }
+            if (!GqrHoldsLocked(r.gqrMask, r.gqrAssumed)) continue;  // compiled under other GQR values (gqr.h)
+            if (!SdaHoldsLocked(r.sdaMask, r.sdaAssumed)) continue;  // compiled under other r2/r13 values
+            // Skip records compiled before GQR or r2/r13 initialized if those registers are now known and specializable.
+            if ((r.unspecGqrMask & knownGqr) != 0) continue;
+            if ((r.unspecSdaMask & knownSda & nonZeroSda) != 0) continue;
+            const int spec = std::popcount(r.sdaMask) * 16 + std::popcount(r.gqrMask);
+            if (spec <= bestSpec) continue;
+            if (RecordMatches(bus_, r)) {
+                found = &r;
+                bestSpec = spec;
+                if (cands.size() == 1) break;
+            } else {
                 ++rejected;
             }
         }
@@ -263,7 +265,6 @@ Region* Runtime::InstallLocked(const RegionRecord& rec, bool* full) noexcept {
     at.validity = validity;
     at.linkSlot = &LinkSlotCallback;
     at.linkSlotUser = this;
-    at.tier = rec.tier;
     uint32_t offset = 0;
     uint32_t coldOffset = 0;
     if (!Place(rec.native, at, &offset, full, nullptr, &coldOffset)) return nullptr;
@@ -273,18 +274,14 @@ Region* Runtime::InstallLocked(const RegionRecord& rec, bool* full) noexcept {
     r.canon = canon;
     r.codeOffset = offset;
     r.validity = validity;
-    r.tier = rec.tier;
     r.unspecGqrMask = rec.unspecGqrMask;
     r.unspecSdaMask = rec.unspecSdaMask;
     GqrDependLocked(r, rec.gqrMask);
     SdaDependLocked(r, rec.sdaMask);
     RegisterLocked(id, rec.code);
-    if (rec.tier == Tier::Dragoon) ++counters_.dragoonCompiled;
-    PerfMapAdd(exec_->Executable(offset), rec.native.bytes.size(),
-               rec.tier == Tier::Dragoon ? "poyo_dragoon" : "poyo", rec.entryPc);
+    PerfMapAdd(exec_->Executable(offset), rec.native.bytes.size(), "poyo", rec.entryPc);
     if (!rec.native.coldBytes.empty())
-        PerfMapAdd(exec_->Executable(coldOffset), rec.native.coldBytes.size(),
-                   rec.tier == Tier::Dragoon ? "poyo_dragoon_cold" : "poyo_cold", rec.entryPc);
+        PerfMapAdd(exec_->Executable(coldOffset), rec.native.coldBytes.size(), "poyo_cold", rec.entryPc);
     return &r;
 }
 
@@ -293,7 +290,7 @@ Region* Runtime::LoadFromDiskLocked(uint32_t pc, bool* full) noexcept {
     if (!disk_->HasPc(pc)) return nullptr;
     std::vector<RegionRecord> cands;
     ReadCandidates(pc, cands);
-    const RegionRecord* rec = PickLocked(pc, cands, /*dragoonOnly=*/DirectDragoonActiveLocked());
+    const RegionRecord* rec = PickLocked(pc, cands);
     if (!rec) return nullptr;
     Region* r = InstallLocked(*rec, full);
     if (r) {
@@ -306,7 +303,7 @@ Region* Runtime::LoadFromDiskLocked(uint32_t pc, bool* full) noexcept {
 bool Runtime::MakeRecord(const ir::Function& f, const frontend::RegionOptions& opt, uint64_t requestHash,
                          const backend::CompiledCode& code, ExecMemory& exec, const backend::StubOffsets& stubs,
                          uint32_t validity, frontend::RegionShape&& shape, RegionRecord& out,
-                         uint32_t (*linkSlot)(void*, uint32_t) noexcept, void* linkSlotUser, Tier tier) noexcept {
+                         uint32_t (*linkSlot)(void*, uint32_t) noexcept, void* linkSlotUser) noexcept {
     if (shape.contentHash != f.contentHash || !SameRanges(shape.code, f.code) || shape.code.empty()) return false;
     for (const ir::CodeRange& c : shape.code)
         if (c.end <= c.start) return false;  // wraps the address space
@@ -316,16 +313,14 @@ bool Runtime::MakeRecord(const ir::Function& f, const frontend::RegionOptions& o
     at.validity = validity;
     at.linkSlot = linkSlot;
     at.linkSlotUser = linkSlotUser;
-    at.tier = tier;
     if (!MakePortable(code, at, out.native)) return false;
     out.entryPc = f.entryPc;
     out.gqrMask = f.gqrMask;
     for (uint32_t n = 0; n < 8; ++n) out.gqrAssumed[n] = (f.gqrMask >> n) & 1u ? f.gqrAssumed[n] : 0u;
     out.sdaMask = f.sdaMask;
     for (uint32_t k = 0; k < 2; ++k) out.sdaAssumed[k] = (f.sdaMask >> k) & 1u ? f.sdaAssumed[k] : 0u;
-    out.tier = tier;
     uint64_t req = f.gqrMask ? GqrRequestHash(requestHash, f.gqrMask, f.gqrAssumed) : requestHash;
-    if (tier == Tier::Dragoon) req = DragoonRequestHash(req, out.sdaMask, out.sdaAssumed);
+    if (out.sdaMask) req = SdaRequestHash(req, out.sdaMask, out.sdaAssumed);
     out.requestHash = req;
     out.contentHash = f.contentHash;
     out.options = opt;
@@ -356,8 +351,6 @@ CompileStats Runtime::GetCompileStats() const noexcept {
         s.diskLoaded = counters_.diskLoaded;
         s.unportable = counters_.unportable;
         s.precompileSkipped = counters_.precompileSkipped;
-        s.dragoonCompiled = counters_.dragoonCompiled;
-        if (exec_) s.dragoonCodeBytes = exec_->dragoonUsed();
     }
     {
         std::lock_guard<std::mutex> lock(statsMu_);
@@ -493,7 +486,7 @@ bool Runtime::SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, fr
     // Capture 16-word prefixes of direct branch/call targets outside [from, to) so EliminateDeadCallStores works
     // identically in worker compiles as in on-demand compiles.
     snap.callees.clear();
-    if (options_.dragoon) {
+    {
         std::vector<uint32_t> targets;
         size_t wi = 0;
         for (const ir::CodeRange& cr : shape.code) {
@@ -553,14 +546,12 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         Snapshot snap;
         ir::GqrAssumption assume;
         ir::SdaAssumption sdaAssume;
-        Tier tier = Tier::Baseline;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             bool present = false;
             if (!SnapshotLocked(pc, opt, shape, snap, &present)) return present ? 0 : -1;
             assume = GqrAssumptionLocked();  // InstallLocked rejects the record if these no longer hold
             sdaAssume = SdaAssumptionLocked();
-            tier = DirectDragoonActiveLocked() ? Tier::Dragoon : Tier::Baseline;
         }
         ir::Function f;
         if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(opt, shape), snap.hooks), f, &error)) return -1;
@@ -576,11 +567,10 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         pctx.readUser = &snap;
         pctx.isHooked = snap.hooks.empty() ? nullptr : &InSortedHooks;
         pctx.hookUser = snap.hooks.empty() ? nullptr : &snap.hooks;
-        const ir::PipelineResult pres = ir::RunPipeline(f, tier, pctx);
+        const ir::PipelineResult pres = ir::RunPipeline(f, pctx);
 #if !defined(NDEBUG)
         if (!ir::Verify(f, &error))
-            Fatal("Poyo: %s worker region at %08X does not verify: %s",
-                  tier == Tier::Dragoon ? "Dragoon" : "Baseline", pc, error.c_str());
+            Fatal("Poyo: optimized worker region at %08X does not verify: %s", pc, error.c_str());
 #endif
         ir::Allocation alloc;
         if (!ir::Allocate(f, target, alloc, &error)) {
@@ -603,7 +593,6 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         env.validityData = validity;
         env.gatherPipe = pipe_;  // as the engine's own compiles (records stay identical)
         env.targetArenaCapacity = exec_->codeCapacity();  // same branch forms as the engine's arena
-        env.tier = tier;
         env.linkSlot = scratchSlotFn;
         env.linkSlotUser = &scratchLinkSlot;
         backend::CompiledCode code;
@@ -623,7 +612,7 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
             }
         }
         if (!MakeRecord(f, opt, requestHash, code, *w.exec, w.stubs, validity, std::move(shape), out, scratchSlotFn,
-                        &scratchLinkSlot, tier)) {
+                        &scratchLinkSlot)) {
             std::lock_guard<std::mutex> lock(statsMu_);
             ++unportableWorker_;
             return -1;
@@ -725,57 +714,31 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
             compiled = true;
         }
         if (attempt == 0 && cands.empty()) continue;
-        bool installed = false, present = false, shouldPersist = false;
+        bool installed = false, present = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const bool wantDragoon = DirectDragoonActiveLocked();
             present = pcMap_.Find(canon) != FlatMap::kNone || stagedMap_.Find(canon) != FlatMap::kNone ||
                       FindHookLocked(canon);
-            const RegionRecord* rec =
-                present ? nullptr
-                        : attempt == 0 ? PickLocked(pc, cands, wantDragoon)
-                                       : (wantDragoon && compiledRec.tier != Tier::Dragoon ? nullptr : &compiledRec);
-            shouldPersist = compiled && (!wantDragoon || compiledRec.tier == Tier::Dragoon);
+            const RegionRecord* rec = present ? nullptr : attempt == 0 ? PickLocked(pc, cands) : &compiledRec;
             if (rec) {
-                if (options_.dragoon) {
-                    // Stage in RAM until first execution so only executed regions enter the executable arena, packed
-                    // contiguously in execution order without cold Precompile scatter.
-                    if (RecordMatches(bus_, *rec) && GqrHoldsLocked(rec->gqrMask, rec->gqrAssumed) &&
-                        SdaHoldsLocked(rec->sdaMask, rec->sdaAssumed) && !HookInRangesLocked(rec->code)) {
-                        const uint32_t sidx = static_cast<uint32_t>(staged_.size());
-                        staged_.push_back(std::make_unique<RegionRecord>(*rec));
-                        stagedMap_.Set(canon, sidx);
-                        installed = true;
-                        ++counters_.nativeRegions;
-                        if (attempt == 0)
-                            ++counters_.diskLoaded;
-                        else
-                            ++counters_.precompiled;
-                    }
-                } else {
-                    bool full = false;
-                    Region* r = InstallLocked(*rec, &full);
-                    if (!r && full && active_.load(std::memory_order_seq_cst) == 0) {
-                        ReclaimLocked();  // no compiled frame anywhere: make room now
-                        r = InstallLocked(*rec, &full);
-                    }
-                    if (!r && full) {
-                        arenaFull_ = true;  // the next guest dispatch reclaims at a safe point
-                        reclaimPending_ = true;
-                    }
-                    if (r) {
-                        installed = true;
-                        ++counters_.nativeRegions;
-                        if (attempt == 0)
-                            ++counters_.diskLoaded;
-                        else
-                            ++counters_.precompiled;
-                    }
+                // Stage in RAM until first execution so only executed regions enter the executable arena, packed
+                // contiguously in execution order without cold Precompile scatter.
+                if (RecordMatches(bus_, *rec) && GqrHoldsLocked(rec->gqrMask, rec->gqrAssumed) &&
+                    SdaHoldsLocked(rec->sdaMask, rec->sdaAssumed) && !HookInRangesLocked(rec->code)) {
+                    const uint32_t sidx = static_cast<uint32_t>(staged_.size());
+                    staged_.push_back(std::make_unique<RegionRecord>(*rec));
+                    stagedMap_.Set(canon, sidx);
+                    installed = true;
+                    ++counters_.nativeRegions;
+                    if (attempt == 0)
+                        ++counters_.diskLoaded;
+                    else
+                        ++counters_.precompiled;
                 }
             }
             if (!installed && (present || attempt == 1)) ++counters_.precompileSkipped;
         }
-        if (shouldPersist) Persist(compiledRec);
+        if (compiled) Persist(compiledRec);
         if (installed || present) return;
     }
 }

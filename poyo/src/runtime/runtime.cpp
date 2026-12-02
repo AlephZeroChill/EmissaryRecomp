@@ -230,7 +230,6 @@ Region* Runtime::BuildIrLocked(uint32_t pc, bool original) noexcept {
 
 Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original) noexcept {
     *exhausted = false;
-    const Tier tier = (!original && DirectDragoonActiveLocked()) ? Tier::Dragoon : Tier::Baseline;
     frontend::RegionOptions opt = CompileOptionsLocked();
     const ir::TargetRegs& target = backend_->Target();
     std::string error;
@@ -258,11 +257,10 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         pctx.readUser = &bus_;
         pctx.isHooked = opt.isHooked;
         pctx.hookUser = opt.hookUser;
-        const ir::PipelineResult pres = ir::RunPipeline(f, tier, pctx);
+        const ir::PipelineResult pres = ir::RunPipeline(f, pctx);
 #if !defined(NDEBUG)
         if (!ir::Verify(f, &error))
-            Fatal("Poyo: %s region at %08X does not verify: %s",
-                  tier == Tier::Dragoon ? "Dragoon" : "Baseline", pc, error.c_str());
+            Fatal("Poyo: optimized region at %08X does not verify: %s", pc, error.c_str());
 #endif
         ir::Allocation alloc;
         if (!ir::Allocate(f, target, alloc, &error)) {
@@ -282,19 +280,15 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         env.validityData = validity;
         env.gatherPipe = pipe_;
         env.isOriginal = original;
-        env.tier = tier;
         env.linkSlot = &LinkSlotCallback;
         env.linkSlotUser = this;
         backend::CompiledCode code;
-        const bool emptyArena =
-            exec_->codeUsed() <= stubs_.end && exec_->dragoonUsed() == 0 && exec_->coldUsed() == 0;
+        const bool emptyArena = exec_->codeUsed() <= stubs_.end && exec_->coldUsed() == 0;
         if (!backend_->Compile(f, alloc, env, code, &error)) {
             // Out of arena, or a construct the backend cannot emit at this size. A full arena is told apart by the
             // room left: less than a generous estimate of this region's code. A region that does not fit an empty
             // arena is too big, not a reason to flush (that would loop): it shrinks like a refused one.
-            const uint64_t hotRoom = env.tier == Tier::Dragoon && exec_->dragoonCapacity() > 0
-                                         ? (exec_->dragoonCapacity() - exec_->dragoonUsed())
-                                         : (exec_->hotCapacity() - exec_->codeUsed());
+            const uint64_t hotRoom = exec_->hotCapacity() - exec_->codeUsed();
             const uint64_t coldRoom = exec_->coldCapacity() - exec_->coldUsed();
             const uint64_t dataRoom = exec_->dataCapacity() - exec_->dataUsed();
             const uint64_t need = std::max<uint64_t>(16u << 10, uint64_t{64} * f.insts.size());
@@ -314,19 +308,14 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         r.codeOffset = code.offset;
         r.validity = validity;
         r.original = original;
-        r.tier = tier;
         r.unspecGqrMask = static_cast<uint8_t>(pres.rawGqrMask & ~f.gqrMask);
         r.unspecSdaMask = static_cast<uint8_t>(pres.rawSdaMask & ~f.sdaMask);
         GqrDependLocked(r, f.gqrMask);
         SdaDependLocked(r, f.sdaMask);
         RegisterLocked(id, f.code);
         ++counters_.nativeRegions;
-        if (tier == Tier::Dragoon) ++counters_.dragoonCompiled;
-        PerfMapAdd(exec_->Executable(code.offset), code.size,
-                   original ? "poyo_orig" : (tier == Tier::Dragoon ? "poyo_dragoon" : "poyo"), pc);
-        if (code.coldSize > 0)
-            PerfMapAdd(exec_->Executable(code.coldOffset), code.coldSize,
-                       tier == Tier::Dragoon ? "poyo_dragoon_cold" : "poyo_cold", pc);
+        PerfMapAdd(exec_->Executable(code.offset), code.size, original ? "poyo_orig" : "poyo", pc);
+        if (code.coldSize > 0) PerfMapAdd(exec_->Executable(code.coldOffset), code.coldSize, "poyo_cold", pc);
         if (disk_ && !original) {  // a RunOriginal region's shape depends on its entry being hooked: not stored
             RegionRecord rec;
             frontend::RegionShape shape;
@@ -345,9 +334,11 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
                 for (uint32_t a = cr.start; a != cr.end; a += 4) shape.words.push_back(BusRead32(bus_, a));
             }
             if (rangesOk && MakeRecord(f, opt, requestHash, code, *exec_, stubs_, validity, std::move(shape), rec,
-                                       &LinkSlotCallback, this, tier))
+                                       &LinkSlotCallback, this)) {
+                rec.unspecGqrMask = r.unspecGqrMask;
+                rec.unspecSdaMask = r.unspecSdaMask;
                 Persist(rec);
-            else
+            } else
                 ++counters_.unportable;
         }
         return &r;
@@ -461,16 +452,13 @@ void Runtime::ParkLocked(Region& r) noexcept {
     auto& entries = parkedBuckets_[idx].entries;
     for (ParkedRegion& e : entries) {
         if (e.codeHash == r.codeHash && e.codeHash2 == r.codeHash2 && e.entryPc == r.entryPc) {
-            if (r.tier == Tier::Dragoon || e.tier != Tier::Dragoon) {
-                e.codeOffset = r.codeOffset;
-                e.validity = r.validity;
-                e.gqrMask = r.gqrMask;
-                e.sdaMask = r.sdaMask;
-                e.unspecGqrMask = r.unspecGqrMask;
-                e.unspecSdaMask = r.unspecSdaMask;
-                e.tier = r.tier;
-                e.ranges = std::move(r.ranges);
-            }
+            e.codeOffset = r.codeOffset;
+            e.validity = r.validity;
+            e.gqrMask = r.gqrMask;
+            e.sdaMask = r.sdaMask;
+            e.unspecGqrMask = r.unspecGqrMask;
+            e.unspecSdaMask = r.unspecSdaMask;
+            e.ranges = std::move(r.ranges);
             return;
         }
     }
@@ -484,7 +472,6 @@ void Runtime::ParkLocked(Region& r) noexcept {
     p.sdaMask = r.sdaMask;
     p.unspecGqrMask = r.unspecGqrMask;
     p.unspecSdaMask = r.unspecSdaMask;
-    p.tier = r.tier;
     p.codeHash = r.codeHash;
     p.codeHash2 = r.codeHash2;
     p.ranges = std::move(r.ranges);
@@ -498,7 +485,6 @@ Region* Runtime::ReviveLocked(uint32_t pc) noexcept {
     if (idx == FlatMap::kNone) return nullptr;
     auto& entries = parkedBuckets_[idx].entries;
     const uint8_t* base = memory_->base();
-    const bool directDragoon = DirectDragoonActiveLocked();
     const uint8_t knownGqr = static_cast<uint8_t>(gqr_.known & ~gqr_.dynamic);
     const uint8_t knownSda = static_cast<uint8_t>(gqr_.sdaKnown & ~gqr_.sdaDynamic);
     const uint8_t nonZeroSda = static_cast<uint8_t>((gqr_.sdaValue[0] != 0 ? 1u : 0u) |
@@ -507,16 +493,14 @@ Region* Runtime::ReviveLocked(uint32_t pc) noexcept {
     for (size_t i = 0; i < entries.size(); ++i) {
         const ParkedRegion& p = entries[i];
         if (p.entryPc != pc) continue;
-        if (directDragoon) {
-            if (p.tier != Tier::Dragoon) continue;
-            if (p.unspecGqrMask & knownGqr) continue;
-            if (p.unspecSdaMask & knownSda & nonZeroSda) continue;
-        }
+        if (p.unspecGqrMask & knownGqr) continue;
+        if (p.unspecSdaMask & knownSda & nonZeroSda) continue;
         if (HashCodeRanges(base, p.ranges) != p.codeHash ||
             HashCodeRanges(base, p.ranges, kCodeHashSeed2) != p.codeHash2)
             continue;
         if (HookInRangesLocked(p.ranges)) continue;
-        if (best == entries.size() || (p.tier == Tier::Dragoon && entries[best].tier != Tier::Dragoon)) best = i;
+        best = i;
+        break;
     }
     if (best == entries.size()) return nullptr;
     ParkedRegion p = std::move(entries[best]);
@@ -528,7 +512,6 @@ Region* Runtime::ReviveLocked(uint32_t pc) noexcept {
     r.canon = p.canon;
     r.codeOffset = p.codeOffset;
     r.validity = p.validity;
-    r.tier = p.tier;
     r.gqrMask = p.gqrMask;
     r.sdaMask = p.sdaMask;
     r.unspecGqrMask = p.unspecGqrMask;
@@ -551,32 +534,20 @@ Region* Runtime::ParkReviveOrStagedLocked(uint32_t pc, bool* exhausted) noexcept
     stagedMap_.Erase(canon);
     std::unique_ptr<RegionRecord> rec = std::move(staged_[idx]);
     if (!rec || rec->entryPc != pc) return nullptr;
-    // If this record was precompiled before r2/r13 or GQR0..7 initialized (Baseline or unspecialized reads),
-    // discard it so CompileNativeLocked compiles a fresh specialized Dragoon region in place.
-    if (DirectDragoonActiveLocked()) {
-        if (rec->tier != Tier::Dragoon) return nullptr;
-        const uint8_t knownGqr = static_cast<uint8_t>(gqr_.known & ~gqr_.dynamic);
-        if (rec->unspecGqrMask & knownGqr) return nullptr;
-        const uint8_t knownSda = static_cast<uint8_t>(gqr_.sdaKnown & ~gqr_.sdaDynamic);
-        const uint8_t nonZeroSda = static_cast<uint8_t>((gqr_.sdaValue[0] != 0 ? 1u : 0u) |
-                                                        (gqr_.sdaValue[1] != 0 ? 2u : 0u));
-        if (rec->unspecSdaMask & knownSda & nonZeroSda) return nullptr;
-    }
+    // If this record was precompiled before GQR0..7 or r2/r13 initialized and had unspecialized reads of them,
+    // discard it so CompileNativeLocked compiles a fresh specialized region in place.
+    const uint8_t knownGqr = static_cast<uint8_t>(gqr_.known & ~gqr_.dynamic);
+    if (rec->unspecGqrMask & knownGqr) return nullptr;
+    const uint8_t knownSda = static_cast<uint8_t>(gqr_.sdaKnown & ~gqr_.sdaDynamic);
+    const uint8_t nonZeroSda = static_cast<uint8_t>((gqr_.sdaValue[0] != 0 ? 1u : 0u) |
+                                                    (gqr_.sdaValue[1] != 0 ? 2u : 0u));
+    if (rec->unspecSdaMask & knownSda & nonZeroSda) return nullptr;
     return InstallLocked(*rec, exhausted);
 }
 
 void Runtime::ClearParkedLocked() noexcept {
     parkedMap_.Clear();
     parkedBuckets_.clear();
-}
-
-void Runtime::DropParkedBaselineLocked() noexcept {
-    for (auto& b : parkedBuckets_) {
-        b.entries.erase(
-            std::remove_if(b.entries.begin(), b.entries.end(),
-                           [](const ParkedRegion& p) { return p.tier != Tier::Dragoon; }),
-            b.entries.end());
-    }
 }
 
 void Runtime::DropParkedByGqrLocked(uint8_t bit) noexcept {

@@ -54,26 +54,21 @@ public:
     ExecMemory& operator=(const ExecMemory&) = delete;
 
     // ---- Code arena (single writer: the compiling thread owns allocation and writing).
-    // Three bump pointers inside one RX/RW arena:
-    //   [0, dragoonBase_)          Baseline hot code (stubs at offset 0, then Tier 1 regions)
-    //   [dragoonBase_, coldBase_)  Dragoon hot code (2 MiB-aligned, MADV_HUGEPAGE on Linux: packed Tier 2 regions)
-    //   [coldBase_, codeSize_)     cold stubs for both Baseline and Dragoon
-    // Small arenas (< 16 MiB, unit tests / worker scratch) set dragoonBase_ == coldBase_ so AllocDragoon falls back to
-    // AllocCode; very small arenas (< 4 granules) set coldBase_ == codeSize_ so AllocCold falls back to AllocCode too.
+    // Two bump pointers inside one RX/RW arena:
+    //   [0, coldBase_)          hot code (stubs at offset 0, then regions; MADV_HUGEPAGE on Linux when >= 16 MiB)
+    //   [coldBase_, codeSize_)  cold stubs / slow paths
+    // Very small arenas (< 4 granules) set coldBase_ == codeSize_ so AllocCold falls back to AllocCode.
     uint32_t AllocCode(uint64_t size, uint64_t align = 16) noexcept;
-    uint32_t AllocDragoon(uint64_t size, uint64_t align = 16) noexcept;
     uint32_t AllocCold(uint64_t size, uint64_t align = 16) noexcept;
     uint8_t* Writable(uint32_t offset) const noexcept { return rw_ + offset; }
     const uint8_t* Executable(uint32_t offset) const noexcept { return rx_ + offset; }
     void BeginWrite() noexcept;
     void Publish(uint32_t offset, uint64_t size) noexcept;
-    // Drops every byte from `keep` on (keep = the stub's and other permanent thunks' end, or 0) and resets Dragoon & cold.
+    // Drops every byte from `keep` on (keep = the stub's and other permanent thunks' end, or 0) and resets cold.
     void Reset(uint32_t keep = 0) noexcept;
-    uint32_t codeUsed() const noexcept { return baseline_.used; }
-    uint32_t dragoonUsed() const noexcept { return dragoon_.used - static_cast<uint32_t>(dragoon_.base); }
+    uint32_t codeUsed() const noexcept { return hot_.used; }
     uint32_t coldUsed() const noexcept { return cold_.used - static_cast<uint32_t>(cold_.base); }
-    uint64_t hotCapacity() const noexcept { return baseline_.limit; }
-    uint64_t dragoonCapacity() const noexcept { return dragoon_.limit - dragoon_.base; }
+    uint64_t hotCapacity() const noexcept { return hot_.limit; }
     uint64_t coldCapacity() const noexcept { return cold_.limit - cold_.base; }
     uint64_t codeCapacity() const noexcept { return codeSize_; }
     const uint8_t* codeBase() const noexcept { return rx_; }
@@ -109,8 +104,7 @@ private:
     uint64_t dataSize_ = 0;
     uint64_t dataCommitted_ = 0;
     uint64_t commitGranule_ = 0;
-    CodeZone baseline_;
-    CodeZone dragoon_;
+    CodeZone hot_;
     CodeZone cold_;
     uint32_t dataUsed_ = 0;
 };

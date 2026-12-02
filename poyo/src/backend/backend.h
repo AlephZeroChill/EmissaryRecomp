@@ -76,8 +76,6 @@ struct RegionEnv {
     uint64_t targetArenaCapacity = 0;
     // True for RunOriginal regions (a prologue stack-reset must not re-dispatch the hooked entry pc).
     bool isOriginal = false;
-    // Compilation tier (Dragoon hot code is placed in ExecMemory::AllocDragoon).
-    Tier tier = Tier::Baseline;
     // Per-target data-arena uint64_t link slot for direct calls (returns data-arena offset or ExecMemory::kNoSpace).
     // Null in standalone backend tests without a runtime (falls back to dispatch-table lookup).
     uint32_t (*linkSlot)(void* user, uint32_t canon) noexcept = nullptr;
