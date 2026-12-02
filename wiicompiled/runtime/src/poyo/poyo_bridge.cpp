@@ -41,6 +41,16 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 extern "C" void GX_HLE_FIFO_Write32(uint32_t val);
 extern "C" void GX_HLE_FIFO_Write16(uint16_t val);
 extern "C" void GX_HLE_FIFO_Write8(uint8_t val);
@@ -967,14 +977,18 @@ struct HotProfile {
                           static_cast<std::streamsize>(data.size() * sizeof(Entry)));
             if (!out) return;
         }
+#if defined(_WIN32)
+        if (!::MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            std::error_code rmEc;
+            std::filesystem::remove(tmp, rmEc);
+        }
+#else
         std::filesystem::rename(tmp, dst, ec);
         if (ec) {
             std::error_code rmEc;
-            std::filesystem::remove(dst, rmEc);
-            ec.clear();
-            std::filesystem::rename(tmp, dst, ec);
-            if (ec) std::filesystem::remove(tmp, rmEc);
+            std::filesystem::remove(tmp, rmEc);
         }
+#endif
     }
 
     void SaveAsync() {

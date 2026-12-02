@@ -52,10 +52,13 @@ struct RegionRecord {
 };
 
 inline constexpr uint64_t kRecordHashSeed2 = 0x9E3779B97F4A7C15ull;
-// 64-bit hash of the raw guest words across `code` (used with two seeds for compact in-memory staged validation).
-uint64_t HashRecordWords(const Bus& bus, const std::vector<ir::CodeRange>& code, uint64_t seed = 0) noexcept;
-// Same hash computed from host-order big-endian-decoded word vector.
-uint64_t HashHostWords(const std::vector<uint32_t>& words, uint64_t seed = 0) noexcept;
+struct Hash128 {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+};
+// Single-pass 128-bit hash of guest words across `code` (or host-order decoded `words`).
+Hash128 HashRecordWords128(const Bus& bus, const std::vector<ir::CodeRange>& code) noexcept;
+Hash128 HashHostWords128(const std::vector<uint32_t>& words) noexcept;
 // Whether the guest words `r` was compiled from are what `bus` holds now (and the entry word is among them).
 bool RecordMatches(const Bus& bus, const RegionRecord& r) noexcept;
 

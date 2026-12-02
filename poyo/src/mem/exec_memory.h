@@ -49,6 +49,10 @@ public:
     // or when code + data would break the reach requirement.
     static std::unique_ptr<ExecMemory> Create(uint64_t codeBytes, uint64_t dataBytes,
                                               std::string* error = nullptr) noexcept;
+    // Non-executable scratch arena for background precompile workers (private RW memory; BeginWrite / Publish are
+    // no-ops, avoiding Windows FlushInstructionCache / section commits and macOS MAP_JIT write-protect toggles).
+    static std::unique_ptr<ExecMemory> CreateScratch(uint64_t codeBytes, uint64_t dataBytes,
+                                                     std::string* error = nullptr) noexcept;
     ~ExecMemory();
     ExecMemory(const ExecMemory&) = delete;
     ExecMemory& operator=(const ExecMemory&) = delete;
@@ -63,6 +67,7 @@ public:
     uint8_t* Writable(uint32_t offset) const noexcept { return rw_ + offset; }
     const uint8_t* Executable(uint32_t offset) const noexcept { return rx_ + offset; }
     void BeginWrite() noexcept;
+    void EndWrite() noexcept;
     void Publish(uint32_t offset, uint64_t size) noexcept;
     // Drops every byte from `keep` on (keep = the stub's and other permanent thunks' end, or 0) and resets cold.
     void Reset(uint32_t keep = 0) noexcept;
@@ -92,10 +97,10 @@ private:
         uint32_t used = 0;
     };
     ExecMemory() noexcept;
-    bool Build(uint64_t codeBytes, uint64_t dataBytes, std::string* error) noexcept;
+    bool Build(uint64_t codeBytes, uint64_t dataBytes, bool scratch, std::string* error) noexcept;
     uint32_t AllocInZone(CodeZone& zone, uint64_t size, uint64_t align) noexcept;
 
-    std::unique_ptr<vm::Reservation> reservation_;  // Linux / Windows: RX view + data arena
+    std::unique_ptr<vm::Reservation> reservation_;  // Linux / Windows: RX view + data arena (or scratch RW)
     std::unique_ptr<vm::JitRegion> jit_;            // macOS
     uint8_t* rx_ = nullptr;
     uint8_t* rw_ = nullptr;
@@ -103,10 +108,12 @@ private:
     uint64_t codeSize_ = 0;
     uint64_t dataSize_ = 0;
     uint64_t dataCommitted_ = 0;
-    uint64_t commitGranule_ = 0;
+    uint64_t codeCommitGranule_ = 0;
+    uint64_t dataCommitGranule_ = 0;
     CodeZone hot_;
     CodeZone cold_;
     uint32_t dataUsed_ = 0;
+    bool scratch_ = false;
 };
 
 // Release store / acquire load of a published code offset (a dispatch-table entry, a link slot in the data arena).

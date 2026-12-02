@@ -98,8 +98,9 @@ TEST(RuntimeCacheDol_DiscoverRegionEqualsBuildRegion) {
             rt::RegionRecord rec;
             rec.entryPc = pc;
             rec.code = shape.code;
-            rec.codeHash = rt::HashHostWords(shape.words, 0);
-            rec.codeHash2 = rt::HashHostWords(shape.words, rt::kRecordHashSeed2);
+            const rt::Hash128 h = rt::HashHostWords128(shape.words);
+            rec.codeHash = h.h1;
+            rec.codeHash2 = h.h2;
             const bool match = rt::RecordMatches(bus, rec);
             const auto t3 = Clock::now();
             if (variant == 0) {

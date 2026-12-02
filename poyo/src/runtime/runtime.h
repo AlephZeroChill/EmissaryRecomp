@@ -423,7 +423,12 @@ private:
             if (until != 0) {
                 const uint64_t now = MonoNowNs();
                 if (now < until) {
+#if defined(_WIN32)
+                    // Windows sleep_for quantizes up to the 1-15.6 ms timer tick; yield instead of stalling 100x longer.
+                    std::this_thread::yield();
+#else
                     std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(until - now, 150'000ull)));
+#endif
                     continue;
                 }
                 bgBackoffUntilNs_.store(0, std::memory_order_relaxed);

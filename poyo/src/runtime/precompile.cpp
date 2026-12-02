@@ -45,6 +45,13 @@ uint32_t AvailableHardwareThreads() noexcept {
         const int n = CPU_COUNT(&set);
         if (n > 0) return static_cast<uint32_t>(n);
     }
+#elif defined(_WIN32)
+    DWORD_PTR procMask = 0, sysMask = 0;
+    if (::GetProcessAffinityMask(::GetCurrentProcess(), &procMask, &sysMask) && procMask != 0) {
+        uint32_t n = 0;
+        for (DWORD_PTR m = procMask; m != 0; m &= m - 1) ++n;
+        if (n > 0) return n;
+    }
 #endif
     const uint32_t hw = std::thread::hardware_concurrency();
     return hw > 0 ? hw : 1u;
@@ -165,8 +172,9 @@ bool Runtime::MakeRecord(const ir::Function& f, backend::CompiledCode&& code, co
     out.sdaMask = f.sdaMask;
     for (uint32_t k = 0; k < 2; ++k) out.sdaAssumed[k] = (f.sdaMask >> k) & 1u ? f.sdaAssumed[k] : 0u;
     out.code = std::move(shape.code);
-    out.codeHash = HashHostWords(shape.words, 0);
-    out.codeHash2 = HashHostWords(shape.words, kRecordHashSeed2);
+    const Hash128 h = HashHostWords128(shape.words);
+    out.codeHash = h.h1;
+    out.codeHash2 = h.h2;
     return true;
 }
 
@@ -542,7 +550,7 @@ bool Runtime::EnsureWorkerExec(Worker& w) noexcept {
         std::string error;
         const uint64_t scratchCode = std::min(exec_->codeCapacity(), kScratchCode);
         const uint64_t scratchData = std::min(exec_->dataCapacity(), kScratchData);
-        w.exec = ExecMemory::Create(scratchCode, scratchData, &error);
+        w.exec = ExecMemory::CreateScratch(scratchCode, scratchData, &error);
         if (w.exec) {
             const backend::RuntimeSymbols symbols = MakeRuntimeSymbols();
             if (!backend_->EmitStubs(*w.exec, symbols, w.stubs, &error) || !SameStubs(w.stubs, stubs_)) w.exec.reset();
@@ -579,8 +587,9 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
         RegionRecord words;
         words.entryPc = pc;
         words.code = std::move(shape.code);
-        words.codeHash = HashHostWords(shape.words, 0);
-        words.codeHash2 = HashHostWords(shape.words, kRecordHashSeed2);
+        const Hash128 h = HashHostWords128(shape.words);
+        words.codeHash = h.h1;
+        words.codeHash2 = h.h2;
         auto lock = LockBackground();
         if (pcMap_.Find(canon) != FlatMap::kNone || FindHookLocked(canon) || !RecordMatches(bus_, words) ||
             HookInRangesLocked(words.code)) {  // a pc hooked since the snapshot: the region would run past it

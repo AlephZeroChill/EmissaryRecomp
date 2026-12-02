@@ -143,8 +143,6 @@ bool Place(const StagedCode& code, const Placement& at, uint32_t* offset, bool* 
     const uint32_t size = static_cast<uint32_t>(code.bytes.size());
     const uint32_t coldSize = static_cast<uint32_t>(code.coldBytes.size());
     if (size == 0) return Fail(why, "empty code");
-    std::vector<uint8_t> buf = code.bytes;
-    std::vector<uint8_t> coldBuf = code.coldBytes;
     ExecMemory& ex = *at.exec;
     const uint32_t off = ex.AllocCode(size, 16);
     if (off == ExecMemory::kNoSpace) {
@@ -159,11 +157,17 @@ bool Place(const StagedCode& code, const Placement& at, uint32_t* offset, bool* 
             return Fail(why, "cold code arena full");
         }
     }
-    // A failed patch leaves the allocated bytes unused (never published, reclaimed with the arena).
-    if (!Apply(buf.data(), size, coldBuf.data(), coldSize, code, at, off, coldOff, why, full)) return false;
+    // Copy and patch directly in the writable arena view (zero temporary heap allocations). Nothing can jump here
+    // until pcMap_/dispatch_ are updated; a failed patch restores write-protect and leaves the bytes unpublished.
     ex.BeginWrite();
-    std::memcpy(ex.Writable(off), buf.data(), size);
-    if (coldSize > 0) std::memcpy(ex.Writable(coldOff), coldBuf.data(), coldSize);
+    uint8_t* hotDst = ex.Writable(off);
+    std::memcpy(hotDst, code.bytes.data(), size);
+    uint8_t* coldDst = coldSize > 0 ? ex.Writable(coldOff) : nullptr;
+    if (coldSize > 0) std::memcpy(coldDst, code.coldBytes.data(), coldSize);
+    if (!Apply(hotDst, size, coldDst, coldSize, code, at, off, coldOff, why, full)) {
+        ex.EndWrite();
+        return false;
+    }
     ex.Publish(off, size);
     if (coldSize > 0) ex.Publish(coldOff, coldSize);
     *offset = off;
@@ -174,25 +178,34 @@ bool Place(const StagedCode& code, const Placement& at, uint32_t* offset, bool* 
 // ---------------------------------------------------------------------------------------------------------------
 // Guest code validation hashes
 
-uint64_t HashRecordWords(const Bus& bus, const std::vector<ir::CodeRange>& code, uint64_t seed) noexcept {
-    Hasher h(seed);
-    for (const ir::CodeRange& c : code)
-        for (uint32_t a = c.start; a != c.end; a += 4) h.Add32(BusRead32(bus, a));
-    return h.Finish();
+Hash128 HashRecordWords128(const Bus& bus, const std::vector<ir::CodeRange>& code) noexcept {
+    Hasher h1(0), h2(kRecordHashSeed2);
+    for (const ir::CodeRange& c : code) {
+        for (uint32_t a = c.start; a != c.end; a += 4) {
+            const uint32_t w = BusRead32(bus, a);
+            h1.Add32(w);
+            h2.Add32(w);
+        }
+    }
+    return {h1.Finish(), h2.Finish()};
 }
 
-uint64_t HashHostWords(const std::vector<uint32_t>& words, uint64_t seed) noexcept {
-    Hasher h(seed);
-    for (uint32_t w : words) h.Add32(w);
-    return h.Finish();
+Hash128 HashHostWords128(const std::vector<uint32_t>& words) noexcept {
+    Hasher h1(0), h2(kRecordHashSeed2);
+    for (uint32_t w : words) {
+        h1.Add32(w);
+        h2.Add32(w);
+    }
+    return {h1.Finish(), h2.Finish()};
 }
 
 bool RecordMatches(const Bus& bus, const RegionRecord& r) noexcept {
     if (r.code.empty()) return false;
     bool entry = false;
     for (const ir::CodeRange& c : r.code) entry |= r.entryPc >= c.start && r.entryPc < c.end;
-    return entry && HashRecordWords(bus, r.code, 0) == r.codeHash &&
-           HashRecordWords(bus, r.code, kRecordHashSeed2) == r.codeHash2;
+    if (!entry) return false;
+    const Hash128 h = HashRecordWords128(bus, r.code);
+    return h.h1 == r.codeHash && h.h2 == r.codeHash2;
 }
 
 }  // namespace poyo::rt
