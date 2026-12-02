@@ -181,9 +181,6 @@ public:
     void GqrWrite(State& s, uint32_t n) noexcept;  // PoyoRtGqrWrite (gqr.cpp)
     GqrStats GqrStatsSnapshot() const noexcept;
 
-    // Rollback helper: invalidates [offset, offset + granule) for each canonical offset, under one lock.
-    void InvalidateGranules(const uint32_t* offsets, size_t count, uint32_t granule) noexcept;
-
     bool native() const noexcept { return backend_ != nullptr; }
     const DiskCache* diskCache() const noexcept { return disk_.get(); }
     EngineCounters counters() const noexcept;

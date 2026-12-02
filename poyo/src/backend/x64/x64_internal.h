@@ -99,12 +99,6 @@ enum Symbol : uint32_t {
     kSymInterp,
     kSymHelper,
     kSymSyncFpEnv,
-    kSymPsqLoad,
-    kSymPsqStore,
-    kSymPsqUnpackF64,
-    kSymPsqUnpackF32,
-    kSymPsqPackF64,
-    kSymPsqPackF32,
     kSymStore,
     kSymGqrWrite,
     kSymOpThunk = 0x1000,
@@ -125,7 +119,6 @@ struct CrossJump {
 
 struct Config {
     CpuFeatures features;
-    bool fpThunksOnly = false;
     uint32_t (*interpThunk)(State*, uint32_t, uint32_t) noexcept = nullptr;
     uint64_t (*byteStats)[2 * static_cast<size_t>(ir::Op::Count) + 2] = nullptr;
 };

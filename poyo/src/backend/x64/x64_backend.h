@@ -1,6 +1,6 @@
 // Poyo x86-64 backend: configuration beyond backend::CreateX64Backend() (which uses HostCpuFeatures() and the real
-// thunks). Tests use it to force CPU features off (so every baseline path runs on any machine), to route every FP op
-// through its thunk, and to substitute the interpreter fallback.
+// thunks). Tests use it to force CPU features off (so every baseline path runs on any machine) and to substitute the
+// interpreter fallback.
 #pragma once
 
 #include "backend/backend.h"
@@ -12,7 +12,6 @@ namespace poyo::backend {
 
 struct X64Options {
     CpuFeatures features = HostCpuFeatures();  // instructions the emitter may use (masked by what the host has)
-    bool fpThunksOnly = false;                 // every FP / paired-single op as a thunk call (reference mode)
     // Op::Interp's entry point (nullptr: PoyoThunkInterp). Same signature and contract.
     uint32_t (*interpThunk)(State* s, uint32_t pc, uint32_t word) noexcept = nullptr;
     // Code-size accounting (tools): when set, Compile adds the bytes each instruction's inline code takes to

@@ -10,6 +10,7 @@
 #include "ir/verify.h"
 #include "mem/guest_map.h"
 #include "runtime/disk_cache.h"
+#include "runtime/introspect.h"
 #include "runtime/jit_abi.h"
 #include "runtime/portable.h"
 
@@ -745,15 +746,6 @@ void Runtime::WriteDeferred(uint32_t address, const void* data, uint32_t size) n
     memory_->Write(address, data, size);
 }
 
-void Runtime::InvalidateGranules(const uint32_t* offsets, size_t count, uint32_t granule) noexcept {
-    if (count == 0 || granule == 0) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (size_t i = 0; i < count; ++i) {
-        const uint32_t o = offsets[i] & layout::kWindowMask;
-        if (memory_->AnyPolicy(o, granule, layout::kPolicyCode)) InvalidateLocked(o, granule, kNil);
-    }
-}
-
 Runtime::HookEntry* Runtime::FindHookLocked(uint32_t canon) noexcept {
     if (hooks_.size() == 0) return nullptr;
     const uint32_t i = hooks_.Find(canon);
@@ -1098,6 +1090,24 @@ void PerfMapEmitStubs(const ExecMemory& exec, const backend::StubOffsets& stubs,
     (void)stubs;
     (void)backend;
 #endif
+}
+
+EngineStats GetEngineStats(const Engine& engine) noexcept {
+    const Runtime& r = static_cast<const Runtime&>(engine);
+    const EngineCounters c = r.counters();
+    EngineStats s;
+    s.native = r.native();
+    s.nativeRegions = c.nativeRegions;
+    s.irRegions = c.irRegions;
+    s.invalidated = c.invalidated;
+    s.reclaims = c.reclaims;
+    s.irFallbacks = c.irFallbacks;
+    s.shrinks = c.shrinks;
+    s.worldStops = c.worldStops;
+    s.framesRewritten = c.framesRewritten;
+    s.lastWorldStopNs = c.lastWorldStopNs;
+    s.maxWorldStopNs = c.maxWorldStopNs;
+    return s;
 }
 
 }  // namespace rt

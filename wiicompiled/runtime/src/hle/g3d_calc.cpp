@@ -2475,26 +2475,47 @@ inline bool TryLeaf(CpuContext* ctx, FnPtr native) {
     return s.mode == kNative && !s.off[kFn] && native(ctx);
 }
 
-// Register-only dequantization of an in-register u16/s16 (skips FVS32/48's dead-stack FrameStore16 + dirty marks).
+// Register-only dequantization/quantization (skips FVS32/48's dead-stack FrameStore16 + dirty marks).
 inline double DequantU16(const PsqLoader& loader, uint16_t raw) {
     return static_cast<double>(
         (loader.type == 5u ? static_cast<float>(raw) : static_cast<float>(static_cast<int16_t>(raw))) * loader.mul);
 }
-inline uint16_t QuantToU16(const PsqFrameStorer& storer, double scalar) {
-    const double packed = PPC_PsFromScalarInline(scalar);
+template <typename U, typename S, uint32_t UType>
+inline U QuantTo(const PsqFrameStorer& storer, double scalar) {
     PPC_FPR fpr{};
-    fpr.d = packed;
+    fpr.d = PPC_PsFromScalarInline(scalar);
     const float scaled = fpr.paired.ps0 * storer.mul;
-    return storer.type == 5u ? PsqFrameStorer::Clamp<uint16_t>(scaled)
-                             : static_cast<uint16_t>(PsqFrameStorer::Clamp<int16_t>(scaled));
+    return storer.type == UType ? PsqFrameStorer::Clamp<U>(scaled) : static_cast<U>(PsqFrameStorer::Clamp<S>(scaled));
 }
-inline uint8_t QuantToU8(const PsqFrameStorer& storer, double scalar) {
-    const double packed = PPC_PsFromScalarInline(scalar);
-    PPC_FPR fpr{};
-    fpr.d = packed;
-    const float scaled = fpr.paired.ps0 * storer.mul;
-    return storer.type == 4u ? PsqFrameStorer::Clamp<uint8_t>(scaled)
-                             : static_cast<uint8_t>(PsqFrameStorer::Clamp<int8_t>(scaled));
+inline bool ValidGqrType(uint32_t gqr, uint32_t a, uint32_t b, bool checkStore = true) {
+    const uint32_t l = (gqr >> 16) & 7u, s = gqr & 7u;
+    return (l == a || l == b) && (!checkStore || s == a || s == b);
+}
+
+template <uint32_t Stride, typename KeyVal, typename LoadKey>
+inline bool PoyoScanKeys(uint32_t track, uint32_t first, uint32_t last, uint32_t numKeys, double frame, double first0,
+                         const PsqLoader& keyValue, const PsqFrameStorer& storeIndex, KeyVal target, LoadKey loadKey,
+                         uint32_t& outKey) {
+    const double f3 = SubSingle(frame, first0);
+    const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
+    const uint16_t idx = QuantTo<uint16_t, int16_t, 5u>(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
+    if (idx >= numKeys) return false;
+    uint32_t key = first + static_cast<uint32_t>(idx) * Stride;
+    uint32_t steps = 0;
+    if (target < loadKey(key)) {
+        do {
+            if (key <= first || ++steps > numKeys) return false;
+            key -= Stride;
+        } while (target < loadKey(key));
+    } else {
+        do {
+            key += Stride;
+            if (key > last || ++steps > numKeys) return false;
+        } while (loadKey(key) <= target);
+        key -= Stride;
+    }
+    outKey = key;
+    return true;
 }
 
 // Host-float Hermite fast path for Poyo (same exactness guard as game_natives.cpp's Ops: normal/zero inputs,
@@ -2555,187 +2576,85 @@ inline double PoyoHermite(uint32_t r2, double dD, double spanD, double v0D, doub
 
 bool PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
     const Settings& s = Config();
-    if (s.mode != kNative || s.off[kKeyFVS32]) return false;
-    const uint32_t gqr2 = gqr[2], gqr3 = gqr[3], gqr6 = gqr[6];
-    const uint32_t t2l = (gqr2 >> 16) & 7u, t2s = gqr2 & 7u;
-    const uint32_t t3l = (gqr3 >> 16) & 7u, t3s = gqr3 & 7u;
-    const uint32_t t6l = (gqr6 >> 16) & 7u;
-    // Standard nw4r FVS32 GQR types: gqr2 = u8/s8 frame, gqr3 = u16/s16 value & index, gqr6 = u16/s16 slope.
-    if (!LeanReady() || !TrackHeaderOk(track) || (t2l != 4u && t2l != 6u) || (t2s != 4u && t2s != 6u) ||
-        (t3l != 5u && t3l != 7u) || (t3s != 5u && t3s != 7u) || (t6l != 5u && t6l != 7u))
+    if (s.mode != kNative || s.off[kKeyFVS32] || !LeanReady() || !TrackHeaderOk(track) ||
+        !ValidGqrType(gqr[2], 4u, 6u) || !ValidGqrType(gqr[3], 5u, 7u) || !ValidGqrType(gqr[6], 5u, 7u, false))
         return false;
     const uint32_t numKeys = GuestLoad16(track);
-    if (numKeys == 0) return false;
     const uint32_t first = track + 16u;
-    if (!OneView(first, numKeys * 4u)) return false;
-    const uint32_t last = track + ((numKeys - 1u) << 2) + 16u;
-    const PsqLoader keyFrame(gqr2), keyValue(gqr3), keySlope(gqr6);
-    const PsqFrameStorer storeIndex(gqr3), storeFrame(gqr2);
+    if (numKeys == 0 || !OneView(first, numKeys * 4u)) return false;
+    const uint32_t last = first + ((numKeys - 1u) << 2);
+    const PsqLoader keyFrame(gqr[2]), keyValue(gqr[3]), keySlope(gqr[6]);
     const auto value = [&](uint32_t key) {
-        const uint16_t q = static_cast<uint16_t>((GuestLoad32(key) >> 12) & 0xFFFu);
-        return ScaledScalar(track, DequantU16(keyValue, q));
+        return ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((GuestLoad32(key) >> 12) & 0xFFFu)));
     };
-    double f1;
     const double first0 = keyFrame.Scalar(first);
-    if (frame <= first0) {
-        f1 = value(first);
-    } else if (keyFrame.Scalar(last) <= frame) {
-        f1 = value(last);
-    } else {
-        const double f3 = SubSingle(frame, first0);
-        const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
-        const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
-        if (idx >= numKeys) return false;
-        uint32_t key = track + (static_cast<uint32_t>(idx) << 2) + 16u;
-        const uint32_t r4 = QuantToU8(storeFrame, frame);
-        uint32_t k = GuestLoad8(key);
-        if (r4 >= k) {
-            uint32_t steps = 0;
-            do {
-                key += 4u;
-                if (key > last || ++steps > numKeys) return false;
-                k = GuestLoad8(key);
-            } while (k <= r4);
-            key -= 4u;
-        } else {
-            uint32_t steps = 0;
-            do {
-                if (key <= first || ++steps > numKeys) return false;
-                key -= 4u;
-                k = GuestLoad8(key);
-            } while (r4 < k);
-        }
-        const double k0 = keyFrame.Scalar(key);
-        if (frame == k0) {
-            f1 = value(key);
-        } else {
-            if (key >= last) return false;
-            const uint32_t w0 = GuestLoad32(key);
-            const double v0 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w0 >> 12) & 0xFFFu)));
-            const double s0 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w0 << 20) >> 20));
-            const uint32_t w1 = GuestLoad32(key + 4u);
-            const double v1 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w1 >> 12) & 0xFFFu)));
-            const double s1 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w1 << 20) >> 20));
-            const double k1 = keyFrame.Scalar(key + 4u);
-            f1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(k1, k0), v0, v1, s0, s1);
-        }
-    }
-    *outF1 = f1;
+    if (frame <= first0) { *outF1 = value(first); return true; }
+    if (keyFrame.Scalar(last) <= frame) { *outF1 = value(last); return true; }
+    uint32_t key = 0;
+    const uint32_t target = QuantTo<uint8_t, int8_t, 4u>(PsqFrameStorer(gqr[2]), frame);
+    if (!PoyoScanKeys<4u>(track, first, last, numKeys, frame, first0, keyValue, PsqFrameStorer(gqr[3]), target,
+                          GuestLoad8, key))
+        return false;
+    const double k0 = keyFrame.Scalar(key);
+    if (frame == k0) { *outF1 = value(key); return true; }
+    if (key >= last) return false;
+    const uint32_t w0 = GuestLoad32(key), w1 = GuestLoad32(key + 4u);
+    const double v0 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w0 >> 12) & 0xFFFu)));
+    const double s0 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w0 << 20) >> 20));
+    const double v1 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w1 >> 12) & 0xFFFu)));
+    const double s1 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w1 << 20) >> 20));
+    *outF1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(keyFrame.Scalar(key + 4u), k0), v0, v1, s0, s1);
     return true;
 }
 
 bool PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
     const Settings& s = Config();
-    if (s.mode != kNative || s.off[kKeyFVS48]) return false;
-    const uint32_t gqr3 = gqr[3], gqr6 = gqr[6], gqr7 = gqr[7];
-    const uint32_t t3l = (gqr3 >> 16) & 7u, t3s = gqr3 & 7u;
-    const uint32_t t6l = (gqr6 >> 16) & 7u, t6s = gqr6 & 7u;
-    const uint32_t t7l = (gqr7 >> 16) & 7u;
-    if (!LeanReady() || !TrackHeaderOk(track) || (t3l != 5u && t3l != 7u) || (t3s != 5u && t3s != 7u) ||
-        (t6l != 5u && t6l != 7u) || (t6s != 5u && t6s != 7u) || (t7l != 5u && t7l != 7u))
+    if (s.mode != kNative || s.off[kKeyFVS48] || !LeanReady() || !TrackHeaderOk(track) ||
+        !ValidGqrType(gqr[3], 5u, 7u) || !ValidGqrType(gqr[6], 5u, 7u) || !ValidGqrType(gqr[7], 5u, 7u, false))
         return false;
     const uint32_t numKeys = GuestLoad16(track);
-    if (numKeys == 0) return false;
     const uint32_t first = track + 16u;
-    if (!OneView(first, numKeys * 6u)) return false;
-    const uint32_t last = track + (numKeys - 1u) * 6u + 16u;
-    const PsqLoader keyFrame(gqr6), keyValue(gqr3), keySlope(gqr7);
-    const PsqFrameStorer storeIndex(gqr3), storeFrame(gqr6);
-    double f1;
+    if (numKeys == 0 || !OneView(first, numKeys * 6u)) return false;
+    const uint32_t last = first + (numKeys - 1u) * 6u;
+    const PsqLoader keyFrame(gqr[6]), keyValue(gqr[3]), keySlope(gqr[7]);
     const double first0 = keyFrame.Scalar(first);
-    if (frame <= first0) {
-        f1 = ScaledScalar(track, keyValue.Scalar(first + 2u));
-    } else if (keyFrame.Scalar(last) <= frame) {
-        f1 = ScaledScalar(track, keyValue.Scalar(last + 2u));
-    } else {
-        const double f3 = SubSingle(frame, first0);
-        const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
-        const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
-        if (idx >= numKeys) return false;
-        uint32_t key = track + static_cast<uint32_t>(idx) * 6u + 16u;
-        const int32_t quantized = static_cast<int16_t>(QuantToU16(storeFrame, frame));
-        int32_t k = static_cast<int16_t>(GuestLoad16(key));
-        if (quantized >= k) {
-            uint32_t steps = 0;
-            do {
-                key += 6u;
-                if (key > last || ++steps > numKeys) return false;
-                k = static_cast<int16_t>(GuestLoad16(key));
-            } while (k <= quantized);
-            key -= 6u;
-        } else {
-            uint32_t steps = 0;
-            do {
-                if (key <= first || ++steps > numKeys) return false;
-                key -= 6u;
-                k = static_cast<int16_t>(GuestLoad16(key));
-            } while (quantized < k);
-        }
-        const double k0 = keyFrame.Scalar(key);
-        if (frame == k0) {
-            f1 = ScaledScalar(track, keyValue.Scalar(key + 2u));
-        } else {
-            if (key >= last) return false;
-            const uint32_t next = key + 6u;
-            const double v0 = ScaledScalar(track, keyValue.Scalar(key + 2u));
-            const double s0 = keySlope.Scalar(key + 4u);
-            const double v1 = ScaledScalar(track, keyValue.Scalar(next + 2u));
-            const double s1 = keySlope.Scalar(next + 4u);
-            const double k1 = keyFrame.Scalar(next);
-            f1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(k1, k0), v0, v1, s0, s1);
-        }
-    }
-    *outF1 = f1;
+    if (frame <= first0) { *outF1 = ScaledScalar(track, keyValue.Scalar(first + 2u)); return true; }
+    if (keyFrame.Scalar(last) <= frame) { *outF1 = ScaledScalar(track, keyValue.Scalar(last + 2u)); return true; }
+    uint32_t key = 0;
+    const int32_t target = static_cast<int16_t>(QuantTo<uint16_t, int16_t, 5u>(PsqFrameStorer(gqr[6]), frame));
+    if (!PoyoScanKeys<6u>(track, first, last, numKeys, frame, first0, keyValue, PsqFrameStorer(gqr[3]), target,
+                          [](uint32_t a) { return static_cast<int32_t>(static_cast<int16_t>(GuestLoad16(a))); }, key))
+        return false;
+    const double k0 = keyFrame.Scalar(key);
+    if (frame == k0) { *outF1 = ScaledScalar(track, keyValue.Scalar(key + 2u)); return true; }
+    if (key >= last) return false;
+    const uint32_t next = key + 6u;
+    *outF1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(keyFrame.Scalar(next), k0),
+                         ScaledScalar(track, keyValue.Scalar(key + 2u)), ScaledScalar(track, keyValue.Scalar(next + 2u)),
+                         keySlope.Scalar(key + 4u), keySlope.Scalar(next + 4u));
     return true;
 }
+
 bool PoyoKeyFVS96(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
     const Settings& s = Config();
-    if (s.mode != kNative || s.off[kKeyFVS96]) return false;
-    const uint32_t gqr3 = gqr[3];
-    const uint32_t t3l = (gqr3 >> 16) & 7u, t3s = gqr3 & 7u;
-    if (!LeanReady() || !TrackHeaderOk(track) || (t3l != 5u && t3l != 7u) || (t3s != 5u && t3s != 7u)) return false;
+    if (s.mode != kNative || s.off[kKeyFVS96] || !LeanReady() || !TrackHeaderOk(track) || !ValidGqrType(gqr[3], 5u, 7u))
+        return false;
     const uint32_t numKeys = GuestLoad16(track);
-    if (numKeys == 0) return false;
     const uint32_t first = track + 8u;
-    if (!OneView(first, numKeys * 12u)) return false;
-    const uint32_t last = track + (numKeys - 1u) * 12u + 8u;
-    double f1;
-    if (frame <= GuestLoadFloat(first)) {
-        f1 = GuestLoadFloat(first + 4u);
-    } else if (GuestLoadFloat(last) <= frame) {
-        f1 = GuestLoadFloat(last + 4u);
-    } else {
-        const PsqLoader keyValue(gqr3);
-        const PsqFrameStorer storeIndex(gqr3);
-        const double f3 = SubSingle(frame, GuestLoadFloat(first));
-        const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
-        const uint16_t idx = QuantToU16(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
-        if (idx >= numKeys) return false;
-        uint32_t key = track + idx * 12u + 8u;
-        if (frame < GuestLoadFloat(key)) {
-            uint32_t steps = 0;
-            do {
-                if (key <= first || ++steps > numKeys) return false;
-                key -= 12u;
-            } while (frame < GuestLoadFloat(key));
-        } else {
-            uint32_t steps = 0;
-            do {
-                key += 12u;
-                if (key > last || ++steps > numKeys) return false;
-            } while (GuestLoadFloat(key) <= frame);
-            key -= 12u;
-        }
-        const double k0 = GuestLoadFloat(key);
-        if (frame == k0) {
-            f1 = GuestLoadFloat(key + 4u);
-        } else {
-            if (key >= last) return false;
-            f1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(GuestLoadFloat(key + 12u), k0), GuestLoadFloat(key + 4u),
-                             GuestLoadFloat(key + 16u), GuestLoadFloat(key + 8u), GuestLoadFloat(key + 20u));
-        }
-    }
-    *outF1 = f1;
+    if (numKeys == 0 || !OneView(first, numKeys * 12u)) return false;
+    const uint32_t last = first + (numKeys - 1u) * 12u;
+    const double first0 = GuestLoadFloat(first);
+    if (frame <= first0) { *outF1 = GuestLoadFloat(first + 4u); return true; }
+    if (GuestLoadFloat(last) <= frame) { *outF1 = GuestLoadFloat(last + 4u); return true; }
+    uint32_t key = 0;
+    if (!PoyoScanKeys<12u>(track, first, last, numKeys, frame, first0, PsqLoader(gqr[3]), PsqFrameStorer(gqr[3]), frame,
+                           GuestLoadFloat, key))
+        return false;
+    const double k0 = GuestLoadFloat(key);
+    if (frame == k0) { *outF1 = GuestLoadFloat(key + 4u); return true; }
+    if (key >= last) return false;
+    *outF1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(GuestLoadFloat(key + 12u), k0), GuestLoadFloat(key + 4u),
+                         GuestLoadFloat(key + 16u), GuestLoadFloat(key + 8u), GuestLoadFloat(key + 20u));
     return true;
 }
 

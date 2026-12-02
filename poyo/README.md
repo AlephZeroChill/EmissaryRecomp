@@ -24,7 +24,7 @@ Guest PPC words (0x80000000..0x9FFFFFFF)
 - **Strict W^X**: No page is ever writable and executable simultaneously. Linux and Windows map a single shared memory object twice (RX execution view + RW write view); macOS uses `MAP_JIT` with per-thread `pthread_jit_write_protect_np` and `sys_icache_invalidate`. Compiled code is immutable once published; all mutable metadata (validity flags, link slots) lives in a separate data arena.
 - **Bit-exactness**: Matches Brawl Online's Dolphin (`Jit64`, FMA3, paired-single & quantized load/store semantics) across x86-64 and AArch64, with a standalone reference interpreter (`src/interp/`).
 - **Write-tracked self-modifying code & mods**: Code pages are marked in a flat store-policy table (`kPolicyCode`). Stores to code pages check a per-word code bitmap and invalidate only overlapping regions — no reliance on guest `icbi` and zero build-time mod knowledge.
-- **Deterministic rollback snapshots**: A 64-byte-granule dirty bitmap (`src/mem/snapshot.cpp`) tracks RAM writes inline in compiled code for sub-100 µs save/restore.
+- **Inline dirty tracking**: A 64-byte-granule dirty bitmap (`GuestMemory::DirtyMap`) tracks RAM writes inline in compiled code for sub-100 µs embedder rollback saves/restores.
 - **Zero exceptions / RTTI, race-free concurrency**: Built with `-Wall -Wextra -Werror -fno-exceptions -fno-rtti`, verified under ASan/UBSan and TSan.
 
 ## Directory Layout
@@ -35,14 +35,14 @@ Guest PPC words (0x80000000..0x9FFFFFFF)
 | `src/base/` | Host detection, endianness, hashing, CPU feature probes |
 | `src/isa/` | PowerPC 750CL decoder and exact instruction/FP/PSQ semantics |
 | `src/interp/` | Reference interpreter (executable specification & fallback) |
-| `src/mem/` | Guest memory window, W^X `ExecMemory`, dirty scanner, `SnapshotStore` |
+| `src/mem/` | Guest memory window, W^X `ExecMemory`, inline dirty bitmap |
 | `src/ir/` | SSA IR, verifier, IR interpreter, simplification passes, unified `pipeline.*`, register allocator |
 | `src/frontend/` | Region discovery and PPC-to-IR lowering |
 | `src/backend/{common,x64,a64}/` | Shared runtime thunks, native x86-64 (`TextWriter` + `CodeWriter`) and AArch64 encoders |
 | `src/runtime/` | `Engine` runtime, dispatch, GQR/SDA tracking, HLE hooks, background `Precompile` workers, portable disk cache |
 | `src/loader/` | DOL / REL parsing and entry discovery |
 | `tests/` | Unit, differential, fuzz, multithreaded, and reclaim test suites |
-| `tools/` | `poyo_dump` IR/codegen inspector and microbenchmarks |
+| `tools/` | `poyo_dump` IR/codegen inspector |
 
 ## Building & Testing
 

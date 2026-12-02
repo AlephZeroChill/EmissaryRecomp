@@ -1314,115 +1314,13 @@ void Emitter::EmitInst(ValueId v, BlockId b, BlockId next) {
             return;
         }
         case Op::PsqLoadK:
-        case Op::PsqLoad:
-            if (!cfg_.fpThunksOnly) {
-                EmitPsqLoadNative(v);  // x64_emit_psq.cpp
-                return;
-            }
-            {
-                const bool known = in.op == Op::PsqLoadK;
-                const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), kWin64 ? 2 : 0);
-                const Arg args[6] = {{ArgKind::State},
-                                     {ArgKind::ThunkArea, kNoValue, 48},
-                                     {ArgKind::Value, in.a},
-                                     known ? Arg{ArgKind::Imm, kNoValue, 0} : Arg{ArgKind::Value, in.b},
-                                     {ArgKind::Imm, kNoValue, in.imm & 0xFFFFFFFFu},
-                                     {ArgKind::Imm, kNoValue, known ? 1u : 0u}};
-                SetIntArgs(args, 6, fr);
-                CallAbs(reinterpret_cast<const void*>(&PoyoThunkPsqLoad), kSymPsqLoad);
-                EndCall(fr);
-                const Xmm w = VRes(v);
-                g.movups(w, xword[rbx + kThunkArgsDisp + 48]);
-                VDone(v, w);
-                return;
-            }
+        case Op::PsqLoad: EmitPsqLoadNative(v); return;  // x64_emit_psq.cpp
         case Op::PsqStoreK:
-        case Op::PsqStore:
-            if (!cfg_.fpThunksOnly) {
-                EmitPsqStoreNative(v);
-                return;
-            }
-            {
-                const bool known = in.op == Op::PsqStoreK;
-                const Src s = Get(in.b);
-                if (s.kind == SrcKind::Reg) {
-                    g.movups(xword[rbx + kThunkArgsDisp], X(s.reg));
-                } else {
-                    const Xmm t = TakeV();
-                    LoadV(t, in.b);
-                    g.movups(xword[rbx + kThunkArgsDisp], t);
-                }
-                const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), kWin64 ? 2 : 0);
-                const Arg args[6] = {{ArgKind::State},
-                                     {ArgKind::ThunkArea, kNoValue, 0},
-                                     {ArgKind::Value, in.a},
-                                     known ? Arg{ArgKind::Imm, kNoValue, 0} : Arg{ArgKind::Value, in.c},
-                                     {ArgKind::Imm, kNoValue, in.imm & 0xFFFFFFFFu},
-                                     {ArgKind::Imm, kNoValue, known ? 1u : 0u}};
-                SetIntArgs(args, 6, fr);
-                CallAbs(reinterpret_cast<const void*>(&PoyoThunkPsqStore), kSymPsqStore);
-                EndCall(fr);
-                return;
-            }
+        case Op::PsqStore: EmitPsqStoreNative(v); return;
         case Op::PsqUnpackF64:
-        case Op::PsqUnpackF32:
-            if (!cfg_.fpThunksOnly) {
-                EmitPsqUnpack(v);
-                return;
-            }
-            {
-                const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), 0);
-                const Arg args[2] = {{ArgKind::ThunkArea, kNoValue, 48}, {ArgKind::Value, in.a}};
-                SetIntArgs(args, 2, fr);
-                if (in.op == Op::PsqUnpackF64)
-                    CallAbs(reinterpret_cast<const void*>(&PoyoThunkPsqUnpackF64), kSymPsqUnpackF64);
-                else
-                    CallAbs(reinterpret_cast<const void*>(&PoyoThunkPsqUnpackF32), kSymPsqUnpackF32);
-                EndCall(fr);
-                const Xmm w = VRes(v);
-                g.movups(w, xword[rbx + kThunkArgsDisp + 48]);
-                VDone(v, w);
-                return;
-            }
+        case Op::PsqUnpackF32: EmitPsqUnpack(v); return;
         case Op::PsqPackF64:
-        case Op::PsqPackF32:
-            if (!cfg_.fpThunksOnly) {
-                EmitPsqPack(v);
-                return;
-            }
-            {
-                const Src s = Get(in.a);
-                if (s.kind == SrcKind::Reg) {
-                    g.movups(xword[rbx + kThunkArgsDisp], X(s.reg));
-                } else {
-                    const Xmm t = TakeV();
-                    LoadV(t, in.a);
-                    g.movups(xword[rbx + kThunkArgsDisp], t);
-                }
-                const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), 0);
-                const Arg args[1] = {{ArgKind::ThunkArea, kNoValue, 0}};
-                SetIntArgs(args, 1, fr);
-                if (in.op == Op::PsqPackF64)
-                    CallAbs(reinterpret_cast<const void*>(&PoyoThunkPsqPackF64), kSymPsqPackF64);
-                else
-                    CallAbs(reinterpret_cast<const void*>(&PoyoThunkPsqPackF32), kSymPsqPackF32);
-                const Location& l = a_.loc[v];
-                if (IsMemLoc(l.kind)) {
-                    if (in.op == Op::PsqPackF64) g.mov(CtxAddr(MemDisp(l), 64), rax);
-                    else g.mov(CtxAddr(MemDisp(l), 32), eax);
-                    EndCall(fr);
-                } else {
-                    if (l.kind == LocKind::Int) {
-                        if (in.op == Op::PsqPackF64) {
-                            if (l.reg != 0) g.mov(R64(l.reg), rax);
-                        } else {
-                            g.mov(R32(l.reg), eax);
-                        }
-                    }
-                    EndCall(fr);
-                }
-                return;
-            }
+        case Op::PsqPackF32: EmitPsqPack(v); return;
         case Op::SyncFpEnv: {
             const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), 0);
             const Arg args[1] = {{ArgKind::Value, in.a}};

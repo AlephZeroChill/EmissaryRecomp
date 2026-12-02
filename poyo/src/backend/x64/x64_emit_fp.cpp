@@ -58,126 +58,31 @@ uint64_t Force25(uint64_t b) { return (b & 0xFFFFFFFFF8000000ull) + (b & 0x80000
 bool Emitter::EmitFp(ValueId v) {
     const Inst& in = f_.insts[v];
     if (!IsFpOp(in.op)) return false;
-    const bool laneMove = in.op == Op::Ps0 || in.op == Op::Ps1 || in.op == Op::InsertPs0 || in.op == Op::Dup ||
-                          in.op == Op::MakePair;
-    if ((laneMove || !cfg_.fpThunksOnly) && EmitFpNative(v)) return true;
-    if (F64ThunkFor(in.op)) {
-        const Location& l = a_.loc[v];
-        const Xmm w = l.kind == LocKind::Vec ? X(l.reg) : TakeV();
-        CallThunkF64(v, w);
-        VDone(v, w);
-        return true;
-    }
-    if (PairThunkFor(in.op)) {
-        const Location& l = a_.loc[v];
-        const Xmm w = l.kind == LocKind::Vec ? X(l.reg) : TakeV();
-        CallThunkPair(v, w);
-        VDone(v, w);
-        return true;
-    }
-    switch (in.op) {
-        case Op::CmpF: {
-            const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), 0);
-            const Src sa = Get(in.a), sb = Get(in.b);
-            // Parallel load in.a -> xmm0, in.b -> xmm1 without clobbering.
-            if (sb.kind == SrcKind::Reg && sb.reg == 0) {
-                if (sa.kind == SrcKind::Reg && sa.reg == 1) {
-                    g.movapd(xmm3, xmm0);
-                    g.movapd(xmm0, xmm1);
-                    g.movapd(xmm1, xmm3);
-                } else {
-                    g.movapd(xmm1, xmm0);
-                    LoadV(xmm0, in.a);
-                }
-            } else {
-                LoadV(xmm0, in.a);
-                LoadV(xmm1, in.b);
-            }
-            CallAbs(reinterpret_cast<const void*>(&PoyoThunkCmpF), kSymOpThunk + static_cast<uint32_t>(in.op));
-            const Location& l = a_.loc[v];
-            if (IsMemLoc(l.kind)) {
-                g.mov(CtxAddr(MemDisp(l), 64), rax);
-                EndCall(fr);
-            } else {
-                if (l.kind == LocKind::Int && l.reg != 0) g.mov(R64(l.reg), rax);
-                EndCall(fr);
-            }
-            return true;
-        }
-        case Op::PsCmp0:
-        case Op::PsCmp1: {
-            const ValueId ops[2] = {in.a, in.b};
-            const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), 0);
-            for (int k = 0; k < 2; ++k) {
-                const Src s = Get(ops[k]);
-                if (s.kind == SrcKind::Reg) g.movups(xword[rbx + kThunkArgsDisp + 16 * k], X(s.reg));
-            }
-            for (int k = 0; k < 2; ++k) {
-                const Src s = Get(ops[k]);
-                if (s.kind == SrcKind::Reg) continue;
-                const Address dst = xword[rbx + kThunkArgsDisp + 16 * k];
-                if (s.kind == SrcKind::Mem) {
-                    g.movups(xmm0, CtxAddr(s.disp, 128));
-                    g.movups(dst, xmm0);
-                } else {
-                    if (s.imm == 0) g.xorps(xmm0, xmm0);
-                    else {
-                        g.mov(rax, s.imm);
-                        g.movq(xmm0, rax);
-                    }
-                    g.movups(dst, xmm0);
-                }
-            }
-            const Arg args[2] = {{ArgKind::ThunkArea, kNoValue, 0}, {ArgKind::ThunkArea, kNoValue, 16}};
-            SetIntArgs(args, 2, fr);
-            CallAbs(reinterpret_cast<const void*>(PairCmpThunkFor(in.op)), kSymOpThunk + static_cast<uint32_t>(in.op));
-            const Location& l = a_.loc[v];
-            if (IsMemLoc(l.kind)) {
-                g.mov(CtxAddr(MemDisp(l), 64), rax);
-                EndCall(fr);
-            } else {
-                if (l.kind == LocKind::Int && l.reg != 0) g.mov(R64(l.reg), rax);
-                EndCall(fr);
-            }
-            return true;
-        }
-        case Op::SingleToDouble: {
-            const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), 0);
-            const Arg args[1] = {{ArgKind::Value, in.a}};
-            SetIntArgs(args, 1, fr);
-            CallAbs(reinterpret_cast<const void*>(&PoyoThunkSingleToDouble), kSymOpThunk + static_cast<uint32_t>(in.op));
-            const Location& l = a_.loc[v];
-            if (IsMemLoc(l.kind)) {
-                g.movsd(CtxAddr(MemDisp(l), 64), xmm0);
-                EndCall(fr);
-            } else {
-                if (l.kind == LocKind::Vec && l.reg != 0) g.movapd(X(l.reg), xmm0);
-                EndCall(fr);
-            }
-            return true;
-        }
-        case Op::DoubleToSingle: {
-            const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), 0);
-            LoadV(xmm0, in.a);
-            CallAbs(reinterpret_cast<const void*>(&PoyoThunkDoubleToSingle), kSymOpThunk + static_cast<uint32_t>(in.op));
-            const Location& l = a_.loc[v];
-            if (IsMemLoc(l.kind)) {
-                g.mov(CtxAddr(MemDisp(l), 32), eax);
-                EndCall(fr);
-            } else {
-                if (l.kind == LocKind::Int && l.reg != 0) g.mov(R32(l.reg), eax);
-                EndCall(fr);
-            }
-            return true;
-        }
-        default: break;
-    }
-    return false;
+    if (EmitFpNative(v)) return true;
+    // Remaining ops: PsRes, PsRsqrte, and fused ops when !cpu.fma3.
+    const bool f64 = F64ThunkFor(in.op) != nullptr;
+    if (!f64 && !PairThunkFor(in.op)) return false;
+    const Location& l = a_.loc[v];
+    const Xmm w = l.kind == LocKind::Vec ? X(l.reg) : TakeV();
+    if (f64) CallThunkF64(v, w);
+    else CallThunkPair(v, w);
+    VDone(v, w);
+    return true;
 }
 
 bool Emitter::EmitFpNative(ValueId v) {
     const Inst& in = f_.insts[v];
     const CpuFeatures& cpu = cfg_.features;
+    // AVX 3-op when `lhs` is already in an XMM register, else load `lhs` into `w` and emit the 2-op SSE form.
+    auto avxOrSse = [&](ValueId lhs, const Xmm& w, auto&& avxFn, auto&& sseFn) {
+        const Src sa = Get(lhs);
+        if (cpu.avx && sa.kind == SrcKind::Reg) {
+            avxFn(X(sa.reg));
+        } else {
+            LoadV(w, lhs);
+            sseFn();
+        }
+    };
     auto force25 = [&](const Xmm& t) {
         if (cpu.avx) {
             ConstOp(kConstBit27, [&](const Address& m) { g.vpaddq(t, t, m); });
@@ -226,25 +131,21 @@ bool Emitter::EmitFpNative(ValueId v) {
         case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv:
         case Op::FAddS: case Op::FSubS: case Op::FDivS: {
             const Xmm w = VRes(v);
-            const Src sa = Get(in.a);
             const VOperand b = VRm(in.b);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                const Xmm a = X(sa.reg);
-                switch (in.op) {
-                    case Op::FAdd: case Op::FAddS: g.vaddsd(w, a, b); break;
-                    case Op::FSub: case Op::FSubS: g.vsubsd(w, a, b); break;
-                    case Op::FMul: g.vmulsd(w, a, b); break;
-                    default: g.vdivsd(w, a, b); break;
-                }
-            } else {
-                LoadV(w, in.a);
-                switch (in.op) {
-                    case Op::FAdd: case Op::FAddS: g.addsd(w, b); break;
-                    case Op::FSub: case Op::FSubS: g.subsd(w, b); break;
-                    case Op::FMul: g.mulsd(w, b); break;
-                    default: g.divsd(w, b); break;
-                }
-            }
+            avxOrSse(
+                in.a, w,
+                [&](const Xmm& a) {
+                    if (in.op == Op::FAdd || in.op == Op::FAddS) g.vaddsd(w, a, b);
+                    else if (in.op == Op::FSub || in.op == Op::FSubS) g.vsubsd(w, a, b);
+                    else if (in.op == Op::FMul) g.vmulsd(w, a, b);
+                    else g.vdivsd(w, a, b);
+                },
+                [&] {
+                    if (in.op == Op::FAdd || in.op == Op::FAddS) g.addsd(w, b);
+                    else if (in.op == Op::FSub || in.op == Op::FSubS) g.subsd(w, b);
+                    else if (in.op == Op::FMul) g.mulsd(w, b);
+                    else g.divsd(w, b);
+                });
             if (in.op == Op::FAddS || in.op == Op::FSubS || in.op == Op::FDivS) toSingle(w, false);
             VDone(v, w);
             return true;
@@ -253,63 +154,43 @@ bool Emitter::EmitFpNative(ValueId v) {
             const bool exact = SingleLane(in.b, 1);  // Force25Bit(c) == c: Jit64's round_rhs skip
             const Xmm c25 = exact ? Xmm(0) : force25Scalar(in.b);
             const Xmm w = VRes(v);
-            const Src sa = Get(in.a);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                if (exact) g.vmulsd(w, X(sa.reg), VRm(in.b));
-                else g.vmulsd(w, X(sa.reg), c25);
-            } else {
-                LoadV(w, in.a);
-                if (exact) g.mulsd(w, VRm(in.b));
-                else g.mulsd(w, c25);
-            }
+            const VOperand rhs = exact ? VRm(in.b) : VOperand(c25);
+            avxOrSse(in.a, w, [&](const Xmm& a) { g.vmulsd(w, a, rhs); }, [&] { g.mulsd(w, rhs); });
             toSingle(w, false);
             VDone(v, w);
             return true;
         }
         case Op::PsAdd: case Op::PsSub: case Op::PsDiv: {
             const Xmm w = VRes(v);
-            const Src sa = Get(in.a);
             const VOperand b = VRm(in.b);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                const Xmm a = X(sa.reg);
-                if (in.op == Op::PsAdd) g.vaddpd(w, a, b);
-                else if (in.op == Op::PsSub) g.vsubpd(w, a, b);
-                else g.vdivpd(w, a, b);
-            } else {
-                LoadV(w, in.a);
-                if (in.op == Op::PsAdd) g.addpd(w, b);
-                else if (in.op == Op::PsSub) g.subpd(w, b);
-                else g.divpd(w, b);
-            }
+            avxOrSse(
+                in.a, w,
+                [&](const Xmm& a) {
+                    if (in.op == Op::PsAdd) g.vaddpd(w, a, b);
+                    else if (in.op == Op::PsSub) g.vsubpd(w, a, b);
+                    else g.vdivpd(w, a, b);
+                },
+                [&] {
+                    if (in.op == Op::PsAdd) g.addpd(w, b);
+                    else if (in.op == Op::PsSub) g.subpd(w, b);
+                    else g.divpd(w, b);
+                });
             toSingle(w, true);
             VDone(v, w);
             return true;
         }
         case Op::PsMul: case Op::PsMuls0: case Op::PsMuls1: {
             const uint8_t lanes = in.op == Op::PsMuls0 ? 1 : in.op == Op::PsMuls1 ? 2 : 3;
-            const Src sa = Get(in.a);
-            if (in.op == Op::PsMul && SingleLane(in.b, lanes)) {  // c's lanes already single: no Force25Bit
-                const Xmm w = VRes(v);
-                if (cpu.avx && sa.kind == SrcKind::Reg) {
-                    g.vmulpd(w, X(sa.reg), VRm(in.b));
-                } else {
-                    LoadV(w, in.a);
-                    g.mulpd(w, VRm(in.b));
-                }
-                toSingle(w, true);
-                VDone(v, w);
-                return true;
+            const bool direct = in.op == Op::PsMul && SingleLane(in.b, lanes);  // c's lanes already single: no Force25Bit
+            Xmm c = Xmm(0);
+            if (!direct) {
+                c = TakeV();
+                LoadLanes(c, in.b, in.op == Op::PsMuls0 ? 0 : in.op == Op::PsMuls1 ? 1 : -1);
+                if (!SingleLane(in.b, lanes)) force25(c);
             }
-            const Xmm c = TakeV();
-            LoadLanes(c, in.b, in.op == Op::PsMuls0 ? 0 : in.op == Op::PsMuls1 ? 1 : -1);
-            if (!SingleLane(in.b, lanes)) force25(c);
             const Xmm w = VRes(v);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                g.vmulpd(w, X(sa.reg), c);
-            } else {
-                LoadV(w, in.a);
-                g.mulpd(w, c);
-            }
+            const VOperand rhs = direct ? VRm(in.b) : VOperand(c);
+            avxOrSse(in.a, w, [&](const Xmm& a) { g.vmulpd(w, a, rhs); }, [&] { g.mulpd(w, rhs); });
             toSingle(w, true);
             VDone(v, w);
             return true;
@@ -328,22 +209,25 @@ bool Emitter::EmitFpNative(ValueId v) {
             return true;
         case Op::FNeg: case Op::FAbs: case Op::FNabs: case Op::PsNeg: case Op::PsAbs: case Op::PsNabs: {
             const Xmm w = VRes(v);
-            const Src sa = Get(in.a);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                const Xmm a = X(sa.reg);
-                switch (in.op) {
-                    case Op::FNeg: case Op::PsNeg: ConstOp(kConstSignMask, [&](const Address& m) { g.vxorpd(w, a, m); }); break;
-                    case Op::FAbs: case Op::PsAbs: ConstOp(kConstAbsMask, [&](const Address& m) { g.vandpd(w, a, m); }); break;
-                    default: ConstOp(kConstSignMask, [&](const Address& m) { g.vorpd(w, a, m); }); break;
-                }
-            } else {
-                LoadV(w, in.a);
-                switch (in.op) {
-                    case Op::FNeg: case Op::PsNeg: ConstOp(kConstSignMask, [&](const Address& m) { g.xorpd(w, m); }); break;
-                    case Op::FAbs: case Op::PsAbs: ConstOp(kConstAbsMask, [&](const Address& m) { g.andpd(w, m); }); break;
-                    default: ConstOp(kConstSignMask, [&](const Address& m) { g.orpd(w, m); }); break;
-                }
-            }
+            const bool isXor = in.op == Op::FNeg || in.op == Op::PsNeg;
+            const bool isAnd = in.op == Op::FAbs || in.op == Op::PsAbs;
+            const uint32_t mask = isAnd ? kConstAbsMask : kConstSignMask;
+            avxOrSse(
+                in.a, w,
+                [&](const Xmm& a) {
+                    ConstOp(mask, [&](const Address& m) {
+                        if (isXor) g.vxorpd(w, a, m);
+                        else if (isAnd) g.vandpd(w, a, m);
+                        else g.vorpd(w, a, m);
+                    });
+                },
+                [&] {
+                    ConstOp(mask, [&](const Address& m) {
+                        if (isXor) g.xorpd(w, m);
+                        else if (isAnd) g.andpd(w, m);
+                        else g.orpd(w, m);
+                    });
+                });
             VDone(v, w);
             return true;
         }
@@ -391,14 +275,13 @@ bool Emitter::EmitFpNative(ValueId v) {
         }
         case Op::FRsp: {
             const Xmm w = VRes(v);
-            const Src sa = Get(in.a);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                g.vcvtsd2ss(w, X(sa.reg), X(sa.reg));
-                g.vcvtss2sd(w, w, w);
-            } else {
-                LoadV(w, in.a);
-                toSingle(w, false);
-            }
+            avxOrSse(
+                in.a, w,
+                [&](const Xmm& a) {
+                    g.vcvtsd2ss(w, a, a);
+                    g.vcvtss2sd(w, w, w);
+                },
+                [&] { toSingle(w, false); });
             VDone(v, w);
             return true;
         }
@@ -427,11 +310,8 @@ bool Emitter::EmitFpNative(ValueId v) {
             const Xmm b1 = TakeV();
             if (sc.kind == SrcKind::Mem) {
                 g.movsd(b1, CtxAddr(sc.disp + 8, 64));
-            } else if (cpu.avx && sc.kind == SrcKind::Reg) {
-                g.vunpckhpd(b1, X(sc.reg), X(sc.reg));
             } else {
-                LoadV(b1, in.c);
-                g.unpckhpd(b1, b1);
+                avxOrSse(in.c, b1, [&](const Xmm& c) { g.vunpckhpd(b1, c, c); }, [&] { g.unpckhpd(b1, b1); });
             }
             const Src sa = Get(in.a);
             Xmm s = Xmm(0);
@@ -443,40 +323,37 @@ bool Emitter::EmitFpNative(ValueId v) {
                 g.addsd(s, b1);
             }
             const Xmm w = VRes(v);
-            const Src sb = Get(in.b);
-            if (cpu.avx && sb.kind == SrcKind::Reg) {
-                if (in.op == Op::PsSum0) g.vmovsd(w, X(sb.reg), s);
-                else g.vunpcklpd(w, X(sb.reg), s);
-            } else {
-                LoadV(w, in.b);
-                if (in.op == Op::PsSum0) g.movsd(w, s);
-                else g.unpcklpd(w, s);
-            }
+            avxOrSse(
+                in.b, w,
+                [&](const Xmm& b) {
+                    if (in.op == Op::PsSum0) g.vmovsd(w, b, s);
+                    else g.vunpcklpd(w, b, s);
+                },
+                [&] {
+                    if (in.op == Op::PsSum0) g.movsd(w, s);
+                    else g.unpcklpd(w, s);
+                });
             toSingle(w, true);
             VDone(v, w);
             return true;
         }
         case Op::PsMerge00: case Op::PsMerge01: case Op::PsMerge10: case Op::PsMerge11: {
             const Xmm w = VRes(v);
-            const Src sa = Get(in.a);
             const VOperand b = VRm(in.b);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                const Xmm a = X(sa.reg);
-                switch (in.op) {
-                    case Op::PsMerge00: g.vunpcklpd(w, a, b); break;
-                    case Op::PsMerge01: g.vshufpd(w, a, b, 2); break;
-                    case Op::PsMerge10: g.vshufpd(w, a, b, 1); break;
-                    default: g.vunpckhpd(w, a, b); break;
-                }
-            } else {
-                LoadV(w, in.a);
-                switch (in.op) {
-                    case Op::PsMerge00: g.unpcklpd(w, b); break;
-                    case Op::PsMerge01: g.shufpd(w, b, 2); break;
-                    case Op::PsMerge10: g.shufpd(w, b, 1); break;
-                    default: g.unpckhpd(w, b); break;
-                }
-            }
+            avxOrSse(
+                in.a, w,
+                [&](const Xmm& a) {
+                    if (in.op == Op::PsMerge00) g.vunpcklpd(w, a, b);
+                    else if (in.op == Op::PsMerge01) g.vshufpd(w, a, b, 2);
+                    else if (in.op == Op::PsMerge10) g.vshufpd(w, a, b, 1);
+                    else g.vunpckhpd(w, a, b);
+                },
+                [&] {
+                    if (in.op == Op::PsMerge00) g.unpcklpd(w, b);
+                    else if (in.op == Op::PsMerge01) g.shufpd(w, b, 2);
+                    else if (in.op == Op::PsMerge10) g.shufpd(w, b, 1);
+                    else g.unpckhpd(w, b);
+                });
             VDone(v, w);
             return true;
         }
@@ -508,16 +385,17 @@ bool Emitter::EmitFpNative(ValueId v) {
                 return true;
             }
             const Xmm w = VRes(v);
-            const Src sa = Get(in.a);
             const Src sb = Get(in.b);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                if (sb.kind == SrcKind::Mem) g.vmovlpd(w, X(sa.reg), CtxAddr(sb.disp, 64));
-                else g.vmovsd(w, X(sa.reg), VReg(in.b));
-            } else {
-                LoadV(w, in.a);
-                if (sb.kind == SrcKind::Mem) g.movlpd(w, CtxAddr(sb.disp, 64));
-                else g.movsd(w, VReg(in.b));
-            }
+            avxOrSse(
+                in.a, w,
+                [&](const Xmm& a) {
+                    if (sb.kind == SrcKind::Mem) g.vmovlpd(w, a, CtxAddr(sb.disp, 64));
+                    else g.vmovsd(w, a, VReg(in.b));
+                },
+                [&] {
+                    if (sb.kind == SrcKind::Mem) g.movlpd(w, CtxAddr(sb.disp, 64));
+                    else g.movsd(w, VReg(in.b));
+                });
             VDone(v, w);
             return true;
         }
@@ -540,16 +418,17 @@ bool Emitter::EmitFpNative(ValueId v) {
         }
         case Op::MakePair: {
             const Xmm w = VRes(v);
-            const Src sa = Get(in.a);
             const Src sb = Get(in.b);
-            if (cpu.avx && sa.kind == SrcKind::Reg) {
-                if (sb.kind == SrcKind::Mem) g.vmovhpd(w, X(sa.reg), CtxAddr(sb.disp, 64));
-                else g.vunpcklpd(w, X(sa.reg), VReg(in.b));
-            } else {
-                LoadV(w, in.a);
-                if (sb.kind == SrcKind::Mem) g.movhpd(w, CtxAddr(sb.disp, 64));
-                else g.unpcklpd(w, VReg(in.b));
-            }
+            avxOrSse(
+                in.a, w,
+                [&](const Xmm& a) {
+                    if (sb.kind == SrcKind::Mem) g.vmovhpd(w, a, CtxAddr(sb.disp, 64));
+                    else g.vunpcklpd(w, a, VReg(in.b));
+                },
+                [&] {
+                    if (sb.kind == SrcKind::Mem) g.movhpd(w, CtxAddr(sb.disp, 64));
+                    else g.unpcklpd(w, VReg(in.b));
+                });
             VDone(v, w);
             return true;
         }

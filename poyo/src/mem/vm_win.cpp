@@ -249,15 +249,6 @@ bool Commit(void* address, uint64_t size, Access access) noexcept {
     return VirtualAlloc(address, static_cast<SIZE_T>(size), MEM_COMMIT, PageProt(access)) != nullptr;
 }
 
-uint8_t* AllocateLarge(uint64_t size, bool) noexcept {
-    // Large pages on Windows need SeLockMemoryPrivilege; plain commit (physical pages on first touch).
-    return static_cast<uint8_t*>(VirtualAlloc(nullptr, static_cast<SIZE_T>(size), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-}
-
-void FreeLarge(uint8_t* p, uint64_t) noexcept {
-    if (p) VirtualFree(p, 0, MEM_RELEASE);
-}
-
 void AdviseHugePages(uint8_t*, uint64_t) noexcept {}
 
 void SetJitWritable(bool) noexcept {}

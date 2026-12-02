@@ -127,11 +127,6 @@ void FlushInstructionCache(const void* rx, uint64_t size) noexcept;
 // Commits a range inside a lazy SharedObject view or lazy Reservation::Private piece (page-aligned; no-op on POSIX).
 bool Commit(void* address, uint64_t size, Access access) noexcept;
 
-// Page-aligned private RW memory for big host-side buffers (snapshot shadow): demand-zero, released with FreeLarge.
-// `hugePages` asks for transparent huge pages where the OS takes a hint (Linux MADV_HUGEPAGE): random 64-byte
-// accesses over ~100 MiB otherwise miss the TLB on nearly every touch. Null on failure.
-uint8_t* AllocateLarge(uint64_t size, bool hugePages) noexcept;
-void FreeLarge(uint8_t* p, uint64_t size) noexcept;
 // Hints that [p, p + size) (page aligned, private anonymous memory) should use huge pages. No-op where unsupported.
 void AdviseHugePages(uint8_t* p, uint64_t size) noexcept;
 

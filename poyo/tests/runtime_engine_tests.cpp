@@ -3,9 +3,6 @@
 // the IR interpreter) and, where meaningful, compares the final State and memory with the reference interpreter.
 #include "runtime_test_util.h"
 
-#include "mem/snapshot.h"
-#include "runtime/rollback.h"
-
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -777,41 +774,6 @@ TEST(Runtime_Icbi) {
         s.gpr[4] = kF + 0x14;  // any address in the 32-byte line
         CHECK(m->engine->Call(s, kI).kind == ExitKind::Returned);
         CHECK_EQ(CallR3(*m, kF), 6u);
-    });
-}
-
-TEST(Runtime_SnapshotRestoreInvalidates) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        constexpr uint32_t kF = 0x80005000u, kP = 0x80006000u;
-        const poyo::SnapshotStore::Range range{0, 0x00100000u};
-        auto store = poyo::SnapshotStore::Create(m->mem().base(), &range, 1);
-        REQUIRE(store);
-        m->Load(ConstFn(kF, 1));
-        m->Load(StoreFn(kP));
-        CHECK_EQ(CallR3(*m, kF), 1u);
-        REQUIRE(store->Save(0));
-        const auto patch = [&](int32_t value) {
-            State s = NewState();
-            s.gpr[4] = kF;
-            s.gpr[5] = LiR3(value);
-            CHECK(m->engine->Call(s, kP).kind == ExitKind::Returned);
-        };
-        patch(2);
-        CHECK_EQ(CallR3(*m, kF), 2u);
-        // A bare restore rewrites the bytes but cannot know about compiled code.
-        REQUIRE(store->Restore(0));
-        CHECK_EQ(m->Read32(kF), LiR3(1));
-        CHECK_EQ(CallR3(*m, kF), 2u);
-        m->engine->InvalidateRange(kF, 4);
-        CHECK_EQ(CallR3(*m, kF), 1u);
-        // The runtime helper does both.
-        patch(3);
-        CHECK_EQ(CallR3(*m, kF), 3u);
-        poyo::SnapshotStore::Changed changed;
-        REQUIRE(poyo::rt::RestoreSnapshot(*m->engine, *store, 0, &changed));
-        CHECK(changed.count >= 1);
-        CHECK_EQ(CallR3(*m, kF), 1u);
     });
 }
 

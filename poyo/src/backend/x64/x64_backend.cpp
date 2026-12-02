@@ -60,7 +60,6 @@ public:
             SetFeature(c, f, HasFeature(c, f) && HasFeature(host, f));
         }
         cfg_.features = c;
-        cfg_.fpThunksOnly = o.fpThunksOnly;
         cfg_.interpThunk = o.interpThunk;
         cfg_.byteStats = o.byteStats;
 

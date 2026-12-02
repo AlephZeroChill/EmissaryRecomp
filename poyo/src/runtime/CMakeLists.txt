@@ -1,4 +1,4 @@
-# runtime: the Engine (dispatch, code cache, invalidation, hooks, rollback helper). Explicit source lists.
+# runtime: the Engine (dispatch, code cache, invalidation, hooks). Explicit source lists.
 # With -DPOYO_RUNTIME_NATIVE=OFF, the engine runs in IR-interpreter mode only.
 option(POYO_RUNTIME_NATIVE "Link the host's native backend into the runtime when it is available" ON)
 set(POYO_RUNTIME_BACKEND "")
@@ -14,7 +14,6 @@ find_package(Threads REQUIRED)
 poyo_library(poyo_runtime SOURCES
   runtime.cpp
   drive.cpp
-  rollback.cpp
   portable.cpp
   cache_io.cpp
   disk_cache.cpp

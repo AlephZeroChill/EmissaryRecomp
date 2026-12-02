@@ -7,9 +7,7 @@
 
 #include "mem/guest_map.h"
 #include "mem/layout.h"
-#include "mem/snapshot.h"
 #include "poyo/engine.h"
-#include "runtime/rollback.h"
 
 #include <chrono>
 #include <cstdio>
@@ -166,39 +164,6 @@ TEST(RuntimeMmio_StoresReachTheHandler) {
         CHECK(m->engine->Call(s, kCode).kind == ExitKind::Returned);
         CHECK(rec.stores.empty());
         CHECK_EQ(mem.MmioHost(kFifo)[0], 0u);
-    });
-}
-
-TEST(RuntimeMmio_SnapshotsIgnoreTheWindow) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        Recorder rec;
-        m->engine->SetStoreHandler(&Record, &rec);
-        auto storePtr = poyo::SnapshotStore::Create(m->mem().base());
-        REQUIRE(storePtr);
-        poyo::SnapshotStore& store = *storePtr;
-        Asm a(kCode);
-        a.lis(r6, static_cast<int16_t>(0xCC01));
-        a.LoadImm(r7, kData);
-        a.lwz(r5, 0, r7);
-        a.addi(r5, r5, 1);
-        a.stw(r5, 0, r7);                  // RAM: snapshotted
-        Emit(a, Opcode::Stw, r5, r6, -0x8000);  // MMIO: the handler only
-        a.blr();
-        a.Finish();
-        m->Load(a);
-        m->Write32(kData, 0);
-        store.Save(0);
-        State s = NewState();
-        for (int i = 0; i < 3; ++i) CHECK(m->engine->Call(s, kCode).kind == ExitKind::Returned);
-        CHECK_EQ(m->Read32(kData), 3u);
-        std::memcpy(m->mem().MmioHost(0xCC003000u), "\x0A\x0B\x0C\x0D", 4);  // device state: the embedder's own
-        CHECK(poyo::rt::RestoreSnapshot(*m->engine, store, 0));
-        CHECK_EQ(m->Read32(kData), 0u);
-        CHECK_EQ(m->mem().MmioHost(0xCC003000u)[0], 0x0Au);  // untouched by the restore
-        CHECK_EQ(rec.stores.size(), 3u);
-        CHECK(m->engine->Call(s, kCode).kind == ExitKind::Returned);
-        CHECK_EQ(m->Read32(kData), 1u);
     });
 }
 

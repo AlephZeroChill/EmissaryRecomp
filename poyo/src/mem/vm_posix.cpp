@@ -297,17 +297,6 @@ void AdviseHugePages(uint8_t* p, uint64_t size) noexcept {
 
 bool Commit(void*, uint64_t, Access) noexcept { return true; }
 
-uint8_t* AllocateLarge(uint64_t size, bool hugePages) noexcept {
-    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) return nullptr;
-    if (hugePages) AdviseHugePages(static_cast<uint8_t*>(p), size);
-    return static_cast<uint8_t*>(p);
-}
-
-void FreeLarge(uint8_t* p, uint64_t size) noexcept {
-    if (p) munmap(p, size);
-}
-
 void SetJitWritable(bool writable) noexcept {
 #if defined(__APPLE__)
     // Per thread, takes effect immediately (APRR / SPRR register switch, no syscall): enabled = executable, not

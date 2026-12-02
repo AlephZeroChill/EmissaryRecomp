@@ -301,12 +301,6 @@ TEST(x64_fp_ops_baseline) {
     RunAll(o, "baseline");
 }
 
-TEST(x64_fp_ops_thunks) {
-    backend::X64Options o;
-    o.fpThunksOnly = true;
-    RunAll(o, "thunks");
-}
-
 // SyncFpEnv in the middle of a region changes the rounding of what follows (both sides).
 TEST(x64_sync_fp_env) {
     Harness h;
@@ -406,9 +400,6 @@ TEST(x64_psq_ops) {
     backend::X64Options base;
     base.features = CpuFeatures{};
     PsqOps(base);
-    backend::X64Options thunks;
-    thunks.fpThunksOnly = true;
-    PsqOps(thunks);
 }
 
 // Native quantized loads / stores (x64_emit_psq.cpp) against the IR interpreter (isa::PsqLoadValue / PsqStoreValue):
@@ -996,7 +987,4 @@ TEST(x64_fp_psq_pack_unpack_boundaries) {
         }
     };
     run(backend::X64Options{}, "host");
-    backend::X64Options thunks;
-    thunks.fpThunksOnly = true;
-    run(thunks, "thunks");
 }
