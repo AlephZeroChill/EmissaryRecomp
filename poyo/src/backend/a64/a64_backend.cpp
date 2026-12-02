@@ -87,7 +87,8 @@ public:
             return false;
         }
         const uint64_t base = reinterpret_cast<uint64_t>(exec.Executable(at));
-        out.relocs = rc.relocs;
+        out.relocs.clear();
+        out.relocs.reserve(rc.patches.size());
         for (const Patch& p : rc.patches) {
             uint32_t& w = words[p.pos / 4];
             if (p.kind == Patch::Adrp) {
@@ -100,7 +101,7 @@ public:
                 const uint32_t v = static_cast<uint32_t>(pages);
                 w |= ((v & 3u) << 29) | (((v >> 2) & 0x7FFFFu) << 5);
                 words[p.pos / 4 + 1] |= static_cast<uint32_t>(target & 0xFFFu) << 10;  // ldrb: unscaled imm12
-                out.relocs.push_back(backend::Reloc{p.pos, backend::RelocKind::A64Adrp, p.aux});
+                out.relocs.push_back(backend::Reloc{p.pos, p.aux, backend::RelocKind::A64Adrp});
             } else {
                 const int64_t delta = static_cast<int64_t>(p.aux) - static_cast<int64_t>(at) - p.pos;
                 if (!Emitter::BRelInRange(delta)) {
@@ -108,7 +109,7 @@ public:
                     return false;
                 }
                 w |= static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFu;
-                out.relocs.push_back(backend::Reloc{p.pos, backend::RelocKind::A64Branch26, p.aux});
+                out.relocs.push_back(backend::Reloc{p.pos, p.aux, backend::RelocKind::A64Branch26});
             }
         }
         exec.BeginWrite();

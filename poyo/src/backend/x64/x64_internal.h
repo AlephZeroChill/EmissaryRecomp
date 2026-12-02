@@ -88,21 +88,6 @@ enum HelperStub : uint32_t {
 };
 static_assert(kStubCount <= 16);
 
-// Abs64 relocation symbols (Reloc::symbol): runtime entry points and thunks. Op thunks: kSymOpThunk + ir::Op.
-enum Symbol : uint32_t {
-    kSymLookup = 1,
-    kSymHook,
-    kSymHookFallback,
-    kSymDcbz,
-    kSymInvalidate,
-    kSymInterp,
-    kSymHelper,
-    kSymSyncFpEnv,
-    kSymStore,
-    kSymGqrWrite,
-    kSymOpThunk = 0x1000,
-};
-
 struct Fixup {
     uint32_t field;   // offset of the rel32 field in the emitted bytes
     uint32_t next;    // offset of the next instruction (the field is target - (rx + next))
@@ -150,8 +135,8 @@ public:
     void JmpCode(uint32_t codeOffset);                 // jmp rel32 to a code-arena offset
     void JccCode(int cc, uint32_t codeOffset);         // jcc rel32 (cc = x86 condition nibble)
     void CallCode(uint32_t codeOffset);                // call rel32 to a code-arena offset
-    void MovAbs(const Reg64& r, const void* p, uint32_t symbol);  // movabs, recorded as Abs64
-    void CallAbs(const void* fn, uint32_t symbol);     // movabs rax, fn; call rax
+    void MovAbs(const Reg64& r, const void* p);
+    void CallAbs(const void* fn);  // movabs rax, fn; call rax
     // dispatch(pc): NPC = eax = pc, then jump through the dispatch table (rcx, rdx clobbered). eax must be word
     // aligned; an unfetchable one goes to the fetch exit (jit_abi.h).
     void DispatchStatic(uint32_t pc);  // pc must be fetchable (a static target is checked at compile time)

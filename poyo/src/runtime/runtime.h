@@ -15,10 +15,9 @@
 //   activations_ every live Run / Call activation (Entry) of every host thread and fiber, for reclamation (jit_abi.h
 //               "Reclamation"): running_ counts those whose compiled code may be running; reclaiming_ stops them at
 //               their next C++ boundary (worldCv_).
-//   disk_       the disk cache (disk_cache.h; its own lock), null without EngineOptions::diskCacheDir or a backend.
 //   workers_    Precompile threads (precompile.cpp), guarded by poolMu_ (never held with mutex_ the other way round:
 //               poolMu_ is never taken while holding mutex_). Workers compile into their own scratch ExecMemory
-//               outside mutex_, turn the region into a portable record and install it under mutex_.
+//               outside mutex_, turn the region into a portable record and stage it under mutex_.
 // Lock-free state: the dispatch table (release stores by the lock holder, compiled code reads), validity bytes
 // (data arena, release stores), Region::alive (IR regions), stopEpoch_, active_.
 #pragma once
@@ -86,7 +85,7 @@ struct Region {
 
 // An invalidated native region whose code bytes still live in the arena until the next reclaim. Self-modifying /
 // toggling code (e.g. Gecko patches that flip a word between two values across a frame) revives in O(ranges) without
-// disk-cache I/O, arena allocation, relocation, or recompilation.
+// arena allocation, relocation, or recompilation.
 struct ParkedRegion {
     uint32_t entryPc = 0;
     uint32_t canon = 0;
@@ -112,7 +111,6 @@ enum class Pending : uint8_t {
 };
 
 class Runtime;
-class DiskCache;
 struct RegionRecord;
 
 // One Run / Call activation (on the C++ stack of Run / Call). State::scratch[kSlotRuntime] points at it.
@@ -145,12 +143,8 @@ struct EngineCounters {
     uint64_t reclaims = 0;
     uint64_t irFallbacks = 0;
     uint64_t shrinks = 0;
-    uint64_t precompiled = 0;   // regions compiled by Precompile workers and installed
+    uint64_t precompiled = 0;        // regions compiled by Precompile workers and staged
     uint64_t precompileSkipped = 0;  // Precompile pcs that already had code / a hook / no longer matched memory
-    uint64_t diskLoaded = 0;    // regions installed from the disk cache
-    uint64_t diskRejected = 0;  // cache records for the pc whose words did not match memory (or were corrupt)
-    uint64_t diskStored = 0;    // records handed to the disk cache writer
-    uint64_t unportable = 0;    // regions that could not be made portable (not persisted)
     uint64_t worldStops = 0;       // reclaims with activations alive (every activation brought to a boundary)
     uint64_t framesRewritten = 0;  // host-return slots pointed at the stale-return stub
     uint64_t lastWorldStopNs = 0;  // the last such reclaim: waiting for the activations, walking, resetting
@@ -179,9 +173,9 @@ public:
     void SetTimebase(TimebaseFn timebase, void* user) noexcept override;
     void RequestStop() noexcept override;
     void Flush() noexcept override;
-    void Precompile(const uint32_t* pcs, size_t count) noexcept override;
+    void Precompile(const uint32_t* pcs, size_t count, bool highPriority = false) noexcept override;
+    size_t DrainExecutedPcs(std::vector<uint32_t>& out) noexcept override;
     void WaitForPrecompile() noexcept override;
-    void FlushDiskCache() noexcept override;
     CompileStats GetCompileStats() const noexcept override;
 
     // C entry points (jit_abi.h): the C++ boundaries of compiled code.
@@ -192,7 +186,6 @@ public:
     GqrStats GqrStatsSnapshot() const noexcept;
 
     bool native() const noexcept { return backend_ != nullptr; }
-    const DiskCache* diskCache() const noexcept { return disk_.get(); }
     EngineCounters counters() const noexcept;
 
 private:
@@ -354,29 +347,19 @@ private:
     void SdaDependLocked(Region& r, uint8_t mask) noexcept;
     backend::RuntimeSymbols MakeRuntimeSymbols() const noexcept;
 
-    // ---- ahead of time / disk cache (precompile.cpp)
-    void OpenDiskCache() noexcept;
-    // Installs a portable region whose words still match memory. Null when the pc already has code or a hook, the
-    // words changed, or (with *full) the arena is full.
+    // ---- ahead-of-time precompilation (precompile.cpp)
+    // Installs a staged region whose guest code still matches memory. Null when the pc already has code or a hook,
+    // the words changed, or (with *full) the arena is full.
     Region* InstallLocked(const RegionRecord& rec, bool* full) noexcept;
-    // Reads and parses the disk records for pc (file I/O only: no guest memory, no engine lock needed).
-    void ReadCandidates(uint32_t pc, std::vector<RegionRecord>& out) noexcept;
-    // Under mutex_: the candidate whose words match guest memory now (null: none).
-    const RegionRecord* PickLocked(uint32_t pc, const std::vector<RegionRecord>& cands) noexcept;
-    Region* LoadFromDiskLocked(uint32_t pc, bool* full) noexcept;
-    // Builds the record of a region compiled at `code` (in `exec` with `stubs`, validity byte `validity`) from f and
-    // the shape (words) discovered from the same bytes; false when it is not portable or the words differ from the
-    // ones the build read.
-    bool MakeRecord(const ir::Function& f, const frontend::RegionOptions& opt, uint64_t requestHash,
-                    const backend::CompiledCode& code, ExecMemory& exec, const backend::StubOffsets& stubs,
-                    uint32_t validity, frontend::RegionShape&& shape, RegionRecord& out,
-                    uint32_t (*linkSlot)(void*, uint32_t) noexcept = nullptr, void* linkSlotUser = nullptr) noexcept;
-    void Persist(const RegionRecord& rec) noexcept;
+    // Builds a staged record of a region compiled at `code` (in scratch `exec` with validity byte `validity`) from `f`
+    // and `shape`; false when the ranges are empty or wrap.
+    bool MakeRecord(const ir::Function& f, backend::CompiledCode&& code, const ExecMemory& exec, uint32_t validity,
+                    frontend::RegionShape&& shape, RegionRecord& out) noexcept;
     void StartWorkersLocked() noexcept;  // under poolMu_
     void WorkerLoop(Worker* w) noexcept;
     void PrecompileOne(Worker& w, uint32_t pc) noexcept;
     bool EnsureWorkerExec(Worker& w) noexcept;
-    // 1: compiled into `out`; 0: pc already has code / a hook; -1: failed (not portable, words changed ...).
+    // 1: compiled into `out`; 0: pc already has code / a hook; -1: failed (words changed ...).
     int CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept;
     // Under mutex_: false when the pc has code or a hook; else discovers & snapshots.
     bool SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, frontend::RegionShape& shape,
@@ -429,9 +412,9 @@ private:
         fgWaiters_.fetch_add(1, std::memory_order_acq_rel);
         lock.lock();
         fgWaiters_.fetch_sub(1, std::memory_order_release);
-        // A background worker held mutex_ during an active foreground frame/burst: ask background workers to step aside
-        // for 2 ms so the rest of the current frame/OSLink burst runs uncontended.
-        bgBackoffUntilNs_.store(MonoNowNs() + 2'000'000ull, std::memory_order_release);
+        // A background worker held mutex_ during a foreground burst: step aside briefly so the foreground lookup or
+        // store completes uncontended without stretching precompile queues into active gameplay.
+        bgBackoffUntilNs_.store(MonoNowNs() + 150'000ull, std::memory_order_release);
         return lock;
     }
     std::unique_lock<std::mutex> LockBackground() const noexcept {
@@ -440,7 +423,7 @@ private:
             if (until != 0) {
                 const uint64_t now = MonoNowNs();
                 if (now < until) {
-                    std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(until - now, 2'000'000ull)));
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(until - now, 150'000ull)));
                     continue;
                 }
                 bgBackoffUntilNs_.store(0, std::memory_order_relaxed);
@@ -478,6 +461,7 @@ private:
     // executable arena, packed contiguously in execution order (callers adjacent to callees).
     FlatMap stagedMap_;
     std::vector<std::unique_ptr<RegionRecord>> staged_;
+    std::vector<uint32_t> executedPcs_;  // guest PCs newly entering native execution (drained by DrainExecutedPcs)
     Entry* activations_ = nullptr;
     std::atomic<bool> reclaiming_{false};
     std::condition_variable worldCv_;  // with mutex_: inCode / reclaiming_ changes
@@ -497,15 +481,11 @@ private:
     std::atomic<uint8_t> sdaDynamic_{0};
     std::atomic<uint32_t> sdaValue_[2]{};
 
-    std::unique_ptr<DiskCache> disk_;
-    mutable std::mutex statsMu_;  // counters updated without mutex_ (leaf lock)
-    uint64_t diskRejected_ = 0;
-    uint64_t diskStored_ = 0;
-    uint64_t unportableWorker_ = 0;
-
     std::mutex poolMu_;
     std::condition_variable poolWake_, poolIdle_;
-    std::deque<uint32_t> jobs_;
+    std::deque<uint32_t> hotJobs_;  // FIFO priority lane (hot-PC profiles, truncated continuations)
+    std::deque<uint32_t> jobs_;     // background speculative lane (drained only after hotJobs_ is empty)
+    FlatMap truncatedFollowed_;     // canonical pcs already enqueued by precompileTruncatedExits (guarded by poolMu_)
     uint32_t busy_ = 0;
     bool poolStop_ = false;
     std::vector<std::unique_ptr<Worker>> workerState_;

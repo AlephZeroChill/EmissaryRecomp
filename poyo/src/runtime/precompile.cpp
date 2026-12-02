@@ -1,40 +1,29 @@
-// Poyo runtime: ahead-of-time compilation and the disk cache's use by the engine.
+// Poyo runtime: ahead-of-time background compilation (Precompile workers).
 //
 // Threads. Precompile queues pcs for worker threads (EngineOptions::compileThreads). A worker compiles into its own
 // scratch ExecMemory (same stubs, so the same stub offsets and constants), without the engine lock; the result is
-// made portable (portable.h) and installed under the lock into the engine's arena exactly like a disk-cache record:
-// compare the guest words with memory, allocate, copy, relocate, publish, register. The engine's own on-demand
-// compiles stay under the lock (unchanged); each of them is persisted too.
+// staged in RAM until first execution, then installed under the lock into the engine's arena: verify the 128-bit guest
+// code hash against memory, allocate, copy, relocate, publish, register.
 //
-// Words. A record carries the guest words its code was compiled from (DiscoverRegion's), and is dropped unless that
-// discovery gives the same content hash and ranges as the build. Workers never read guest memory without the engine
-// lock (slow-path guest stores write it under the lock): under the lock they discover the region and copy its span of
-// guest bytes into a private snapshot, then build from the snapshot's bus. Disk records are read from the file
-// outside the lock and compared with memory under it. Install compares the stored words with memory under the lock.
-// Loads do not rediscover: equal words at the stored pcs make discovery (a function of entry pc, options and the words
-// it decodes) reproduce the same region, so a word comparison is the whole proof.
+// Validation. A staged record carries a 128-bit hash of the guest words its code was compiled from (DiscoverRegion's),
+// and is dropped if guest memory changes before install. Workers never read guest memory without the engine lock
+// (slow-path guest stores write it under the lock): under the lock they discover the region and copy its span of guest
+// bytes into a private snapshot, then build from the snapshot's bus.
 #include "runtime/runtime.h"
 
 #include "base/base.h"
-#include "base/cpu_features.h"
-#include "base/hash.h"
 #include "ir/passes.h"
 #include "ir/pipeline.h"
 #include "ir/regalloc.h"
 #include "ir/verify.h"
 #include "mem/guest_map.h"
 #include "mem/layout.h"
-#include "runtime/disk_cache.h"
-#include "runtime/introspect.h"
 #include "runtime/jit_abi.h"
 #include "runtime/portable.h"
 
 #include <algorithm>
-#include <bit>
 #include <iterator>
-#include <cinttypes>
 #include <cstddef>
-#include <cstdio>
 #if defined(__linux__)
 #include <sched.h>
 #include <sys/resource.h>
@@ -69,7 +58,6 @@ void LowerWorkerPriority() noexcept {
 #endif
 }
 
-constexpr uint32_t kCacheFormat = 8;
 // Each worker compiles one region at a time into a small reusable scratch arena and passes the engine arena's full
 // capacity through RegionEnv::targetArenaCapacity (so AArch64 picks identical branch forms without allocating 256 MiB
 // per worker). The scratch arena is reset before every compile, so only the stubs plus one region's pages are touched.
@@ -107,163 +95,10 @@ bool SameRanges(const std::vector<ir::CodeRange>& a, const std::vector<ir::CodeR
     return true;
 }
 
-const char* HostTag() noexcept {
-#if POYO_HOST_X64
-#if defined(_WIN32)
-    return "x64-win";
-#elif defined(__APPLE__)
-    return "x64-macos";
-#else
-    return "x64-linux";
-#endif
-#else
-#if defined(_WIN32)
-    return "a64-win";
-#elif defined(__APPLE__)
-    return "a64-macos";
-#else
-    return "a64-linux";
-#endif
-#endif
-}
-
-// Everything compiled code depends on besides the guest words it was compiled from.
-uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& exec, const io::ModuleIdentity& module,
-                          uint32_t gatherPipe, bool mapLowBranchesToMem1) noexcept {
-    Hasher h(0x504F594F43414348ull);  // "POYOCACH"
-    h.Add32(kCacheFormat);
-    for (const char* t = HostTag(); *t; ++t) h.Add32(static_cast<uint8_t>(*t));
-    h.Add32(frontend::kFrontendVersion);
-    // Engine build: the module holding the backends (any rebuild retires the directory).
-    h.Add64(module.size);
-    h.Add64(module.mtime);
-    // ABI: State layout, scratch slots, pinned-register biases, guest memory layout, sentinel.
-    h.Add32(sizeof(State));
-    h.Add32(offsetof(State, cr));
-    h.Add32(offsetof(State, lr));
-    h.Add32(offsetof(State, fpr));
-    h.Add32(offsetof(State, scratch));
-    h.Add32(offsetof(State, spr));
-    h.Add32(abi::kScratchSlots);
-    h.Add32(abi::kSlotSpill);
-    h.Add32(static_cast<uint32_t>(abi::kCtxBiasX64));
-    h.Add32(static_cast<uint32_t>(abi::kCtxBiasA64));
-    h.Add32(abi::kSentinelPc);
-    h.Add64(static_cast<uint64_t>(layout::kDispatchOffset));
-    h.Add64(static_cast<uint64_t>(layout::kPolicyOffset));
-    h.Add64(static_cast<uint64_t>(layout::kDirtyOffset));
-    h.Add64(static_cast<uint64_t>(layout::kCodeMapOffset));
-    h.Add32(layout::kWindowMask);
-    h.Add32(static_cast<uint32_t>(ir::Op::Count));
-    h.Add64(HostSymbols::Get().fingerprint());
-    // The stubs' placement and the backend's constants (Stub / Const relocations are relative to them).
-    for (uint32_t v : {stubs.compileStub, stubs.exitStub, stubs.sentinelStub, stubs.hookStub, stubs.hookMismatch,
-                       stubs.hookGo, stubs.leafHookFallback, stubs.staleReturnStub, stubs.trampoline,
-                       stubs.end, stubs.constData, stubs.dataEnd, stubs.gqrTable, stubs.sdaTable})
-        h.Add32(v);
-    for (uint32_t v : stubs.helpers) h.Add32(v);
-    // The arena's capacity (code forms may depend on it; records are only placed into arenas of the same size).
-    h.Add64(exec.codeCapacity());
-    h.AddBytes(exec.Data(stubs.constData), stubs.dataEnd - stubs.constData);
-    // CPU features the x86-64 backend may use (CreateX64Backend: HostCpuFeatures, masked by what CPUID reports).
-    const CpuFeatures& host = HostCpuFeatures();
-    const CpuFeatures detected = DetectCpuFeatures();
-    uint32_t mask = 0;
-    for (int i = 0; i < static_cast<int>(CpuFeature::Count); ++i) {
-        const auto f = static_cast<CpuFeature>(i);
-        if (HasFeature(host, f) && HasFeature(detected, f)) mask |= 1u << i;
-    }
-    h.Add32(mask);
-    // The write-gather pipe: stores to its constant address compile to inline appends (backend.h RegionEnv).
-    h.Add32(gatherPipe & layout::kWindowMask);
-    h.Add32(mapLowBranchesToMem1 ? 1u : 0u);
-    return h.Finish();
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
-// Disk cache
-
-void Runtime::OpenDiskCache() noexcept {
-    const io::ModuleIdentity module = io::CurrentModuleIdentity();
-    if (!module.ok) return;  // no way to tell engine builds apart: no cache
-    const uint64_t fp = CacheFingerprint(stubs_, *exec_, module, pipe_, options_.mapLowBranchesToMem1);
-    char dir[64];
-    std::snprintf(dir, sizeof dir, "%s-%016" PRIx64, HostTag(), fp);
-    disk_ = DiskCache::Open(options_.diskCacheDir, dir, fp, nullptr);
-}
-
-void Runtime::ReadCandidates(uint32_t pc, std::vector<RegionRecord>& out) noexcept {
-    out.clear();
-    std::vector<DiskCache::Entry> entries;
-    disk_->Candidates(pc, entries);
-    std::vector<uint8_t> body;
-    uint64_t bad = 0;
-    for (const DiskCache::Entry& e : entries) {
-        RegionRecord r;
-        if (disk_->ReadBody(e, body) && ParseRecord(body.data(), body.size(), r) && r.entryPc == pc &&
-            r.requestHash == e.requestHash)
-            out.push_back(std::move(r));
-        else
-            ++bad;
-    }
-    if (bad) {
-        std::lock_guard<std::mutex> lock(statsMu_);
-        diskRejected_ += bad;
-    }
-}
-
-const RegionRecord* Runtime::PickLocked(uint32_t pc, const std::vector<RegionRecord>& cands) noexcept {
-    if (cands.empty()) return nullptr;
-    uint64_t want = 0;
-    bool filter = false;
-    if (cands.size() > 1) {
-        // Several versions of the code at this pc: try those whose hash matches memory under the default options
-        // first (a cheap discovery instead of a word comparison per candidate).
-        frontend::RegionShape shape;
-        if (frontend::DiscoverRegion(bus_, pc, BaseRegionOptions(), shape)) {
-            want = shape.contentHash;
-            filter = true;
-        }
-    }
-    uint64_t rejected = 0;
-    const RegionRecord* found = nullptr;
-    int bestSpec = -1;
-    const uint8_t knownGqr = static_cast<uint8_t>(gqr_.known & ~gqr_.dynamic);
-    const uint8_t knownSda = static_cast<uint8_t>(gqr_.sdaKnown & ~gqr_.sdaDynamic);
-    const uint8_t nonZeroSda = static_cast<uint8_t>((gqr_.sdaValue[0] != 0 ? 1u : 0u) |
-                                                    (gqr_.sdaValue[1] != 0 ? 2u : 0u));
-    // Prefer candidates with more specialized SDA/GQR assumptions when multiple valid records exist for `pc`.
-    for (int pass = filter ? 0 : 1; pass < 2 && !found; ++pass) {
-        for (const RegionRecord& r : cands) {
-            if (filter) {
-                uint64_t expected = r.gqrMask ? GqrRequestHash(want, r.gqrMask, r.gqrAssumed) : want;
-                if (r.sdaMask) expected = SdaRequestHash(expected, r.sdaMask, r.sdaAssumed);
-                if ((pass == 0) != (r.requestHash == expected)) continue;
-            }
-            if (!GqrHoldsLocked(r.gqrMask, r.gqrAssumed)) continue;  // compiled under other GQR values (gqr.h)
-            if (!SdaHoldsLocked(r.sdaMask, r.sdaAssumed)) continue;  // compiled under other r2/r13 values
-            // Skip records compiled before GQR or r2/r13 initialized if those registers are now known and specializable.
-            if ((r.unspecGqrMask & knownGqr) != 0) continue;
-            if ((r.unspecSdaMask & knownSda & nonZeroSda) != 0) continue;
-            const int spec = std::popcount(r.sdaMask) * 16 + std::popcount(r.gqrMask);
-            if (spec <= bestSpec) continue;
-            if (RecordMatches(bus_, r)) {
-                found = &r;
-                bestSpec = spec;
-                if (cands.size() == 1) break;
-            } else {
-                ++rejected;
-            }
-        }
-    }
-    if (rejected) {
-        std::lock_guard<std::mutex> lock(statsMu_);
-        diskRejected_ += rejected;
-    }
-    return found;
-}
+// Portable record staging & installation
 
 Region* Runtime::InstallLocked(const RegionRecord& rec, bool* full) noexcept {
     *full = false;
@@ -309,95 +144,64 @@ Region* Runtime::InstallLocked(const RegionRecord& rec, bool* full) noexcept {
     return &r;
 }
 
-Region* Runtime::LoadFromDiskLocked(uint32_t pc, bool* full) noexcept {
-    *full = false;
-    if (!disk_->HasPc(pc)) return nullptr;
-    std::vector<RegionRecord> cands;
-    ReadCandidates(pc, cands);
-    const RegionRecord* rec = PickLocked(pc, cands);
-    if (!rec) return nullptr;
-    Region* r = InstallLocked(*rec, full);
-    if (r) {
-        ++counters_.diskLoaded;
-        ++counters_.nativeRegions;
-    }
-    return r;
-}
-
-bool Runtime::MakeRecord(const ir::Function& f, const frontend::RegionOptions& opt, uint64_t requestHash,
-                         const backend::CompiledCode& code, ExecMemory& exec, const backend::StubOffsets& stubs,
-                         uint32_t validity, frontend::RegionShape&& shape, RegionRecord& out,
-                         uint32_t (*linkSlot)(void*, uint32_t) noexcept, void* linkSlotUser) noexcept {
-    if (shape.contentHash != f.contentHash || !SameRanges(shape.code, f.code) || shape.code.empty()) return false;
+bool Runtime::MakeRecord(const ir::Function& f, backend::CompiledCode&& code, const ExecMemory& exec,
+                         uint32_t validity, frontend::RegionShape&& shape, RegionRecord& out) noexcept {
+    if (!SameRanges(shape.code, f.code) || shape.code.empty() || code.size == 0) return false;
     for (const ir::CodeRange& c : shape.code)
         if (c.end <= c.start) return false;  // wraps the address space
-    Placement at;
-    at.exec = &exec;
-    at.stubs = stubs;
-    at.validity = validity;
-    at.linkSlot = linkSlot;
-    at.linkSlotUser = linkSlotUser;
-    if (!MakePortable(code, at, out.native)) return false;
+    const uint8_t* hotSrc = exec.Executable(code.offset);
+    out.native.bytes.assign(hotSrc, hotSrc + code.size);
+    if (code.coldSize > 0) {
+        const uint8_t* coldSrc = exec.Executable(code.coldOffset);
+        out.native.coldBytes.assign(coldSrc, coldSrc + code.coldSize);
+    } else {
+        out.native.coldBytes.clear();
+    }
+    out.native.relocs = std::move(code.relocs);
+    out.native.scratchValidity = validity;
     out.entryPc = f.entryPc;
     out.gqrMask = f.gqrMask;
     for (uint32_t n = 0; n < 8; ++n) out.gqrAssumed[n] = (f.gqrMask >> n) & 1u ? f.gqrAssumed[n] : 0u;
     out.sdaMask = f.sdaMask;
     for (uint32_t k = 0; k < 2; ++k) out.sdaAssumed[k] = (f.sdaMask >> k) & 1u ? f.sdaAssumed[k] : 0u;
-    uint64_t req = f.gqrMask ? GqrRequestHash(requestHash, f.gqrMask, f.gqrAssumed) : requestHash;
-    if (out.sdaMask) req = SdaRequestHash(req, out.sdaMask, out.sdaAssumed);
-    out.requestHash = req;
-    out.contentHash = f.contentHash;
-    out.options = opt;
     out.code = std::move(shape.code);
-    out.words = std::move(shape.words);
+    out.codeHash = HashHostWords(shape.words, 0);
+    out.codeHash2 = HashHostWords(shape.words, kRecordHashSeed2);
     return true;
-}
-
-void Runtime::Persist(const RegionRecord& rec) noexcept {
-    if (!disk_) return;
-    std::vector<uint8_t> body;
-    SerializeRecord(rec, body);
-    disk_->Put(rec.entryPc, rec.requestHash, std::move(body));
-    std::lock_guard<std::mutex> lock(statsMu_);
-    ++diskStored_;
-}
-
-void Runtime::FlushDiskCache() noexcept {
-    if (disk_) disk_->Flush();
 }
 
 CompileStats Runtime::GetCompileStats() const noexcept {
     CompileStats s;
-    {
-        auto lock = LockForeground();
-        s.compiled = counters_.nativeRegions - counters_.diskLoaded;
-        s.precompiled = counters_.precompiled;
-        s.diskLoaded = counters_.diskLoaded;
-        s.unportable = counters_.unportable;
-        s.precompileSkipped = counters_.precompileSkipped;
-    }
-    {
-        std::lock_guard<std::mutex> lock(statsMu_);
-        s.diskRejected = diskRejected_;
-        s.diskStored = diskStored_;
-        s.unportable += unportableWorker_;
-    }
-    s.diskCache = disk_ != nullptr;
-    if (disk_) s.diskEntries = disk_->stats().entries;
+    auto lock = LockForeground();
+    s.compiled = counters_.nativeRegions;
+    s.precompiled = counters_.precompiled;
+    s.precompileSkipped = counters_.precompileSkipped;
     return s;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Precompile workers
 
-void Runtime::Precompile(const uint32_t* pcs, size_t count) noexcept {
+void Runtime::Precompile(const uint32_t* pcs, size_t count, bool highPriority) noexcept {
     if (count == 0) return;
     std::lock_guard<std::mutex> lock(poolMu_);
     if (poolStop_) return;
-    // Small batches (e.g. a just-linked scene, fighter, or stage module) preempt large monolith backlogs, while large
-    // batches append in FIFO order so boot/core code finishes ahead of later multi-megabyte gameplay modules.
+    // Two-lane scheduling:
+    //  - `hotJobs_`: explicit high-priority batches (executed-PC profiles). Small batches (<= 1024, e.g. a newly-linked
+    //    menu/fighter/stage module or a giant module's init prefix) preempt to the front (preserving order) so they are
+    //    ready before the imminent scene frame, while giant monolith backlogs append FIFO.
+    //  - `jobs_` (cold lane, drained only after `hotJobs_` empties): small batches (<= 2048) preempt large backlogs.
+    constexpr size_t kHotPreemptMax = 1024;
     constexpr size_t kPreemptMax = 2048;
-    if (count <= kPreemptMax) {
+    if (highPriority) {
+        if (count <= kHotPreemptMax) {
+            for (size_t i = count; i-- > 0;)
+                if (!(pcs[i] & 3u) && guest::IsFetchable(pcs[i])) hotJobs_.push_front(pcs[i]);
+        } else {
+            for (size_t i = 0; i < count; ++i)
+                if (!(pcs[i] & 3u) && guest::IsFetchable(pcs[i])) hotJobs_.push_back(pcs[i]);
+        }
+    } else if (count <= kPreemptMax) {
         for (size_t i = count; i-- > 0;)
             if (!(pcs[i] & 3u) && guest::IsFetchable(pcs[i])) jobs_.push_front(pcs[i]);
     } else {
@@ -408,20 +212,30 @@ void Runtime::Precompile(const uint32_t* pcs, size_t count) noexcept {
     poolWake_.notify_all();
 }
 
+size_t Runtime::DrainExecutedPcs(std::vector<uint32_t>& out) noexcept {
+    auto lock = LockForeground();
+    const size_t n = executedPcs_.size();
+    if (n != 0) {
+        out.insert(out.end(), executedPcs_.begin(), executedPcs_.end());
+        executedPcs_.clear();
+    }
+    return n;
+}
+
 void Runtime::WaitForPrecompile() noexcept {
     std::unique_lock<std::mutex> lock(poolMu_);
-    poolIdle_.wait(lock, [&] { return (jobs_.empty() && busy_ == 0) || workers_.empty(); });
+    poolIdle_.wait(lock, [&] { return (hotJobs_.empty() && jobs_.empty() && busy_ == 0) || workers_.empty(); });
 }
 
 void Runtime::StartWorkersLocked() noexcept {
     if (!workers_.empty()) return;
     uint32_t n = options_.compileThreads;
     if (n == 0) {
-        // Keep background compilation conservative so it never starves the game, GPU, or audio threads on 4-8 core
-        // machines (1 thread on <=7 cores, 2 threads on 8+ cores). Callers wanting aggressive offline AOT can set
-        // compileThreads explicitly.
+        // Keep background compilation conservative so it never starves the game, GPU, or audio threads on 2C4T / 4C
+        // laptops and Windows (1 thread on <=7 logical threads, scaling gently at avail/4 up to 4 on 16+ threads so
+        // cold Run 1 queues finish before gameplay begins). Callers can override via EngineOptions::compileThreads.
         const uint32_t avail = AvailableHardwareThreads();
-        n = avail >= 8 ? 2u : 1u;
+        n = std::clamp(avail / 4u, 1u, 4u);
     }
     n = std::min<uint32_t>(n, 16);
     for (uint32_t i = 0; i < n; ++i) workerState_.push_back(std::make_unique<Worker>());
@@ -435,7 +249,9 @@ void Runtime::StopWorkers() noexcept {
     {
         std::lock_guard<std::mutex> lock(poolMu_);
         poolStop_ = true;
+        hotJobs_.clear();
         jobs_.clear();
+        truncatedFollowed_.Clear();
     }
     poolWake_.notify_all();
     for (std::thread& t : workers_) t.join();
@@ -449,16 +265,22 @@ void Runtime::WorkerLoop(Worker* w) noexcept {
     LowerWorkerPriority();
     std::unique_lock<std::mutex> lock(poolMu_);
     for (;;) {
-        poolWake_.wait(lock, [&] { return poolStop_ || !jobs_.empty(); });
+        poolWake_.wait(lock, [&] { return poolStop_ || !hotJobs_.empty() || !jobs_.empty(); });
         if (poolStop_) break;
-        const uint32_t pc = jobs_.front();
-        jobs_.pop_front();
+        uint32_t pc = 0;
+        if (!hotJobs_.empty()) {
+            pc = hotJobs_.front();
+            hotJobs_.pop_front();
+        } else {
+            pc = jobs_.front();
+            jobs_.pop_front();
+        }
         ++busy_;
         lock.unlock();
         PrecompileOne(*w, pc);
         lock.lock();
         --busy_;
-        if (jobs_.empty() && busy_ == 0) poolIdle_.notify_all();
+        if (hotJobs_.empty() && jobs_.empty() && busy_ == 0) poolIdle_.notify_all();
     }
 }
 
@@ -502,9 +324,21 @@ Runtime::Worker::~Worker() noexcept = default;
 bool Runtime::SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, frontend::RegionShape& shape,
                              Snapshot& snap, bool* present) noexcept {
     const uint32_t canon = guest::Canonical(pc);
-    *present = FindHookLocked(canon) != nullptr || stagedMap_.Find(canon) != FlatMap::kNone ||
-               pcMap_.Find(canon) != FlatMap::kNone;
-    if (*present) return false;
+    if (FindHookLocked(canon) != nullptr || pcMap_.Find(canon) != FlatMap::kNone) {
+        *present = true;
+        return false;
+    }
+    const uint32_t sidx = stagedMap_.Find(canon);
+    if (sidx != FlatMap::kNone) {
+        if (staged_[sidx] && RecordMatches(bus_, *staged_[sidx])) {
+            *present = true;
+            return false;
+        }
+        // Stale staged record (e.g. .rel reloaded or Gecko C2 patched it): drop it and re-precompile fresh code.
+        staged_[sidx].reset();
+        stagedMap_.Erase(canon);
+    }
+    *present = false;
     if (!hookPcsSnap_) hookPcsSnap_ = std::make_shared<std::vector<uint32_t>>(hookPcs_);
     snap.hooks = hookPcsSnap_;
     if (!frontend::DiscoverRegion(bus_, pc, WithHooks(opt, *snap.hooks), shape) || shape.code.empty()) return false;
@@ -583,7 +417,6 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
     frontend::RegionOptions opt = BaseRegionOptions();
     const ir::TargetRegs& target = backend_->Target();
     std::string error;
-    uint64_t requestHash = 0;
     Snapshot& snap = *w.snap;
     for (bool first = true;; first = false) {
         frontend::RegionShape shape;
@@ -598,9 +431,10 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         }
         const std::vector<uint32_t>& hooks = *snap.hooks;
         ir::Function f;
-        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(opt, shape), hooks), f, &error)) return -1;
-        if (f.contentHash != shape.contentHash || !SameRanges(f.code, shape.code)) return -1;
-        if (first) requestHash = f.contentHash;
+        frontend::RegionStats rstats;
+        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(opt, shape), hooks), f, &error, &rstats))
+            return -1;
+        if (!SameRanges(f.code, shape.code)) return -1;
 #if !defined(NDEBUG)
         if (!ir::Verify(f, &error)) Fatal("Poyo: the region at %08X does not verify: %s", pc, error.c_str());
 #endif
@@ -655,14 +489,49 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
                 }
             }
         }
-        if (!MakeRecord(f, opt, requestHash, code, *w.exec, w.stubs, validity, std::move(shape), out, scratchSlotFn,
-                        &scratchLinkSlot)) {
-            std::lock_guard<std::mutex> lock(statsMu_);
-            ++unportableWorker_;
-            return -1;
-        }
+        if (!MakeRecord(f, std::move(code), *w.exec, validity, std::move(shape), out)) return -1;
         out.unspecGqrMask = static_cast<uint8_t>(pres.rawGqrMask & ~pctx.gqr.usable);
         out.unspecSdaMask = static_cast<uint8_t>(pres.rawSdaMask & ~pctx.sda.usable);
+        if (options_.precompileTruncatedExits &&
+            (!first || rstats.instructions + rstats.inlinedWords >= opt.maxInstructions ||
+             rstats.leaders >= opt.maxBlocks)) {
+            std::vector<uint32_t> followUps;
+            auto inCode = [&](uint32_t addr) noexcept -> bool {
+                for (const ir::CodeRange& cr : f.code)
+                    if (addr >= cr.start && addr < cr.end) return true;
+                return false;
+            };
+            constexpr uint32_t kBackWindow = 0x4000u;
+            for (const ir::Block& b : f.blocks) {
+                if (b.insts.empty()) continue;
+                const ir::Inst& term = f.insts[b.insts.back()];
+                if (term.op != ir::Op::Exit) continue;
+                const uint32_t target = static_cast<uint32_t>(term.imm);
+                if (target == pc || (target & 3u) != 0) continue;
+                const bool inFwd = target > pc && (target - pc) < opt.followWindow;
+                const bool inBack = target < pc && (pc - target) < kBackWindow;
+                if (!inFwd && !inBack) continue;
+                if (inCode(target)) continue;
+                if (!hooks.empty() && InSortedHooks(const_cast<std::vector<uint32_t>*>(&hooks), target)) continue;
+                followUps.push_back(target);
+            }
+            if (!followUps.empty()) {
+                std::sort(followUps.begin(), followUps.end());
+                followUps.erase(std::unique(followUps.begin(), followUps.end()), followUps.end());
+                std::lock_guard<std::mutex> lock(poolMu_);
+                if (!poolStop_) {
+                    bool pushed = false;
+                    for (auto it = followUps.rbegin(); it != followUps.rend(); ++it) {
+                        const uint32_t tc = guest::Canonical(*it);
+                        if (truncatedFollowed_.Find(tc) != FlatMap::kNone) continue;
+                        truncatedFollowed_.Set(tc, 1u);
+                        jobs_.push_front(*it);
+                        pushed = true;
+                    }
+                    if (pushed) poolWake_.notify_all();
+                }
+            }
+        }
         return 1;
     }
 }
@@ -704,13 +573,14 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
         auto f = std::make_unique<ir::Function>();
         if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(BaseRegionOptions(), shape), *snap.hooks),
                                    *f) ||
-            f->contentHash != shape.contentHash)
+            !SameRanges(f->code, shape.code))
             return skip();
         ir::RunDefaultPasses(*f);
         RegionRecord words;
         words.entryPc = pc;
         words.code = std::move(shape.code);
-        words.words = std::move(shape.words);
+        words.codeHash = HashHostWords(shape.words, 0);
+        words.codeHash2 = HashHostWords(shape.words, kRecordHashSeed2);
         auto lock = LockBackground();
         if (pcMap_.Find(canon) != FlatMap::kNone || FindHookLocked(canon) || !RecordMatches(bus_, words) ||
             HookInRangesLocked(words.code)) {  // a pc hooked since the snapshot: the region would run past it
@@ -729,76 +599,36 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
         return;
     }
 
-    // Disk first: read candidates outside the lock only when the disk cache actually has `pc`. When disk has no
-    // entry, skip the extra pre-check lock (CompileToRecord checks pcMap_/stagedMap_/hooks inside SnapshotLocked).
-    std::vector<RegionRecord> cands;
-    if (disk_ && disk_->HasPc(pc)) {
-        {
-            auto lock = LockBackground();
-            if (pcMap_.Find(canon) != FlatMap::kNone || stagedMap_.Find(canon) != FlatMap::kNone ||
-                FindHookLocked(canon)) {
-                ++counters_.precompileSkipped;
-                return;
-            }
-        }
-        ReadCandidates(pc, cands);
+    if (!EnsureWorkerExec(w)) {
+        // No private arena: compile on this thread under the engine lock (the guest's own path).
+        auto lock = LockBackground();
+        if (pcMap_.Find(canon) == FlatMap::kNone && stagedMap_.Find(canon) == FlatMap::kNone &&
+            !FindHookLocked(canon) && FindOrBuildLocked(pc, true))
+            ++counters_.precompiled;
+        else
+            ++counters_.precompileSkipped;
+        return;
     }
-    RegionRecord compiledRec;
-    bool compiled = false;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (attempt == 1) {
-            if (!EnsureWorkerExec(w)) {
-                // No private arena: compile on this thread under the engine lock (the guest's own path).
-                auto lock = LockBackground();
-                if (pcMap_.Find(canon) == FlatMap::kNone && stagedMap_.Find(canon) == FlatMap::kNone &&
-                    !FindHookLocked(canon) && FindOrBuildLocked(pc, true))
-                    ++counters_.precompiled;
-                else
-                    ++counters_.precompileSkipped;
-                return;
-            }
-            const int result = CompileToRecord(w, pc, compiledRec);
-            if (result <= 0) return skip();  // present already, or not portable: the on-demand path handles it
-            compiled = true;
-        }
-        if (attempt == 0 && cands.empty()) continue;
-        bool installed = false, present = false;
-        {
-            auto lock = LockBackground();
-            present = pcMap_.Find(canon) != FlatMap::kNone || stagedMap_.Find(canon) != FlatMap::kNone ||
-                      FindHookLocked(canon);
-            const RegionRecord* rec = present ? nullptr : attempt == 0 ? PickLocked(pc, cands) : &compiledRec;
-            if (rec) {
-                // Stage in RAM until first execution so only executed regions enter the executable arena, packed
-                // contiguously in execution order without cold Precompile scatter.
-                if (RecordMatches(bus_, *rec) && GqrHoldsLocked(rec->gqrMask, rec->gqrAssumed) &&
-                    SdaHoldsLocked(rec->sdaMask, rec->sdaAssumed) && !HookInRangesLocked(rec->code)) {
-                    const uint32_t sidx = static_cast<uint32_t>(staged_.size());
-                    staged_.push_back(std::make_unique<RegionRecord>(*rec));
-                    stagedMap_.Set(canon, sidx);
-                    installed = true;
-                    ++counters_.nativeRegions;
-                    if (attempt == 0)
-                        ++counters_.diskLoaded;
-                    else
-                        ++counters_.precompiled;
-                }
-            }
-            if (!installed && (present || attempt == 1)) ++counters_.precompileSkipped;
-        }
-        if (compiled) Persist(compiledRec);
-        if (installed || present) return;
+    auto readyStaged = std::make_unique<RegionRecord>();
+    const int result = CompileToRecord(w, pc, *readyStaged);
+    if (result <= 0) return skip();  // present already, or not portable: the on-demand path handles it
+
+    auto lock = LockBackground();
+    const bool present = pcMap_.Find(canon) != FlatMap::kNone || stagedMap_.Find(canon) != FlatMap::kNone ||
+                         FindHookLocked(canon);
+    if (!present && RecordMatches(bus_, *readyStaged) &&
+        GqrHoldsLocked(readyStaged->gqrMask, readyStaged->gqrAssumed) &&
+        SdaHoldsLocked(readyStaged->sdaMask, readyStaged->sdaAssumed) && !HookInRangesLocked(readyStaged->code)) {
+        // Stage in RAM until first execution so only executed regions enter the executable arena, packed
+        // contiguously in execution order without cold Precompile scatter.
+        const uint32_t sidx = static_cast<uint32_t>(staged_.size());
+        staged_.push_back(std::move(readyStaged));
+        stagedMap_.Set(canon, sidx);
+        ++counters_.nativeRegions;
+        ++counters_.precompiled;
+    } else {
+        ++counters_.precompileSkipped;
     }
-}
-
-std::string DiskCacheDirectory(const Engine& engine) {
-    const DiskCache* d = static_cast<const Runtime&>(engine).diskCache();
-    return d ? d->path() : std::string();
-}
-
-uint64_t DiskCacheFingerprint(const Engine& engine) noexcept {
-    const DiskCache* d = static_cast<const Runtime&>(engine).diskCache();
-    return d ? d->fingerprint() : 0;
 }
 
 }  // namespace poyo::rt

@@ -446,8 +446,8 @@ TEST(backend_edge_move_cycles) {
 }
 
 #if POYO_HOST_X64
-// Compiled code moved elsewhere in the arena and patched from its Reloc list behaves the same (the disk cache's
-// rebasing: a rel32 to a fixed target changes by minus the displacement; absolute thunk addresses stay).
+// Compiled code moved elsewhere in the arena and patched from its Reloc list behaves the same (in-process
+// precompile rebasing: a rel32 to a fixed target changes by minus the displacement; absolute thunk addresses stay).
 TEST(x64_relocations_rebase) {
     Harness h;
     REQUIRE(h.ok());

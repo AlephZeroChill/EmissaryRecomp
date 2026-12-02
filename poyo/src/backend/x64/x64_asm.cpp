@@ -11,13 +11,13 @@ using namespace regs;
 void Asm::FixCode(uint32_t target, uint32_t immBytes) {
     const uint32_t field = Pos() - 4 - immBytes;
     fixups.push_back(Fixup{field, Pos(), false, target, inCold});
-    relocs.push_back(Reloc{field, RelocKind::CodeArenaRel32, target, inCold});
+    relocs.push_back(Reloc{field, target, RelocKind::CodeArenaRel32, inCold, static_cast<uint8_t>(4 + immBytes)});
 }
 
 void Asm::FixData(uint32_t target, uint32_t immBytes) {
     const uint32_t field = Pos() - 4 - immBytes;
     fixups.push_back(Fixup{field, Pos(), true, target, inCold});
-    relocs.push_back(Reloc{field, RelocKind::DataArenaRel32, target, inCold});
+    relocs.push_back(Reloc{field, target, RelocKind::DataArenaRel32, inCold, static_cast<uint8_t>(4 + immBytes)});
 }
 
 void Asm::LeaCode(const Reg64& r, uint32_t codeOffset) {
@@ -49,16 +49,14 @@ void Asm::CallCode(uint32_t codeOffset) {
     FixCode(codeOffset);
 }
 
-void Asm::MovAbs(const Reg64& r, const void* p, uint32_t symbol) {
-    // Always the 10-byte form, so the relocation's field is at a fixed place.
+void Asm::MovAbs(const Reg64& r, const void* p) {
     g.db(0x48 | ((r.getIdx() >> 3) & 1));
     g.db(0xB8 | (r.getIdx() & 7));
-    relocs.push_back(Reloc{Pos(), RelocKind::Abs64, symbol, inCold});
     g.dq(reinterpret_cast<uint64_t>(p));
 }
 
-void Asm::CallAbs(const void* fn, uint32_t symbol) {
-    MovAbs(rax, fn, symbol);
+void Asm::CallAbs(const void* fn) {
+    MovAbs(rax, fn);
     g.call(rax);
 }
 

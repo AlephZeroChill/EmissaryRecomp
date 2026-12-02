@@ -15,7 +15,6 @@
 //      rules the lowering uses, so every leader block is sealed as soon as its last incoming edge is emitted.
 #include "frontend/frontend.h"
 
-#include "base/hash.h"
 #include "frontend/frontend_internal.h"
 #include "mem/guest_map.h"
 
@@ -174,7 +173,7 @@ public:
     RegionBuilder(const Bus& bus, uint32_t entry, const RegionOptions& opt, RegionStats* stats)
         : bus_(bus), entry_(entry), opt_(opt), stats_(stats), map_(128), b_(entry), hookedEntry_(Hooked(entry)) {}
 
-    // Discovery only (DiscoverRegion): the same decoded words, ranges and hash as Build.
+    // Discovery only (DiscoverRegion): the same decoded words and ranges as Build.
     void Shape(RegionShape& out) {
         Discover();
         std::vector<std::pair<uint32_t, uint32_t>> sorted;
@@ -197,7 +196,6 @@ public:
                 out.code.push_back(CodeRange{pc, pc + 4});
             out.words.push_back(word);
         }
-        out.contentHash = ContentHash();
         out.inlinedCalls.clear();
         for (const InlineSite& site : inlines_) out.inlinedCalls.push_back(site.callPc);
     }
@@ -208,7 +206,6 @@ public:
         b_.Reserve((insns_.size() + callee_.size()) * 4u, leaderCount_ + 4u);
         Lower();
         Function f = b_.Finish();
-        f.contentHash = ContentHash();
         if (stats_) {
             stats_->instructions = static_cast<uint32_t>(insns_.size());
             stats_->leaders = leaderCount_;
@@ -757,25 +754,6 @@ private:
                 }
             }
         }
-    }
-
-    uint64_t ContentHash() const {
-        Hasher h(0x506F796F50435246ull);  // "PoyoRF"
-        h.Add32(kFrontendVersion);
-        h.Add32(entry_);
-        h.Add32(opt_.maxInstructions);
-        h.Add32(opt_.maxBlocks);
-        h.Add32(opt_.followWindow);
-        h.Add32(opt_.inlineMaxInstructions);
-        if (opt_.mapLowBranchesToMem1) h.Add32(0x4C4F5742u);  // "LOWB"
-        if (hookedEntry_) h.Add32(0x484F4F4Bu);  // "HOOK": the same words lowered with Exits to the entry
-        for (const Insn& in : insns_) h.Add64((uint64_t{in.pc} << 32) | in.word);
-        for (const InlineSite& site : inlines_) {  // which calls were inlined, and the callee's words
-            h.Add64((uint64_t{site.callPc} << 32) | site.target);
-            for (uint32_t i = 0; i < site.count; ++i)
-                h.Add64((uint64_t{callee_[site.first + i].in.pc} << 32) | callee_[site.first + i].in.word);
-        }
-        return h.Finish();
     }
 
     const Bus& bus_;

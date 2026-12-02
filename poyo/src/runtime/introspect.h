@@ -25,8 +25,4 @@ struct EngineStats {
 // `engine` must come from Engine::Create.
 EngineStats GetEngineStats(const Engine& engine) noexcept;
 
-// The disk cache directory the engine uses ("" without one) and its fingerprint (tests open it with DiskCache).
-std::string DiskCacheDirectory(const Engine& engine);
-uint64_t DiskCacheFingerprint(const Engine& engine) noexcept;
-
 }  // namespace poyo::rt

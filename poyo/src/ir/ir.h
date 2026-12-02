@@ -285,7 +285,6 @@ struct Function {
     std::vector<Block> blocks;  // blocks[0] is the entry
     std::vector<ValueId> phiArgs;
     std::vector<CodeRange> code;
-    uint64_t contentHash = 0;   // hash of the decoded words and the options that shaped the region
     // GQR specialization (ir/gqr_specialize.h): bit n set = the region's code assumes State::gqr[n] == gqrAssumed[n]
     // wherever it read GQRn from State (entry, call continuations); the runtime drops it when GQRn changes.
     uint8_t gqrMask = 0;

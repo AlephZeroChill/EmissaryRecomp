@@ -1,12 +1,9 @@
-// Disk cache, Precompile and DiscoverRegion on Brawl's main.dol (read from Disc/ at run time, skipped without it; no
-// retail byte is stored anywhere but the local cache directories these tests create and delete).
+// Precompile and DiscoverRegion on Brawl's main.dol (read from Disc/ at run time, skipped without it).
 //   - DiscoverRegion == BuildRegion (hash, ranges, words) for every function entry, default and shrunk options;
-//   - execution round trip: functions on synthetic inputs under the reference interpreter, an engine compiling and
-//     persisting (cold), and a fresh engine running only code loaded from that cache (warm): same state and memory;
-//   - placement invariance: the same region compiled on demand (engine arena) and by a Precompile worker (scratch
-//     arena) gives byte-identical portable records;
-//   - measurements (printed): cold Precompile of every entry (1 and N threads), cache size, warm load of every entry,
-//     first-execution latency with and without a warm cache.
+//   - execution round trip: functions on synthetic inputs under the reference interpreter and an engine running
+//     precompiled code: same state and memory;
+//   - measurements (printed): Precompile of every entry (1 and N threads), first-execution latency on-demand vs
+//     precompiled.
 // POYO_CACHE_DOL_FUNCTIONS (default 300) caps the executed functions, POYO_CACHE_BENCH_ENTRIES the benchmark's entries
 // (default: all on native x86-64 release builds, 1500 under sanitizers / emulation).
 #include "runtime_cache_test_util.h"
@@ -101,7 +98,8 @@ TEST(RuntimeCacheDol_DiscoverRegionEqualsBuildRegion) {
             rt::RegionRecord rec;
             rec.entryPc = pc;
             rec.code = shape.code;
-            rec.words = shape.words;
+            rec.codeHash = rt::HashHostWords(shape.words, 0);
+            rec.codeHash2 = rt::HashHostWords(shape.words, rt::kRecordHashSeed2);
             const bool match = rt::RecordMatches(bus, rec);
             const auto t3 = Clock::now();
             if (variant == 0) {
@@ -110,7 +108,7 @@ TEST(RuntimeCacheDol_DiscoverRegionEqualsBuildRegion) {
                 compareMs += Ms(t2, t3);
                 words += shape.words.size();
             }
-            bool same = shape.contentHash == f.contentHash && shape.code.size() == f.code.size() && match;
+            bool same = shape.code.size() == f.code.size() && match;
             for (size_t k = 0; same && k < f.code.size(); ++k)
                 same = shape.code[k].start == f.code[k].start && shape.code[k].end == f.code[k].end;
             if (!same && ++mismatches <= 5) CHECK_MSG(false, "%08x (variant %d): DiscoverRegion != BuildRegion", pc, variant);
@@ -240,11 +238,10 @@ ExitKind KindOf(ir::ExitReason r) {
 
 }  // namespace
 
-TEST(RuntimeCacheDol_ExecutionRoundTrip) {
+TEST(RuntimeCacheDol_PrecompileRoundTrip) {
     MainDol dol;
     if (!dol.Load()) return;
     if (!Machine::Create(Mode::Native)->native) return;
-    TempDir dir;
     std::string error;
     auto ref = GuestMemory::Create(&error);
     if (!PrepareFresh(*ref, dol, nullptr)) {
@@ -255,12 +252,16 @@ TEST(RuntimeCacheDol_ExecutionRoundTrip) {
     const std::vector<uint32_t> all = loader::DolFunctionEntries(*ref, dol.image);
     const std::vector<uint32_t> fns = Sample(all, EnvU64("POYO_CACHE_DOL_FUNCTIONS", 300));
 
-    // Pass 1: reference + cold engine (compiles, persists).
-    auto cold = Engine::Create(CacheOptions(dir.path(), 1), &error);
-    REQUIRE(cold != nullptr);
-    REQUIRE(Prepare(cold->memory(), dol, cold.get()));
-    std::vector<int> ran(fns.size(), 0);
-    std::vector<Outcome> outcomes(fns.size());
+    // Precompile all sampled main.dol entries on worker threads, then execute each from staged records and verify
+    // bit-exact state and memory parity against the interpreter.
+    auto eng = Engine::Create(PrecompileOptions(2), &error);
+    REQUIRE(eng != nullptr);
+    REQUIRE(Prepare(eng->memory(), dol, eng.get()));
+    eng->Precompile(fns.data(), fns.size());
+    eng->WaitForPrecompile();
+    const CompileStats preStats = eng->GetCompileStats();
+    CHECK(preStats.precompiled > 0);
+
     uint64_t compared = 0, skipped = 0, failures = 0;
     for (size_t i = 0; i < fns.size(); ++i) {
         const uint32_t pc = fns[i];
@@ -280,51 +281,25 @@ TEST(RuntimeCacheDol_ExecutionRoundTrip) {
             ++skipped;
             continue;
         }
-        FillScratch(cold->memory(), cold.get(), pc);
+        FillScratch(eng->memory(), eng.get(), pc);
         State cs = Inputs(pc, poyo_test::Seed());
-        const RunResult r = cold->Call(cs, pc);
-        outcomes[i] = {cs, r.kind, MemHash(cold->memory())};
-        ran[i] = 1;
-        Restore(cold->memory(), cold.get());
+        const RunResult r = eng->Call(cs, pc);
+        const uint64_t memHash = MemHash(eng->memory());
+        Restore(eng->memory(), eng.get());
         std::string diff;
         rs.lr = cs.lr;  // the reference ran with LR = sentinel too; Call restores nothing else
-        if (r.kind != KindOf(reason) || !SameState(rs, cs, &diff) || refHash != outcomes[i].memHash) {
-            CHECK_MSG(false, "%08x: cold engine != interpreter: %s", pc, diff.c_str());
+        if (r.kind != KindOf(reason) || !SameState(rs, cs, &diff) || refHash != memHash) {
+            CHECK_MSG(false, "%08x: precompiled engine != interpreter: %s", pc, diff.c_str());
             if (++failures >= 5) break;
         }
         ++compared;
     }
-    cold->FlushDiskCache();
-    const CompileStats cs = cold->GetCompileStats();
-    CHECK_EQ(cs.unportable, 0u);
-    cold.reset();
-
-    // Pass 2: a fresh engine on the warm cache runs the same functions.
-    auto warm = Engine::Create(CacheOptions(dir.path(), 1), &error);
-    REQUIRE(warm != nullptr);
-    REQUIRE(Prepare(warm->memory(), dol, warm.get()));
-    for (size_t i = 0; i < fns.size() && failures < 5; ++i) {
-        if (!ran[i]) continue;
-        const uint32_t pc = fns[i];
-        FillScratch(warm->memory(), warm.get(), pc);
-        State ws = Inputs(pc, poyo_test::Seed());
-        const RunResult r = warm->Call(ws, pc);
-        const uint64_t h = MemHash(warm->memory());
-        Restore(warm->memory(), warm.get());
-        std::string diff;
-        if (r.kind != outcomes[i].kind || !SameState(outcomes[i].state, ws, &diff, true) || h != outcomes[i].memHash) {
-            CHECK_MSG(false, "%08x: warm engine != cold engine: %s", pc, diff.c_str());
-            ++failures;
-        }
-    }
-    const CompileStats ws = warm->GetCompileStats();
+    const CompileStats afterStats = eng->GetCompileStats();
     std::fprintf(stderr,
-                 "  main.dol round trip: %" PRIu64 " functions compared (%" PRIu64 " skipped: no return within 20k "
-                 "instructions); cold engine compiled %" PRIu64 " regions; warm engine loaded %" PRIu64
-                 ", compiled %" PRIu64 ", rejected %" PRIu64 "\n",
-                 compared, skipped, cs.compiled, ws.diskLoaded, ws.compiled, ws.diskRejected);
-    CHECK(ws.diskLoaded > 0);
-    CHECK_EQ(ws.compiled, 0u);
+                 "  main.dol precompile round trip: %" PRIu64 " functions compared (%" PRIu64 " skipped: no return "
+                 "within 20k instructions); %" PRIu64 " precompiled, %" PRIu64 " total compiled\n",
+                 compared, skipped, preStats.precompiled, afterStats.compiled);
+    CHECK(compared > 0);
 }
 
 namespace {
@@ -365,51 +340,6 @@ void CallFresh(Engine& e, uint32_t pc) {
 
 }  // namespace
 
-TEST(RuntimeCacheDol_PlacementInvariance) {
-    // The same regions persisted by on-demand compiles in the engine's arena (in another order, so at other offsets,
-    // after other code) and by Precompile workers in their scratch arenas: identical portable records.
-    MainDol dol;
-    if (!dol.Load()) return;
-    if (!Machine::Create(Mode::Native)->native) return;
-    const std::vector<uint32_t> pcs = Returning(dol, Entries(dol), 1, 3000, 120, 23);
-    if (pcs.empty()) return;  // no readable guard on this host
-    TempDir a, b;
-    std::string error;
-    {
-        auto e = Engine::Create(CacheOptions(a.path(), 3), &error);
-        LoadInto(*e, dol);
-        e->Precompile(pcs.data(), pcs.size());
-        e->WaitForPrecompile();
-        e->FlushDiskCache();
-    }
-    uint64_t compared = 0;
-    auto e = Engine::Create(CacheOptions(b.path(), 1), &error);
-    REQUIRE(PrepareFresh(e->memory(), dol, e.get()));
-    for (auto it = pcs.rbegin(); it != pcs.rend(); ++it) CallFresh(*e, *it);
-    e->FlushDiskCache();
-    auto rawB = OpenRaw(*e);
-    const std::filesystem::path pb(rt::DiskCacheDirectory(*e));
-    auto rawA = rt::DiskCache::Open(a.path(), pb.filename().string(), rt::DiskCacheFingerprint(*e), nullptr);
-    REQUIRE(rawA != nullptr);
-    REQUIRE(rawB != nullptr);
-    for (uint32_t pc : pcs) {
-        std::vector<rt::DiskCache::Entry> ca, cb;
-        rawA->Candidates(pc, ca);
-        rawB->Candidates(pc, cb);
-        for (const auto& x : ca)
-            for (const auto& y : cb) {
-                if (x.requestHash != y.requestHash) continue;
-                std::vector<uint8_t> ba, bb;
-                REQUIRE(rawA->ReadBody(x, ba));
-                REQUIRE(rawB->ReadBody(y, bb));
-                CHECK_MSG(ba == bb, "%08x: on-demand and precompiled records differ", pc);
-                ++compared;
-            }
-    }
-    CHECK(compared >= pcs.size() / 2);
-    std::fprintf(stderr, "  placement invariance: %" PRIu64 " regions compared\n", compared);
-}
-
 TEST(RuntimeCacheDol_Measurements) {
     MainDol dol;
     if (!dol.Load()) return;
@@ -421,96 +351,61 @@ TEST(RuntimeCacheDol_Measurements) {
     std::string error;
     std::fprintf(stderr, "  main.dol measurements: %zu of %zu entries, %u worker threads for the parallel runs\n",
                  pcs.size(), all.size(), threads);
-    TempDir d1, dn;
     struct Run {
-        double precompileMs = 0, flushMs = 0;
+        double precompileMs = 0;
         CompileStats stats;
     };
-    const auto precompile = [&](const std::string& dir, uint32_t n) {
+    const auto precompile = [&](uint32_t n) {
         Run r;
-        auto e = Engine::Create(CacheOptions(dir, n), &error);
+        auto e = Engine::Create(PrecompileOptions(n), &error);
         LoadInto(*e, dol);
         const auto t0 = Clock::now();
         e->Precompile(pcs.data(), pcs.size());
         e->WaitForPrecompile();
         const auto t1 = Clock::now();
-        e->FlushDiskCache();
-        const auto t2 = Clock::now();
         r.precompileMs = Ms(t0, t1);
-        r.flushMs = Ms(t1, t2);
         r.stats = e->GetCompileStats();
         return r;
     };
-    const Run c1 = precompile(d1.path(), 1);
-    const Run cn = precompile(dn.path(), threads);
+    const Run c1 = precompile(1);
+    const Run cn = precompile(threads);
     std::fprintf(stderr,
-                 "  cold Precompile, 1 thread:  %.1f ms (%.1f us/region), %" PRIu64 " compiled, %" PRIu64
-                 " unportable, %" PRIu64 " skipped; disk writer drained %.1f ms later\n",
+                 "  Precompile, 1 thread:  %.1f ms (%.1f us/region), %" PRIu64 " compiled, %" PRIu64 " skipped\n",
                  c1.precompileMs, 1000 * c1.precompileMs / static_cast<double>(pcs.size()), c1.stats.compiled,
-                 c1.stats.unportable, c1.stats.precompileSkipped, c1.flushMs);
-    std::fprintf(stderr, "  cold Precompile, %u threads: %.1f ms (%.1fx), %" PRIu64 " compiled; drained %.1f ms later\n",
-                 threads, cn.precompileMs, c1.precompileMs / cn.precompileMs, cn.stats.compiled, cn.flushMs);
+                 c1.stats.precompileSkipped);
+    std::fprintf(stderr, "  Precompile, %u threads: %.1f ms (%.1fx), %" PRIu64 " compiled\n",
+                 threads, cn.precompileMs, c1.precompileMs / cn.precompileMs, cn.stats.compiled);
     CHECK_EQ(c1.stats.compiled + c1.stats.precompileSkipped, pcs.size());
-    const uint64_t bytes = DirBytes(dn.path());
-    std::fprintf(stderr, "  cache size: %.2f MiB (%" PRIu64 " records, %.0f bytes/record)\n",
-                 static_cast<double>(bytes) / (1 << 20), cn.stats.diskStored,
-                 static_cast<double>(bytes) / static_cast<double>(cn.stats.diskStored ? cn.stats.diskStored : 1));
 
-    // Warm: every entry from the disk cache, 1 and N threads.
-    for (uint32_t n : {1u, threads}) {
-        auto e = Engine::Create(CacheOptions(dn.path(), n), &error);
-        LoadInto(*e, dol);
-        const auto t0 = Clock::now();
-        e->Precompile(pcs.data(), pcs.size());
-        e->WaitForPrecompile();
-        const auto t1 = Clock::now();
-        const CompileStats s = e->GetCompileStats();
-        std::fprintf(stderr,
-                     "  warm load, %u thread%s: %.1f ms (%.1f us/region; %.1fx faster than compiling with as many "
-                     "threads), %" PRIu64 " loaded, %" PRIu64 " compiled\n",
-                     n, n == 1 ? "" : "s", Ms(t0, t1), 1000 * Ms(t0, t1) / static_cast<double>(pcs.size()),
-                     (n == 1 ? c1.precompileMs : cn.precompileMs) / Ms(t0, t1), s.diskLoaded, s.compiled);
-        CHECK_EQ(s.compiled, 0u);
-        CHECK_EQ(s.diskLoaded, cn.stats.compiled);
-    }
-
-    // First-execution latency: the first Call of functions that reach several regions, with no cache, with a warm
-    // cache (loaded on demand) and after a warm Precompile.
+    // First-execution latency: the first Call of functions that reach several regions, on-demand vs after Precompile.
     const std::vector<uint32_t> picks = Returning(dol, all, 300, 5000, 20, 37);
     const auto firstCalls = [&](Engine& e) {
         double total = 0;
         for (uint32_t pc : picks) {
             const auto t0 = Clock::now();
-            CallFresh(e, pc);  // (the restore is a few microseconds of the measured time)
+            CallFresh(e, pc);
             total += Ms(t0, Clock::now());
         }
         return total / static_cast<double>(picks.empty() ? 1 : picks.size());
     };
-    double none, warmDisk, pre;
-    uint64_t regionsNone, loadedWarm;
+    double none, pre;
+    uint64_t regionsNone;
     {
-        auto e = Engine::Create(CacheOptions("", 1), &error);
+        auto e = Engine::Create(PrecompileOptions(1), &error);
         PrepareFresh(e->memory(), dol, e.get());
         none = firstCalls(*e);
         regionsNone = e->GetCompileStats().compiled;
     }
     {
-        auto e = Engine::Create(CacheOptions(dn.path(), 1), &error);
-        PrepareFresh(e->memory(), dol, e.get());
-        warmDisk = firstCalls(*e);
-        loadedWarm = e->GetCompileStats().diskLoaded;
-    }
-    {
-        auto e = Engine::Create(CacheOptions(dn.path(), threads), &error);
+        auto e = Engine::Create(PrecompileOptions(threads), &error);
         PrepareFresh(e->memory(), dol, e.get());
         e->Precompile(all.data(), all.size());
         e->WaitForPrecompile();
         pre = firstCalls(*e);
     }
     std::fprintf(stderr,
-                 "  first execution (%zu functions, %.1f regions each on average): no cache %.3f ms, warm disk cache "
-                 "%.3f ms (%.1f regions loaded each), after warm Precompile %.3f ms\n",
+                 "  first execution (%zu functions, %.1f regions each on average): on-demand %.3f ms, "
+                 "after Precompile %.3f ms\n",
                  picks.size(), static_cast<double>(regionsNone) / static_cast<double>(picks.empty() ? 1 : picks.size()),
-                 none, warmDisk, static_cast<double>(loadedWarm) / static_cast<double>(picks.empty() ? 1 : picks.size()),
-                 pre);
+                 none, pre);
 }

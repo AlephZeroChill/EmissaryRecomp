@@ -20,8 +20,6 @@ namespace poyo::a64 {
 namespace {
 
 using namespace poyo::ir;
-using backend::Reloc;
-using backend::RelocKind;
 
 constexpr uint32_t kSpillBase = abi::ScratchOffset(abi::kSlotSpill);
 constexpr uint32_t kThunkArea = abi::ScratchOffset(abi::kSlotThunkArgs);
@@ -177,9 +175,8 @@ private:
     SaveSet SaveSetFor(ValueId v) const;
     void Save(const SaveSet& s);
     void Restore(const SaveSet& s);
-    void CallC(ValueId inst, uint64_t fn, Sym sym, const IArg* iargs, uint32_t ni, const ValueId* vargs, uint32_t nv,
+    void CallC(ValueId inst, uint64_t fn, const IArg* iargs, uint32_t ni, const ValueId* vargs, uint32_t nv,
                Res res, uint8_t resReg, Pool& p);
-    void LoadFnAddr(uint64_t fn, Sym sym);
 
     // ---- instructions
     void EmitInst(BlockId b, ValueId v, BlockId next);
@@ -530,15 +527,10 @@ void Compiler::Restore(const SaveSet& s) {
     e_.AddImm(true, SP, SP, s.size);
 }
 
-void Compiler::LoadFnAddr(uint64_t fn, Sym sym) {
-    out_.relocs.push_back(Reloc{e_.Pos(), RelocKind::Abs64, static_cast<uint32_t>(sym)});
-    e_.MovImm64Fixed(16, fn);
-}
-
 // Calls fn with the host C convention. Integer arguments go to x0.., F64 arguments (vargs) to d0..; the result
 // (Res) is moved into resReg (an integer / vector register that is not live across), then the caller-saved
 // registers holding values live across `inst` are restored.
-void Compiler::CallC(ValueId inst, uint64_t fn, Sym sym, const IArg* iargs, uint32_t ni, const ValueId* vargs,
+void Compiler::CallC(ValueId inst, uint64_t fn, const IArg* iargs, uint32_t ni, const ValueId* vargs,
                      uint32_t nv, Res res, uint8_t resReg, Pool& p) {
     // 1. stage every value operand in scratch registers (argument registers may hold other operands)
     R staged[8];
@@ -585,7 +577,7 @@ void Compiler::CallC(ValueId inst, uint64_t fn, Sym sym, const IArg* iargs, uint
     }
     for (uint32_t k = 0; k < nv; ++k) e_.FmovReg(FSize::D, static_cast<V>(k), vstaged[k]);
     // 4. call
-    LoadFnAddr(fn, sym);
+    e_.MovImm64(16, fn);
     e_.Blr(16);
     // 5. result, then restore
     switch (res) {
@@ -1381,12 +1373,12 @@ void Compiler::EmitFpThunkCall(ValueId v, uint8_t dst, Pool& p) {
         IArg args[1];
         args[0].kind = IArg::Value;
         args[0].v = inst.a;
-        CallC(v, FnAddr(&PoyoThunkSingleToDouble), Sym::SingleToDouble, args, 1, nullptr, 0, Res::F64, dst, p);
+        CallC(v, FnAddr(&PoyoThunkSingleToDouble), args, 1, nullptr, 0, Res::F64, dst, p);
         return;
     }
     if (inst.op == Op::DoubleToSingle) {
         const ValueId ops[1] = {inst.a};
-        CallC(v, FnAddr(&PoyoThunkDoubleToSingle), Sym::DoubleToSingle, nullptr, 0, ops, 1, Res::I32, dst, p);
+        CallC(v, FnAddr(&PoyoThunkDoubleToSingle), nullptr, 0, ops, 1, Res::I32, dst, p);
         return;
     }
     if (inst.op == Op::PsqPackF64 || inst.op == Op::PsqPackF32) {
@@ -1399,9 +1391,9 @@ void Compiler::EmitFpThunkCall(ValueId v, uint8_t dst, Pool& p) {
         args[0].kind = IArg::CtxOff;
         args[0].imm = kThunkArea;
         if (inst.op == Op::PsqPackF64)
-            CallC(v, FnAddr(&PoyoThunkPsqPackF64), Sym::PsqPackF64, args, 1, nullptr, 0, Res::I64, dst, p);
+            CallC(v, FnAddr(&PoyoThunkPsqPackF64), args, 1, nullptr, 0, Res::I64, dst, p);
         else
-            CallC(v, FnAddr(&PoyoThunkPsqPackF32), Sym::PsqPackF32, args, 1, nullptr, 0, Res::I32, dst, p);
+            CallC(v, FnAddr(&PoyoThunkPsqPackF32), args, 1, nullptr, 0, Res::I32, dst, p);
         return;
     }
     ValueId ops[3];
@@ -1417,11 +1409,11 @@ void Compiler::EmitFpThunkCall(ValueId v, uint8_t dst, Pool& p) {
             args[k].kind = IArg::CtxOff;
             args[k].imm = kThunkArea + (k == 0 ? 48 : 16 * (k - 1));
         }
-        CallC(v, FnAddr(pfn), Sym::PairOp, args, 4, nullptr, 0, Res::Pair, dst, p);
+        CallC(v, FnAddr(pfn), args, 4, nullptr, 0, Res::Pair, dst, p);
         return;
     }
     const backend::F64Thunk fn = backend::F64ThunkFor(inst.op);
-    CallC(v, FnAddr(fn), Sym::F64Op, nullptr, 0, ops, n, Res::F64, dst, p);
+    CallC(v, FnAddr(fn), nullptr, 0, ops, n, Res::F64, dst, p);
 }
 
 // x = Force25BitJit(x) (fp_internal.h): the double's bits rounded half away at bit 27.
@@ -2083,7 +2075,7 @@ void Compiler::EmitThunkOp(ValueId v, const Inst& inst) {
             args[4].imm = inst.imm & 0xFFFFFFFFu;
             args[5].kind = IArg::Imm;
             args[5].imm = op == Op::PsqStoreK ? 1 : 0;
-            CallC(v, FnAddr(&PoyoThunkPsqStore), Sym::PsqStore, args, 6, nullptr, 0, Res::None, 0, p);
+            CallC(v, FnAddr(&PoyoThunkPsqStore), args, 6, nullptr, 0, Res::None, 0, p);
             return;
         }
         case Op::Dcbz:
@@ -2094,16 +2086,16 @@ void Compiler::EmitThunkOp(ValueId v, const Inst& inst) {
             args[1].kind = IArg::Value;
             args[1].v = inst.a;
             if (op == Op::Dcbz)
-                CallC(v, FnAddr(&PoyoThunkDcbz), Sym::Dcbz, args, 2, nullptr, 0, Res::None, 0, p);
+                CallC(v, FnAddr(&PoyoThunkDcbz), args, 2, nullptr, 0, Res::None, 0, p);
             else
-                CallC(v, FnAddr(&PoyoThunkInvalidate), Sym::Invalidate, args, 2, nullptr, 0, Res::None, 0, p);
+                CallC(v, FnAddr(&PoyoThunkInvalidate), args, 2, nullptr, 0, Res::None, 0, p);
             return;
         }
         case Op::SyncFpEnv: {
             IArg args[1];
             args[0].kind = IArg::Value;
             args[0].v = inst.a;
-            CallC(v, FnAddr(&PoyoThunkSyncFpEnv), Sym::SyncFpEnv, args, 1, nullptr, 0, Res::None, 0, p);
+            CallC(v, FnAddr(&PoyoThunkSyncFpEnv), args, 1, nullptr, 0, Res::None, 0, p);
             return;
         }
         case Op::CallHelper: {
@@ -2123,7 +2115,7 @@ void Compiler::EmitThunkOp(ValueId v, const Inst& inst) {
             }
             const bool hasResult = inst.type == Type::I32 || inst.type == Type::I64;
             const R d = hasResult ? DefI(v, rp) : ZR;
-            CallC(v, FnAddr(&PoyoThunkHelper), Sym::Helper, args, n, nullptr, 0,
+            CallC(v, FnAddr(&PoyoThunkHelper), args, n, nullptr, 0,
                   !hasResult ? Res::None : inst.type == Type::I64 ? Res::I64 : Res::I32, d, p);
             if (hasResult) EndI(v, d);
             return;
@@ -2137,7 +2129,7 @@ void Compiler::EmitThunkOp(ValueId v, const Inst& inst) {
             args[2].imm = inst.imm >> 32;
             const uint64_t fn = o_.interp ? FnAddr(o_.interp) : FnAddr(&PoyoThunkInterp);
             if (SaveSetFor(v).size) Fail("a64: values in caller-saved registers across Interp");
-            CallC(v, fn, Sym::Interp, args, 3, nullptr, 0, Res::None, 0, p);
+            CallC(v, fn, args, 3, nullptr, 0, Res::None, 0, p);
             const Label resume = e_.NewLabel();
             JCbnz(false, 0, NewCold(ColdKind::InterpExit, v, resume));
             e_.Bind(resume);
@@ -2752,7 +2744,6 @@ bool CompileRegion(const Function& f, const Allocation& a, const backend::Region
                    uint64_t codeCapacity, bool far, RegionCode& out, std::string* error) {
     out.e.Clear();
     out.patches.clear();
-    out.relocs.clear();
     Compiler c(f, a, env, options, codeCapacity, far, out);
     return c.Run(error);
 }

@@ -198,24 +198,13 @@ TEST(frontend_shape_host_exits) {
     CHECK_EQ(always.stats.instructions, 1u);
 }
 
-TEST(frontend_shape_content_hash) {
+TEST(frontend_shape_deterministic) {
     const std::vector<uint32_t> code = {Cmpi(0, 3, 0), Bc(12, 2, 12), Li(4, 1), Li(5, 1), kBlr, Li(6, 6)};
     const Built a = BuildAt(code), b = BuildAt(code);
-    CHECK_EQ(a.f.contentHash, b.f.contentHash);
     CHECK(Print(a.f) == Print(b.f));
-    std::vector<uint32_t> changed = code;
-    changed[2] = Li(4, 2);
-    CHECK(BuildAt(changed).f.contentHash != a.f.contentHash);
     std::vector<uint32_t> after = code;
     after[5] = Li(6, 7);  // not decoded (after blr): same region
-    CHECK_EQ(BuildAt(after).f.contentHash, a.f.contentHash);
-    frontend::RegionOptions o;
-    o.maxBlocks = 100;
-    CHECK(BuildAt(code, kBase, o).f.contentHash != a.f.contentHash);
-    CHECK(BuildAt({kNop, Li(3, 1), kBlr}, kBase + 4).f.contentHash != BuildAt({0, Li(3, 1), kBlr}, kBase + 4).f.contentHash ||
-          true);  // the entry word is all that matters; both decode the same words: equal is right too
-    CHECK_EQ(BuildAt({kNop, Li(3, 1), kBlr}, kBase + 4).f.contentHash,
-             BuildAt({0, Li(3, 1), kBlr}, kBase + 4).f.contentHash);
+    CHECK(Print(BuildAt(after).f) == Print(a.f));
 }
 
 TEST(frontend_shape_unaligned_entry) {
@@ -474,21 +463,15 @@ TEST(frontend_inline_rules) {
     }
 }
 
-TEST(frontend_inline_shape_and_hash) {
+TEST(frontend_inline_shape) {
     const std::vector<uint32_t> main = {B(0x100, true), D(Opcode::Addi, 3, 3, 5), kBlr};
     const std::vector<uint32_t> words = WithCallee(main, {D(Opcode::Addi, 3, 3, 1), kBlr});
     const Built a = BuildAt(words, kBase, InlineOpts());
-    // A change in the callee's words changes the caller's hash; so does the inlining limit.
-    std::vector<uint32_t> changed = words;
-    changed[64] = D(Opcode::Addi, 3, 3, 2);
-    CHECK(BuildAt(changed, kBase, InlineOpts()).f.contentHash != a.f.contentHash);
-    CHECK(BuildAt(words, kBase, InlineOpts(16)).f.contentHash != a.f.contentHash);
-    // Discovery alone gives the same hash and ranges, and the callee's words.
+    // Discovery alone gives the same ranges and the callee's words.
     static TestWindow* w = new TestWindow();
     for (size_t i = 0; i < words.size(); ++i) w->Poke32(kBase + 4 * static_cast<uint32_t>(i), words[i]);
     frontend::RegionShape shape;
     REQUIRE(frontend::DiscoverRegion(w->bus(), kBase, InlineOpts(), shape));
-    CHECK_EQ(shape.contentHash, a.f.contentHash);
     REQUIRE(shape.code.size() == a.f.code.size());
     for (size_t i = 0; i < shape.code.size(); ++i)
         CHECK(shape.code[i].start == a.f.code[i].start && shape.code[i].end == a.f.code[i].end);
@@ -500,7 +483,6 @@ TEST(frontend_inline_shape_and_hash) {
     CHECK_EQ(o.stats.inlinedCalls, 1u);
     for (size_t i = 0; i < overlap.size(); ++i) w->Poke32(kBase + 4 * static_cast<uint32_t>(i), overlap[i]);
     REQUIRE(frontend::DiscoverRegion(w->bus(), kBase, InlineOpts(), shape));
-    CHECK_EQ(shape.contentHash, o.f.contentHash);
     REQUIRE(shape.code.size() == 1u);
     CHECK(shape.code[0].start == kBase && shape.code[0].end == kBase + 20);
     CHECK_EQ(shape.words.size(), 5u);

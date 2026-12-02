@@ -40,6 +40,8 @@ void InstallHooks();
 // Starts background ahead-of-time compilation of boot entries queued by LoadBootImage(). Must be called after
 // InstallHooks() so worker threads see the complete hook table and never inline hooked functions.
 void StartPrecompile();
+// Queues additional dynamically discovered code entries (e.g. newly patched Gecko C2 hooks and their return points).
+void PrecompileEntries(const uint32_t* pcs, size_t count);
 
 // Runs the guest function at `target` with `ctx`'s registers and returns its registers in `ctx` (lr as it was).
 // ctx is the persistent context (natives, the main thread, the fibers): the calling guest thread's State; any other
@@ -72,7 +74,7 @@ constexpr size_t kArchStateBytes = 0x310;
 void SaveArchState(void* out);
 void LoadArchState(const void* in);
 
-// Counters for a log line (compiled / loaded from the disk cache / precompiled regions, hooks).
+// Counters for a log line (compiled / precompiled regions, hooks).
 void LogStats(const char* when);
 
 // Pristine-code check for main.dol functions guarded by native bodies (false if Gecko/mods patched the bytes).

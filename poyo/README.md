@@ -70,7 +70,7 @@ Link against `poyo_runtime` (and optionally `poyo_loader`), include `poyo/engine
 
 poyo::EngineOptions opts;
 opts.gatherPipeAddress = 0xCC008000u;  // optional write-gather pipe (e.g. GX FIFO)
-opts.diskCacheDir = "/private/local/cache/poyo";  // optional local-only trusted disk cache
+opts.precompileThreads = 2;            // optional background precompilation workers
 
 std::string error;
 auto engine = poyo::Engine::Create(opts, &error);

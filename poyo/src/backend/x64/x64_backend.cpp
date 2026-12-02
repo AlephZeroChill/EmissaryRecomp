@@ -178,7 +178,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     if (kShadowBytes) g.sub(rsp, kShadowBytes);
     g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
     g.mov(arg1d, eax);
-    s.CallAbs(reinterpret_cast<const void*>(symbols.lookup), kSymLookup);
+    s.CallAbs(reinterpret_cast<const void*>(symbols.lookup));
     if (kShadowBytes) g.add(rsp, kShadowBytes);
     g.cmp(eax, 0x7FFFFFFF);  // patched: the exit stub's offset
     const uint32_t exitCmpField = s.Pos() - 4;
@@ -230,7 +230,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     if (kShadowBytes) g.sub(rsp, kShadowBytes);
     g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
     g.mov(arg1d, eax);
-    s.CallAbs(reinterpret_cast<const void*>(symbols.hook), kSymHook);
+    s.CallAbs(reinterpret_cast<const void*>(symbols.hook));
     if (kShadowBytes) g.add(rsp, kShadowBytes);
     g.test(eax, eax);
     g.jnz(hookGoL);
@@ -254,7 +254,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         g.mov(arg2d, eax);
         g.mov(arg1d, ebp);
         g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
-        s.CallAbs(reinterpret_cast<const void*>(symbols.hookFallback), kSymHookFallback);
+        s.CallAbs(reinterpret_cast<const void*>(symbols.hookFallback));
         if (kShadowBytes) g.add(rsp, kShadowBytes);
         // Fall through directly into hookGoL with eax = target offset (or exitOff -> stopL).
     }
@@ -443,7 +443,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
             g.mov(esi, r11d);
             g.mov(rdx, rax);
         }
-        s.CallAbs(reinterpret_cast<const void*>(&PoyoThunkStore), kSymStore);
+        s.CallAbs(reinterpret_cast<const void*>(&PoyoThunkStore));
         for (size_t i = 0; i < vecs.size(); ++i) g.movups(Xmm(vecs[i]), xword[rsp + kShadowBytes + 16 * i]);
         if (frame) g.add(rsp, frame);
         for (size_t i = ints.size(); i-- > 0;) g.pop(Reg64(ints[i]));
@@ -523,7 +523,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
                 g.mov(esi, ecx);
                 g.lea(rdi, ptr[rbx - abi::kCtxBiasX64]);
             }
-            s.CallAbs(reinterpret_cast<const void*>(symbols.gqrWrite), kSymGqrWrite);
+            s.CallAbs(reinterpret_cast<const void*>(symbols.gqrWrite));
             for (size_t i = 0; i < vecs.size(); ++i) g.movups(Xmm(vecs[i]), xword[rsp + kShadowBytes + 16 * i]);
             if (frame) g.add(rsp, frame);
             for (size_t i = ints.size(); i-- > 0;) g.pop(Reg64(ints[i]));
@@ -625,7 +625,7 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
             }
             const int32_t d = static_cast<int32_t>(disp);
             std::memcpy(hotBuf + j.field, &d, 4);
-            e.relocs.push_back({j.field, RelocKind::HotToColdRel32, coldRel, false});
+            e.relocs.push_back({j.field, coldRel, RelocKind::HotToColdRel32, false, 4});
         }
         for (const CrossJump& j : e.coldToHot()) {
             int32_t cur = 0;
@@ -639,7 +639,7 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
             }
             const int32_t d = static_cast<int32_t>(disp);
             std::memcpy(coldBuf + cf, &d, 4);
-            e.relocs.push_back({cf, RelocKind::ColdToHotRel32, hotRel, true});
+            e.relocs.push_back({cf, hotRel, RelocKind::ColdToHotRel32, true, 4});
         }
     }
     exec.BeginWrite();

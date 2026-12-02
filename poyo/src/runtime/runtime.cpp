@@ -9,7 +9,6 @@
 #include "ir/regalloc.h"
 #include "ir/verify.h"
 #include "mem/guest_map.h"
-#include "runtime/disk_cache.h"
 #include "runtime/introspect.h"
 #include "runtime/jit_abi.h"
 #include "runtime/portable.h"
@@ -60,7 +59,6 @@ Runtime::Runtime(const EngineOptions& options) noexcept : options_(options) {}
 
 Runtime::~Runtime() {
     StopWorkers();
-    disk_.reset();  // writes what is queued
 }
 
 backend::RuntimeSymbols Runtime::MakeRuntimeSymbols() const noexcept {
@@ -100,7 +98,6 @@ bool Runtime::Init(std::string* error) noexcept {
         reinterpret_cast<uintptr_t>(exec_->Executable(stubs_.trampoline)));
     PublishOffset(memory_->DispatchEntry(abi::kSentinelPc), stubs_.sentinelStub);
     backend_ = std::move(backend);
-    if (!options_.diskCacheDir.empty()) OpenDiskCache();
     return true;
 }
 
@@ -224,7 +221,6 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
     frontend::RegionOptions opt = CompileOptionsLocked();
     const ir::TargetRegs& target = backend_->Target();
     std::string error;
-    uint64_t requestHash = 0;
     auto readBusWord = [](void* u, uint32_t addr, uint32_t* out) noexcept -> bool {
         const auto* b = static_cast<const Bus*>(u);
         if (!guest::IsRam(addr)) return false;
@@ -233,11 +229,10 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         *out = Bswap32(raw);
         return true;
     };
-    for (bool first = true;; first = false) {
+    for (;;) {
         ir::Function f;
         if (!frontend::BuildRegion(bus_, pc, opt, f, &error))
             Fatal("Poyo: no region at %08X: %s", pc, error.c_str());
-        if (first) requestHash = f.contentHash;
 #if !defined(NDEBUG)
         if (!ir::Verify(f, &error)) Fatal("Poyo: the region at %08X does not verify: %s", pc, error.c_str());
 #endif
@@ -307,32 +302,6 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         ++counters_.nativeRegions;
         PerfMapAdd(exec_->Executable(code.offset), code.size, original ? "poyo_orig" : "poyo", pc);
         if (code.coldSize > 0) PerfMapAdd(exec_->Executable(code.coldOffset), code.coldSize, "poyo_cold", pc);
-        if (disk_ && !original) {  // a RunOriginal region's shape depends on its entry being hooked: not stored
-            RegionRecord rec;
-            frontend::RegionShape shape;
-            shape.contentHash = f.contentHash;
-            shape.code = f.code;
-            size_t totalWords = 0;
-            for (const ir::CodeRange& cr : shape.code)
-                if (cr.end > cr.start) totalWords += (cr.end - cr.start) >> 2;
-            shape.words.reserve(totalWords);
-            bool rangesOk = !shape.code.empty();
-            for (const ir::CodeRange& cr : shape.code) {
-                if (cr.end <= cr.start) {
-                    rangesOk = false;
-                    break;
-                }
-                for (uint32_t a = cr.start; a != cr.end; a += 4) shape.words.push_back(BusRead32(bus_, a));
-            }
-            if (rangesOk && MakeRecord(f, opt, requestHash, code, *exec_, stubs_, validity, std::move(shape), rec,
-                                       &LinkSlotCallback, this)) {
-                rec.unspecGqrMask = r.unspecGqrMask;
-                rec.unspecSdaMask = r.unspecSdaMask;
-                Persist(rec);
-            } else {
-                ++counters_.unportable;
-            }
-        }
         return &r;
     }
     // The backend refuses even a one-instruction region: run this pc in the IR interpreter for good.
@@ -352,17 +321,19 @@ Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative) noexcept {
     }
     if (!native) {
         if (backend_) ++counters_.irFallbacks;
-        return BuildIrLocked(pc);
+        Region* r = BuildIrLocked(pc);
+        if (r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
+        return r;
     }
     bool exhausted = false;
     Region* r = ParkReviveOrStagedLocked(pc, &exhausted);
-    if (!r && !exhausted && disk_) r = LoadFromDiskLocked(pc, &exhausted);
     if (!r && !exhausted) r = CompileNativeLocked(pc, &exhausted);
     if (exhausted) {
         arenaFull_ = true;
         reclaimPending_ = true;
         return nullptr;
     }
+    if (r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
     return r;
 }
 
@@ -376,15 +347,18 @@ Region* Runtime::FindOrBuildOriginalLocked(uint32_t pc, bool allowNative) noexce
     }
     if (!native) {
         if (backend_) ++counters_.irFallbacks;
-        return BuildIrLocked(pc, true);
+        Region* r = BuildIrLocked(pc, true);
+        if (r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
+        return r;
     }
     bool exhausted = false;
-    Region* r = CompileNativeLocked(pc, &exhausted, true);  // never from the disk cache (frontend.h)
+    Region* r = CompileNativeLocked(pc, &exhausted, true);  // never installed from staged precompile (frontend.h)
     if (exhausted) {
         arenaFull_ = true;
         reclaimPending_ = true;
         return nullptr;
     }
+    if (r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
     return r;
 }
 

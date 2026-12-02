@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 extern "C" void GX_HLE_FIFO_Write32(uint32_t val);
@@ -549,6 +553,8 @@ poyo::HookResult FastLeafTypedHook(State& s, void* user) noexcept {
     return poyo::HookResult::Return;
 }
 
+void FlushBootPrecompileIfReady();
+
 poyo::HookResult GeckoHandlerHook(State& s, void*) noexcept {
     if (t_bypass == 0x800018A8u) {
         t_bypass = 0;
@@ -572,6 +578,9 @@ poyo::HookResult GeckoHandlerHook(State& s, void*) noexcept {
     FlushDeferredInvalidations();
     g_codeGuardGen.fetch_add(1, std::memory_order_acq_rel);
     RefreshCodeGuardsNow();
+    // Kick off boot AOT as soon as __init_registers / OSInit have set r2, r13, and GQR2..7 (well before the first
+    // frame loop or OSLink), so main.dol compiles in parallel with boot instead of waiting for LoopPass.
+    if (s.gpr[2] != 0 && s.gpr[13] != 0) FlushBootPrecompileIfReady();
     return poyo::HookResult::Return;
 }
 
@@ -816,21 +825,234 @@ thread_local unsigned t_loopDepth = 0;
 
 bool g_bootPrecompileArmed = false;
 
+// Compact sequential executed-PC profile (~50-100 KB, pure guest PCs — no native machine code).
+// Persists first-execution order as relocation-invariant (moduleId, offset) pairs so subsequent launches precompile
+// the ~11k actually-executed functions first (in execution order) without HDD seek cliffs or engine-version churn.
+struct HotProfile {
+    struct Entry {
+        uint32_t moduleId;
+        uint32_t offset;
+    };
+    struct RelSpan {
+        uint32_t id;
+        uint32_t base;
+        uint32_t end;
+    };
+    static constexpr uint32_t kMagic = 0x31465250u;  // "PRF1"
+    static constexpr uint32_t kVersion = 1u;
+    static constexpr uint32_t kMaxEntries = 250000u;
+
+    std::mutex mu;
+    bool enabled = false;
+    std::filesystem::path path;
+    std::vector<Entry> all;
+    std::unordered_set<uint64_t> seen;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> loadedByModule;
+    std::vector<RelSpan> linkedRels;
+
+    std::mutex writeMu;
+    std::condition_variable writeCv;
+    std::vector<Entry> pendingWrite;
+    bool hasPending = false;
+    bool stopWriter = false;
+    std::thread writer;
+
+    static uint64_t Key(uint32_t modId, uint32_t off) noexcept {
+        return (static_cast<uint64_t>(modId) << 32) | off;
+    }
+
+    ~HotProfile() { Shutdown(); }
+
+    void Shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(writeMu);
+            stopWriter = true;
+        }
+        writeCv.notify_all();
+        if (writer.joinable()) writer.join();
+    }
+
+    void Load(const std::filesystem::path& filePath) {
+        std::lock_guard<std::mutex> lock(mu);
+        path = filePath;
+        enabled = true;
+        std::ifstream in(filePath, std::ios::binary | std::ios::ate);
+        if (!in) return;
+        const std::streamoff sz = in.tellg();
+        if (sz < 16 || (sz - 16) % 8 != 0) return;
+        in.seekg(0, std::ios::beg);
+        uint32_t hdr[4] = {};
+        if (!in.read(reinterpret_cast<char*>(hdr), sizeof hdr)) return;
+        if (hdr[0] != kMagic || hdr[1] != kVersion || hdr[2] > kMaxEntries) return;
+        const uint32_t count = hdr[2];
+        if (static_cast<uint64_t>(sz) != 16ull + uint64_t{count} * 8ull) return;
+        std::vector<Entry> entries(count);
+        if (count != 0 && !in.read(reinterpret_cast<char*>(entries.data()), count * sizeof(Entry))) return;
+        all.reserve(count);
+        seen.reserve(count * 2u);
+        for (const Entry& e : entries) {
+            if ((e.offset & 3u) != 0) continue;
+            if (!seen.insert(Key(e.moduleId, e.offset)).second) continue;
+            all.push_back(e);
+            loadedByModule[e.moduleId].push_back(e.offset);
+        }
+        RT_LOGF(RT_TAG_RUNTIME, "[poyo] loaded hot-PC profile: %zu entries across %zu module(s) from %s\n",
+                all.size(), loadedByModule.size(), RuntimeConfigFile::PathToUtf8(filePath).c_str());
+    }
+
+    void RegisterRel(uint32_t id, uint32_t base, uint32_t end) {
+        if (end <= base) return;
+        std::lock_guard<std::mutex> lock(mu);
+        linkedRels.erase(std::remove_if(linkedRels.begin(), linkedRels.end(),
+                                        [&](const RelSpan& s) {
+                                            return s.id == id || (s.base < end && base < s.end);
+                                        }),
+                         linkedRels.end());
+        linkedRels.push_back({id, base, end});
+    }
+
+    std::vector<uint32_t> EntriesForModule(uint32_t id, uint32_t base, uint32_t end) {
+        std::vector<uint32_t> out;
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = loadedByModule.find(id);
+        if (it == loadedByModule.end()) return out;
+        out.reserve(it->second.size());
+        for (uint32_t off : it->second) {
+            if (id == 0) {
+                out.push_back(off);
+            } else if (off < end - base) {
+                out.push_back(base + off);
+            }
+        }
+        return out;
+    }
+
+    bool RecordExecuted(const std::vector<uint32_t>& pcs) {
+        if (pcs.empty()) return false;
+        std::lock_guard<std::mutex> lock(mu);
+        if (!enabled || all.size() >= kMaxEntries) return false;
+        bool added = false;
+        for (uint32_t pc : pcs) {
+            if ((pc & 3u) != 0) continue;
+            uint32_t modId = 0;
+            uint32_t off = pc;
+            for (const RelSpan& r : linkedRels) {
+                if (pc >= r.base && pc < r.end) {
+                    modId = r.id;
+                    off = pc - r.base;
+                    break;
+                }
+            }
+            if (seen.insert(Key(modId, off)).second) {
+                all.push_back({modId, off});
+                added = true;
+                if (all.size() >= kMaxEntries) break;
+            }
+        }
+        return added;
+    }
+
+    static void WriteFileAtomic(const std::filesystem::path& dst, const std::vector<Entry>& data) {
+        std::error_code ec;
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        if (ec) return;
+        const auto tmp = dst.parent_path() / (dst.filename().string() + ".tmp");
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) return;
+            const uint32_t hdr[4] = {kMagic, kVersion, static_cast<uint32_t>(data.size()), 0u};
+            out.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+            if (!data.empty())
+                out.write(reinterpret_cast<const char*>(data.data()),
+                          static_cast<std::streamsize>(data.size() * sizeof(Entry)));
+            if (!out) return;
+        }
+        std::filesystem::rename(tmp, dst, ec);
+        if (ec) {
+            std::error_code rmEc;
+            std::filesystem::remove(dst, rmEc);
+            ec.clear();
+            std::filesystem::rename(tmp, dst, ec);
+            if (ec) std::filesystem::remove(tmp, rmEc);
+        }
+    }
+
+    void SaveAsync() {
+        std::vector<Entry> snap;
+        std::filesystem::path dst;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!enabled || path.empty() || all.empty()) return;
+            snap = all;
+            dst = path;
+        }
+        std::lock_guard<std::mutex> wlock(writeMu);
+        if (stopWriter) return;
+        pendingWrite = std::move(snap);
+        hasPending = true;
+        if (!writer.joinable()) {
+            writer = std::thread([this, dst] {
+                std::unique_lock<std::mutex> lk(writeMu);
+                for (;;) {
+                    writeCv.wait(lk, [&] { return stopWriter || hasPending; });
+                    if (!hasPending && stopWriter) break;
+                    std::vector<Entry> batch = std::move(pendingWrite);
+                    hasPending = false;
+                    lk.unlock();
+                    WriteFileAtomic(dst, batch);
+                    lk.lock();
+                    if (stopWriter && !hasPending) break;
+                }
+            });
+        }
+        writeCv.notify_one();
+    }
+
+    void FlushNow() {
+        if (!g_engine) return;
+        std::vector<uint32_t> pcs;
+        if (g_engine->DrainExecutedPcs(pcs) != 0 && RecordExecuted(pcs)) SaveAsync();
+        Shutdown();
+    }
+};
+
+HotProfile g_hotProfile;
+uint32_t g_profileDrainTicks = 0;
+
 void FlushBootPrecompileIfReady() {
     if (!g_bootPrecompileArmed || !g_engine || g_bootPrecompileEntries.empty()) return;
     g_bootPrecompileArmed = false;
     if (EnvU32("BRAWL_POYO_PRECOMPILE", 1) != 0 && EnvU32("BRAWL_POYO_PRECOMPILE_DOL", 1) != 0) {
-        g_engine->Precompile(g_bootPrecompileEntries.data(), g_bootPrecompileEntries.size());
-        RT_LOGF(RT_TAG_RUNTIME, "[poyo] queued %zu boot function entries for AOT compilation\n",
-                g_bootPrecompileEntries.size());
+        const std::vector<uint32_t> hot = g_hotProfile.EntriesForModule(0, 0, 0);
+        // Once trained, skip queuing ~13k dead main.dol cold entries on Run 2+ so background workers finish before
+        // gameplay starts instead of contending with rollback frames (opt-in via BRAWL_POYO_PRECOMPILE_COLD=1).
+        const bool coldAlso = hot.empty() || EnvU32("BRAWL_POYO_PRECOMPILE_COLD", 0) != 0;
+        if (coldAlso) {
+            g_engine->Precompile(g_bootPrecompileEntries.data(), g_bootPrecompileEntries.size());
+        }
+        if (!hot.empty()) {
+            g_engine->Precompile(hot.data(), hot.size(), /*highPriority=*/true);
+        }
+        RT_LOGF(RT_TAG_RUNTIME, "[poyo] queued boot AOT: %zu hot + %zu cold entries\n",
+                hot.size(), coldAlso ? g_bootPrecompileEntries.size() : 0u);
     }
     g_bootPrecompileEntries.clear();
     g_bootPrecompileEntries.shrink_to_fit();
 }
 
+void TickHotProfile() {
+    if (++g_profileDrainTicks < 15u) return;
+    g_profileDrainTicks = 0;
+    if (g_engine && g_hotProfile.enabled) {
+        std::vector<uint32_t> pcs;
+        if (g_engine->DrainExecutedPcs(pcs) != 0 && g_hotProfile.RecordExecuted(pcs)) g_hotProfile.SaveAsync();
+    }
+}
+
 // One pass of the loop body (0x800171B4 to the loop end hook, which leaves the activation) on the hook's State.
 void LoopPass(CpuContext* ctx) {
     FlushBootPrecompileIfReady();
+    TickHotProfile();
     State& s = *Current();
     FromContext(*ctx, s, false);
     ++t_loopDepth;
@@ -858,6 +1080,10 @@ poyo::HookResult LoopHook(State& s, void* user) noexcept {
             }
             return poyo::HookResult::RunOriginal;
         case 0x800171B4u:
+            if (t_loopDepth == 0) {
+                FlushBootPrecompileIfReady();
+                if (!flags.rollbackEnabled) TickHotProfile();
+            }
             if (!flags.rollbackEnabled || t_loopDepth != 0) return poyo::HookResult::RunOriginal;
             {
                 HookScope scope(s);
@@ -929,17 +1155,43 @@ void PrecompileLinkedModule(uint32_t header) {
         return;
     }
     const std::vector<poyo::loader::CodeSpan> relText = poyo::loader::RelTextSpans(rel);
+    uint32_t relBase = 0xFFFFFFFFu, relEnd = 0;
+    for (const auto& sp : relText) {
+        if (sp.start < relBase) relBase = sp.start;
+        if (sp.end > relEnd) relEnd = sp.end;
+    }
+    if (relBase < relEnd) g_hotProfile.RegisterRel(rel.id, relBase, relEnd);
+    const std::vector<uint32_t> hot = relBase < relEnd ? g_hotProfile.EntriesForModule(rel.id, relBase, relEnd)
+                                                       : std::vector<uint32_t>{};
+
     std::vector<poyo::loader::CodeSpan> allText = relText;
     allText.insert(allText.end(), g_dolTextSpans.begin(), g_dolTextSpans.end());
     std::vector<uint32_t> entries = poyo::loader::RelFunctionEntries(*g_memory, rel);
     // Also discover cross-module bl calls and vtable/callback pointers targeting main.dol or this module's text.
     poyo::loader::FindCallTargets(*g_memory, relText, allText, entries);
     poyo::loader::FindDataCodePointers(*g_memory, poyo::loader::RelDataSpans(rel), allText, entries);
-    if (!entries.empty()) {
+
+    // Unseen modules (hot.empty(), e.g. first launch or a newly picked fighter/stage) precompile in full. Once a
+    // module has entries in hot_pcs.bin, precompile only its executed hot set so workers finish completely before
+    // active match/rollback gameplay starts (opt-in cold backfill via BRAWL_POYO_PRECOMPILE_COLD=1).
+    const bool coldAlso = hot.empty() || EnvU32("BRAWL_POYO_PRECOMPILE_COLD", 0) != 0;
+    if (coldAlso && !entries.empty()) {
         g_engine->Precompile(entries.data(), entries.size());
     }
-    RT_LOGF(RT_TAG_OS, "[poyo] REL module %u linked in place at 0x%08X: %zu function entries queued\n",
-            rel.id, header, entries.size());
+    if (!hot.empty()) {
+        // Giant resident modules (e.g. sora_melee.rel) execute an early init/menu prefix right after OSLink and the
+        // rest much later; push the first 256 entries as an urgent small batch and append the remainder FIFO so
+        // subsequent small menu/fighter/stage modules can still preempt to the front.
+        constexpr size_t kGiantHotPrefix = 256;
+        if (hot.size() > 1024u) {
+            g_engine->Precompile(hot.data() + kGiantHotPrefix, hot.size() - kGiantHotPrefix, /*highPriority=*/true);
+            g_engine->Precompile(hot.data(), kGiantHotPrefix, /*highPriority=*/true);
+        } else {
+            g_engine->Precompile(hot.data(), hot.size(), /*highPriority=*/true);
+        }
+    }
+    RT_LOGF(RT_TAG_OS, "[poyo] REL module %u linked in place at 0x%08X: %zu hot + %zu cold entries queued\n",
+            rel.id, header, hot.size(), coldAlso ? entries.size() : 0u);
 }
 
 // Calls the main loop body makes that the interpreter wraps (ppc_interpreter.cpp Call): the pad thread's update
@@ -1042,11 +1294,11 @@ void Initialize() {
     g_pipe = EnvU32("BRAWL_POYO_PIPE", 1) != 0;
     options.gatherPipeAddress = g_pipe ? kGatherPipe : 0;
     options.mapLowBranchesToMem1 = true;
-    if (EnvU32("BRAWL_POYO_DISK_CACHE", 1) != 0) {
-        std::error_code error;
-        const auto dir = RuntimeConfigFile::ApplicationDataDirectory() / "Cache" / "poyo";
-        std::filesystem::create_directories(dir, error);
-        if (!error) options.diskCacheDir = RuntimeConfigFile::PathToUtf8(dir);
+    options.precompileTruncatedExits = true;
+    const auto cacheDir = RuntimeConfigFile::ApplicationDataDirectory() / "Cache" / "poyo";
+    if (EnvU32("BRAWL_POYO_HOT_PROFILE", 1) != 0) {
+        g_hotProfile.Load(cacheDir / "hot_pcs.bin");
+        std::atexit([] { g_hotProfile.FlushNow(); });
     }
     std::string error;
     g_engine = poyo::Engine::Create(options, &error);
@@ -1058,8 +1310,7 @@ void Initialize() {
     // bumping markEpoch on every frame, which otherwise forces GeckoPlan::Classify + sort on every rollback update.
     BrawlDirtyMemory::consumingMarks = [](uint32_t) {};
     BrawlDirtyMemory::restoredMarks = [](uint32_t) {};
-    RT_LOGF(RT_TAG_RUNTIME, "[poyo] engine up: %s, disk cache %s\n", options.jit ? "native code" : "IR interpreter",
-            options.diskCacheDir.empty() ? "off" : options.diskCacheDir.c_str());
+    RT_LOGF(RT_TAG_RUNTIME, "[poyo] engine up: %s\n", options.jit ? "native code" : "IR interpreter");
 }
 
 bool Initialized() { return g_engine != nullptr; }
@@ -1123,6 +1374,15 @@ void StartPrecompile() {
     // Defer queuing main.dol until the first LoopPass so __init_registers / OSInit have already set r2, r13, and
     // GQR0..7 (otherwise early workers compile unspecialized regions that are immediately discarded).
     g_bootPrecompileArmed = true;
+}
+
+void PrecompileEntries(const uint32_t* pcs, size_t count) {
+    if (!pcs || count == 0 || !g_engine || EnvU32("BRAWL_POYO_PRECOMPILE", 1) == 0) return;
+    if (g_bootPrecompileArmed) {
+        g_bootPrecompileEntries.insert(g_bootPrecompileEntries.end(), pcs, pcs + count);
+        return;
+    }
+    g_engine->Precompile(pcs, count);
 }
 
 void InstallHooks() {
@@ -1336,8 +1596,12 @@ void WriteCode(uint32_t address, const void* data, uint32_t size) {
     if (!g_engine || size == 0) return;
     const bool touchesCode = g_memory->AnyPolicy(address, size, poyo::layout::kPolicyCode);
     if (t_deferCodeInv) {
-        if (touchesCode) t_deferredInv.emplace_back(address, size);
-        g_engine->WriteDeferred(address, data, size);
+        if (touchesCode) {
+            t_deferredInv.emplace_back(address, size);
+            g_engine->WriteDeferred(address, data, size);
+        } else {
+            g_memory->Write(address, data, size);
+        }
     } else if (touchesCode) {
         g_engine->Write(address, data, size);
     } else {
@@ -1393,11 +1657,8 @@ void LogStats(const char* when) {
     if (!g_engine) return;
     const poyo::CompileStats st = g_engine->GetCompileStats();
     RT_LOGF(RT_TAG_RUNTIME,
-            "[poyo] %s: %llu regions compiled (%llu ahead of time), %llu from the disk "
-            "cache (%llu rejected, %llu stored, %llu known), %llu unportable\n",
-            when, (unsigned long long)st.compiled, (unsigned long long)st.precompiled,
-            (unsigned long long)st.diskLoaded, (unsigned long long)st.diskRejected, (unsigned long long)st.diskStored,
-            (unsigned long long)st.diskEntries, (unsigned long long)st.unportable);
+            "[poyo] %s: %llu regions compiled (%llu ahead of time)\n",
+            when, (unsigned long long)st.compiled, (unsigned long long)st.precompiled);
 }
 
 }  // namespace PoyoBridge

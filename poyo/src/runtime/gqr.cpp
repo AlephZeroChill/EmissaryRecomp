@@ -1,7 +1,7 @@
 // Poyo runtime: GQR specialization (gqr.h).
 //
 // Soundness proof. Every live native region with `(r.gqrMask >> n) & 1` was compiled (or installed from a worker /
-// disk record via GqrHoldsLocked) assuming `State::gqr[n] == gqr_.value[n]` while GQRn was specialized (`known & ~dynamic`).
+// staged record via GqrHoldsLocked) assuming `State::gqr[n] == gqr_.value[n]` while GQRn was specialized (`known & ~dynamic`).
 // The runtime maintains the following invariant whenever `mutex_` is not held:
 //
 //   Invariant (GQR-Running): for every activation `a` currently executing compiled code (`a.inCode == true`, counted in

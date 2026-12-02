@@ -9,12 +9,6 @@
 
 namespace poyo::a64 {
 
-// Relocation symbols (backend::Reloc::symbol) of Abs64 references: which host function the movz/movk sequence holds.
-enum class Sym : uint32_t {
-    Lookup, Hook, Interp, Helper, Dcbz, Invalidate, PsqStore, PsqPackF64, PsqPackF32, SyncFpEnv, SingleToDouble,
-    DoubleToSingle, F64Op, PairOp,
-};
-
 // Shared helper stubs (StubOffsets::helpers[...]).
 enum HelperStub : uint32_t {
     // bl, w16 = the guest address, x17 = the value in host order (its low 1 / 2 / 4 / 8 bytes stored big-endian): a
@@ -54,7 +48,6 @@ struct Patch {
 struct RegionCode {
     Emitter e;
     std::vector<Patch> patches;
-    std::vector<backend::Reloc> relocs;  // Abs64 entries (positions relative to the region start)
 };
 
 // Emits one region into out.e (positions relative to its first word). `far`: long forms for every label branch.

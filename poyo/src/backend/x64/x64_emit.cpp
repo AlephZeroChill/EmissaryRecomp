@@ -818,7 +818,7 @@ void Emitter::CallThunkF64(ValueId v, const Xmm& out) {
         pend[pick] = pend[--np];
     }
     const F64Thunk fn = F64ThunkFor(in.op);
-    CallAbs(reinterpret_cast<const void*>(fn), kSymOpThunk + static_cast<uint32_t>(in.op));
+    CallAbs(reinterpret_cast<const void*>(fn));
     if ((fr.vecSaved >> out.getIdx()) & 1) {
         g.movsd(qword[rbx + kThunkArgsDisp + 48], xmm0);
         EndCall(fr);
@@ -859,7 +859,7 @@ void Emitter::CallThunkPair(ValueId v, const Xmm& out) {
                          {ArgKind::ThunkArea, kNoValue, 16}, {ArgKind::ThunkArea, kNoValue, 32}};
     SetIntArgs(args, 4, fr);
     const PairThunk fn = PairThunkFor(in.op);
-    CallAbs(reinterpret_cast<const void*>(fn), kSymOpThunk + static_cast<uint32_t>(in.op));
+    CallAbs(reinterpret_cast<const void*>(fn));
     EndCall(fr);
     g.movups(out, xword[rbx + kThunkArgsDisp + 48]);
 }
@@ -1123,7 +1123,7 @@ void Emitter::EmitCallTerm(ValueId v, BlockId next) {
         const uint32_t nextPos = Pos();
         const uint32_t field = nextPos - 4;
         fixups.push_back({field, nextPos, true, slot, inCold});
-        relocs.push_back({field, RelocKind::LinkSlotRel32, canon, inCold});
+        relocs.push_back({field, canon, RelocKind::LinkSlotRel32, inCold, 4});
     } else {
         g.mov(ecx, dword[r15 + static_cast<int32_t>(static_cast<int64_t>(target & 0x3FFFFFFCu) +
                                                      layout::kDispatchOffset)]);
@@ -1301,7 +1301,7 @@ void Emitter::EmitInst(ValueId v, BlockId b, BlockId next) {
                 const CallFrame fr = BeginCall(v, !t_.IsCall(ci.op), 0);
                 const Arg args[2] = {{ArgKind::State}, {ArgKind::Value, ci.a}};
                 SetIntArgs(args, 2, fr);
-                CallAbs(reinterpret_cast<const void*>(&PoyoThunkInvalidate), kSymInvalidate);
+                CallAbs(reinterpret_cast<const void*>(&PoyoThunkInvalidate));
                 EndCall(fr);
                 JmpHot(done);
             });
@@ -1319,7 +1319,7 @@ void Emitter::EmitInst(ValueId v, BlockId b, BlockId next) {
             const CallFrame fr = BeginCall(v, !t_.IsCall(in.op), 0);
             const Arg args[1] = {{ArgKind::Value, in.a}};
             SetIntArgs(args, 1, fr);
-            CallAbs(reinterpret_cast<const void*>(&PoyoThunkSyncFpEnv), kSymSyncFpEnv);
+            CallAbs(reinterpret_cast<const void*>(&PoyoThunkSyncFpEnv));
             EndCall(fr);
             return;
         }
@@ -1417,7 +1417,7 @@ void Emitter::EmitHelper(ValueId v) {
     for (int k = 0; k < 3; ++k)
         if (ops[k] != kNoValue) args[2 + k] = Arg{ArgKind::Value, ops[k]};
     SetIntArgs(args, 5, fr);
-    CallAbs(reinterpret_cast<const void*>(&PoyoThunkHelper), kSymHelper);
+    CallAbs(reinterpret_cast<const void*>(&PoyoThunkHelper));
     const Location& l = a_.loc[v];
     if (in.type != Type::None) {
         if (IsMemLoc(l.kind)) {
@@ -1448,7 +1448,7 @@ void Emitter::EmitInterp(ValueId v) {
     SetIntArgs(args, 3, fr);
     const void* fn = cfg_.interpThunk ? reinterpret_cast<const void*>(cfg_.interpThunk)
                                       : reinterpret_cast<const void*>(&PoyoThunkInterp);
-    CallAbs(fn, kSymInterp);
+    CallAbs(fn);
     g.test(eax, eax);
     JccCode(kNe, Helper(kStubInterpExit));
     EndCall(fr);
@@ -2480,7 +2480,7 @@ void Emitter::EmitDcbz(ValueId v) {
         const CallFrame fr = BeginCall(v, true, 0);
         const Arg args[2] = {{ArgKind::State}, {ArgKind::Value, f_.insts[v].a}};
         SetIntArgs(args, 2, fr);
-        CallAbs(reinterpret_cast<const void*>(&PoyoThunkDcbz), kSymDcbz);
+        CallAbs(reinterpret_cast<const void*>(&PoyoThunkDcbz));
         EndCall(fr);
         JmpHot(done);
     });

@@ -71,8 +71,8 @@ struct RegionEnv {
     uint32_t gatherPipe = 0;
     // Target code-arena capacity the emitted code must be valid for (0 = exec->codeCapacity()). Backends that choose
     // branch forms by arena size (AArch64: direct B/BL to stubs only for <= 128 MiB) consult this instead of
-    // exec->codeCapacity(), so precompile workers can compile into small scratch arenas and still emit byte-identical
-    // portable records for a larger engine arena.
+    // exec->codeCapacity(), so precompile workers can compile into small scratch arenas and still produce code valid
+    // for relocation into the larger engine arena.
     uint64_t targetArenaCapacity = 0;
     // True for RunOriginal regions (a prologue stack-reset must not re-dispatch the hooked entry pc).
     bool isOriginal = false;
@@ -97,22 +97,23 @@ inline bool WordAligned(const ir::Function& f, ir::ValueId v) {
     return aligned(v) || (in.op == ir::Op::And && (aligned(in.a) || aligned(in.b)));
 }
 
-// A position-dependent reference inside emitted code, for the disk cache to rebase on load.
+// A position-dependent reference inside emitted code, for in-process relocation from a worker's scratch arena into the
+// engine arena.
 enum class RelocKind : uint8_t {
-    CodeArenaRel32,  // a 32-bit field holding (code arena base - field's next-instruction address), x86-64 RIP-relative
-    DataArenaRel32,  // a 32-bit field relative to a data-arena address (validity byte and the like)
+    CodeArenaRel32,  // a 32-bit field holding (code arena base + symbol - next), x86-64 RIP-relative
+    DataArenaRel32,  // a 32-bit field relative to a data-arena address (validity byte or constant)
     LinkSlotRel32,   // a 32-bit field relative to the per-target data-arena uint64_t link slot (`symbol` = canonical pc)
     HotToColdRel32,  // a 32-bit RIP-relative branch in hot code targeting `symbol` bytes into cold code
     ColdToHotRel32,  // a 32-bit RIP-relative branch in cold code targeting `symbol` bytes into hot code
-    Abs64,           // a 64-bit absolute host address (a thunk / runtime function); `symbol` identifies it
-    A64Adrp,         // an AArch64 ADRP + ADD/LDR pair (page-relative)
-    A64Branch26,     // an AArch64 B/BL to a fixed host address
+    A64Adrp,         // an AArch64 ADRP + ADD/LDR pair targeting data-arena offset `symbol`
+    A64Branch26,     // an AArch64 B/BL targeting code-arena offset `symbol`
 };
 struct Reloc {
-    uint32_t offset;  // from the start of the region's hot (cold == false) or cold (cold == true) code
+    uint32_t offset;        // from the start of the region's hot (cold == false) or cold (cold == true) code
+    uint32_t symbol;        // meaning per kind (stub offset, data offset, canonical pc, hot/cold byte offset)
     RelocKind kind;
-    uint32_t symbol;  // meaning per kind (thunk id, data offset, hot/cold byte offset ...)
     bool cold = false;
+    uint8_t nextDelta = 4;  // x64 RIP-relative: bytes from `offset` to the next instruction (4 + immBytes)
 };
 
 struct CompiledCode {

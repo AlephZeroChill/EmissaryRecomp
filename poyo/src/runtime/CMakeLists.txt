@@ -15,8 +15,6 @@ poyo_library(poyo_runtime SOURCES
   runtime.cpp
   drive.cpp
   portable.cpp
-  cache_io.cpp
-  disk_cache.cpp
   precompile.cpp
   gqr.cpp
 DEPS Threads::Threads poyo_frontend poyo_backend_common poyo_ir poyo_interp poyo_isa poyo_mem poyo_base ${POYO_RUNTIME_BACKEND})
@@ -37,7 +35,7 @@ if(POYO_BUILD_TESTS)
     ${POYO_ROOT}/tests/runtime_mt_tests.cpp
     ${POYO_ROOT}/tests/runtime_test_util.cpp
   DEPS poyo_runtime poyo_interp poyo_mem Threads::Threads)
-  # Disk cache / Precompile (the loader target is defined after this directory; target names resolve at generate time).
+  # Precompile (the loader target is defined after this directory; target names resolve at generate time).
   foreach(_t runtime_cache_tests runtime_cache_mt_tests runtime_cache_dol_tests)
     poyo_test(poyo_${_t} SOURCES
       ${POYO_ROOT}/tests/${_t}.cpp

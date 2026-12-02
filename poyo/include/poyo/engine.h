@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace poyo {
 
@@ -79,32 +80,22 @@ struct EngineOptions {
     uint64_t dataBytes = 32ull << 20;   // data arena
     bool jit = true;                    // false: run the IR interpreter (no native code)
     uint64_t hostStackBudget = 512u << 10;  // host stack bytes guest calls may nest into before the return stack resets
-    // Local disk cache of compiled host code, keyed by the guest words it was compiled from (empty: none). A
-    // subdirectory per engine build / host / CPU-feature set is created inside; several processes may share it.
-    // Records are only used after their guest words compare equal to guest memory.
-    // SECURITY: records contain native executable machine code verified only with a non-cryptographic integrity
-    // checksum (not a MAC/signature). `diskCacheDir` MUST be a private, local, trusted directory writable only by
-    // the current user — never point it at world-writable storage or load untrusted/downloaded cache packs.
-    std::string diskCacheDir;
-    uint32_t compileThreads = 0;        // Precompile worker threads (0: hardware threads - 1, at least 1, at most 16)
+    uint32_t compileThreads = 0;        // Precompile worker threads (0: conservative auto-scaling, 1..4)
     // Guest address of a write-gather pipe in the MMIO window (StoreHandler), e.g. 0xCC008000 for the GX FIFO; 0: none
     // (every MMIO store reaches the handler on its own). Create fails for an address outside the window.
     uint32_t gatherPipeAddress = 0;
     // Map direct absolute branches (`ba`/`bla`/`bca`/`bcla`) targeting low MEM1 addresses (< 32 MiB) into 0x80000000..
     // for Wii mods (Project+, Cobalt, BrawlEx) whose Gecko IBAT1 code aliases virtual 0x00000000 onto physical MEM1.
     bool mapLowBranchesToMem1 = false;
+    // When a background-precompiled region hits the block/instruction cap (or shrinks), also enqueue its forward
+    // in-window Op::Exit continuation targets so truncated mega-functions do not cold-compile mid-frame.
+    bool precompileTruncatedExits = false;
 };
 
-// Counters of the code cache, ahead-of-time compilation and the disk cache.
+// Counters of the code cache and ahead-of-time compilation.
 struct CompileStats {
-    bool diskCache = false;          // a disk cache is open
     uint64_t compiled = 0;           // regions compiled to host code (on demand + Precompile)
     uint64_t precompiled = 0;        // of which by Precompile workers
-    uint64_t diskLoaded = 0;         // regions installed from the disk cache instead of compiled
-    uint64_t diskRejected = 0;       // disk records for a pc whose words no longer match memory (or corrupt ones)
-    uint64_t diskStored = 0;         // records queued for the disk cache
-    uint64_t diskEntries = 0;        // records the disk cache index knows (this and other processes)
-    uint64_t unportable = 0;         // compiled regions that cannot be stored (they still run)
     uint64_t precompileSkipped = 0;  // Precompile pcs that already had code (or a hook) or changed meanwhile
 };
 
@@ -161,14 +152,14 @@ public:
     virtual void Flush() noexcept = 0;
 
     // ---- Ahead-of-time compilation (thread-safe; never blocks running guest code for longer than an install).
-    // Queues guest function entries for background compilation (or loading from the disk cache) on worker threads.
+    // Queues guest function entries for background compilation on worker threads.
     // Typical use: after loading main.dol, Precompile its function entries (src/loader finds them); after the game
     // links a .rel module, Precompile the module's. Code that changes later is invalidated as usual.
-    virtual void Precompile(const uint32_t* pcs, size_t count) noexcept = 0;
+    virtual void Precompile(const uint32_t* pcs, size_t count, bool highPriority = false) noexcept = 0;
+    // Appends guest PCs that first entered native execution since the last drain (for lightweight executed-PC profiles).
+    virtual size_t DrainExecutedPcs(std::vector<uint32_t>& out) noexcept = 0;
     // Blocks until every queued Precompile entry is done.
     virtual void WaitForPrecompile() noexcept = 0;
-    // Blocks until every record queued for the disk cache is written.
-    virtual void FlushDiskCache() noexcept = 0;
     virtual CompileStats GetCompileStats() const noexcept = 0;
 };
 

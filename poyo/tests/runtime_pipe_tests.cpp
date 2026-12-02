@@ -553,7 +553,7 @@ TEST(RuntimePipe_Overflow) {
     }
 }
 
-TEST(RuntimePipe_DiskCacheAndPrecompile) {
+TEST(RuntimePipe_Precompile) {
     if (!Machine::Create(Mode::Native)->native) return;
     // One program holding every kind (constant and computed pipe stores, other MMIO between them).
     const auto emitAll = [](Asm& a) {
@@ -566,7 +566,6 @@ TEST(RuntimePipe_DiskCacheAndPrecompile) {
     const State init = Init();
     const Outcome ref = RunReference(code, init);
     const std::vector<Event> merged = Merge(ref.events);
-    TempDir dir, dirB;
     const auto run = [&](poyo::Engine& e, Recorder& rec, const std::vector<Event>& want, const char* what) {
         rec.events.clear();
         State s = init;
@@ -575,80 +574,27 @@ TEST(RuntimePipe_DiskCacheAndPrecompile) {
         CHECK_MSG(SameEvents(rec.events, want, &diff), "%s: %s", what, diff.c_str());
         CHECK_MSG(SameState(s, ref.state, &diff), "%s: state: %s", what, diff.c_str());
     };
-    const auto create = [&](const std::string& d, uint32_t pipe, Recorder& rec) {
-        EngineOptions o = CacheOptions(d, 2);
-        return NewMachine(Mode::Native, pipe, rec, o);
-    };
-    std::string dirOn, dirOff;
-    {  // Precompile workers with the pipe on: portable records
+    {  // Precompile workers with the pipe on: portable staged records execute identically
         Recorder rec;
-        auto m = create(dir.path(), kPipe, rec);
+        auto m = NewMachine(Mode::Native, kPipe, rec, PrecompileOptions(2));
         m->Load(code);
         const uint32_t pc = kCode;
         m->engine->Precompile(&pc, 1);
         m->engine->WaitForPrecompile();
+        const auto before = m->stats();
         run(*m->engine, rec, merged, "precompiled, pipe on");
-        m->engine->FlushDiskCache();
+        CHECK_EQ(m->stats().nativeRegions, before.nativeRegions);
         const poyo::CompileStats st = m->engine->GetCompileStats();
         CHECK(st.precompiled >= 1);
-        CHECK_EQ(st.unportable, 0u);
-        CHECK(st.diskStored >= 1);
-        dirOn = poyo::rt::DiskCacheDirectory(*m->engine);
     }
-    {  // a second engine loads them
+    {  // Precompile workers with the pipe off: per-store calls
         Recorder rec;
-        auto m = create(dir.path(), kPipe, rec);
+        auto m = NewMachine(Mode::Native, 0, rec, PrecompileOptions(2));
         m->Load(code);
-        run(*m->engine, rec, merged, "from the disk cache, pipe on");
-        const poyo::CompileStats st = m->engine->GetCompileStats();
-        CHECK(st.diskLoaded >= 1);
-        CHECK_EQ(st.compiled, 0u);
-    }
-    {  // the feature off: another fingerprint, so none of those records; today's per-store calls
-        Recorder rec;
-        auto m = create(dir.path(), 0, rec);
-        m->Load(code);
-        run(*m->engine, rec, ref.events, "pipe off, same cache directory");
-        CHECK_EQ(m->engine->GetCompileStats().diskLoaded, 0u);
-        dirOff = poyo::rt::DiskCacheDirectory(*m->engine);
-        CHECK(dirOff != dirOn);
-        m->engine->FlushDiskCache();
-    }
-    {  // another pipe address: another fingerprint too
-        Recorder rec;
-        auto m = create(dir.path(), 0xCC008020u, rec);
-        CHECK(poyo::rt::DiskCacheDirectory(*m->engine) != dirOn);
-        CHECK(poyo::rt::DiskCacheDirectory(*m->engine) != dirOff);
-    }
-    {  // on-demand compiles (after other code, so at other arena offsets) give byte-identical records
-        Recorder rec;
-        auto m = create(dirB.path(), kPipe, rec);
-        m->Load(Program(kKinds[0].emit));
-        State s = init;
-        m->engine->Call(s, kCode);  // a different region at kCode first
-        m->Load(code);
-        run(*m->engine, rec, merged, "on demand, pipe on");
-        m->engine->FlushDiskCache();
-        auto rawB = OpenRaw(*m->engine);
-        const std::filesystem::path pb(poyo::rt::DiskCacheDirectory(*m->engine));
-        auto rawA = poyo::rt::DiskCache::Open(dir.path(), pb.filename().string(),
-                                                poyo::rt::DiskCacheFingerprint(*m->engine), nullptr);
-        REQUIRE(rawA != nullptr);
-        REQUIRE(rawB != nullptr);
-        std::vector<poyo::rt::DiskCache::Entry> ca, cb;
-        rawA->Candidates(kCode, ca);
-        rawB->Candidates(kCode, cb);
-        uint32_t compared = 0;
-        for (const auto& x : ca)
-            for (const auto& y : cb) {
-                if (x.requestHash != y.requestHash) continue;
-                std::vector<uint8_t> ba, bb;
-                REQUIRE(rawA->ReadBody(x, ba));
-                REQUIRE(rawB->ReadBody(y, bb));
-                CHECK_MSG(ba == bb, "on-demand and precompiled records differ");
-                ++compared;
-            }
-        CHECK_EQ(compared, 1u);
+        const uint32_t pc = kCode;
+        m->engine->Precompile(&pc, 1);
+        m->engine->WaitForPrecompile();
+        run(*m->engine, rec, ref.events, "precompiled, pipe off");
     }
 }
 

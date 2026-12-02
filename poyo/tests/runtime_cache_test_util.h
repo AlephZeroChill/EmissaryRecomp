@@ -1,84 +1,21 @@
-// Helpers for the disk-cache / precompile tests: a temporary cache directory, small guest programs, raw access to an
-// engine's cache directory, and main.dol loading (read from Disc/ at run time; tests skip without it).
+// Helpers for the precompile tests: small guest programs and main.dol loading (read from Disc/ or POYO_MAIN_DOL).
 #pragma once
 
 #include "runtime_test_util.h"
 
 #include "loader/loader.h"
-#include "runtime/disk_cache.h"
 #include "runtime/introspect.h"
 
-#include <atomic>
 #include <cstdlib>
-#include <filesystem>
-#include <memory>
 #include <string>
-#include <system_error>
 #include <vector>
-
-#if defined(_WIN32)
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace cache_test {
 
-inline int Pid() {
-#if defined(_WIN32)
-    return _getpid();
-#else
-    return static_cast<int>(getpid());
-#endif
-}
-
-// A fresh directory under POYO_TEST_TMPDIR (or the system temp directory), removed on destruction
-// (POYO_KEEP_CACHE=1 keeps it).
-class TempDir {
-public:
-    TempDir() {
-        static std::atomic<int> counter{0};
-        std::error_code ec;
-        const char* env = std::getenv("POYO_TEST_TMPDIR");
-        std::filesystem::path base = env && *env ? std::filesystem::path(env) : std::filesystem::temp_directory_path(ec);
-        path_ = (base / ("poyo-cache-" + std::to_string(Pid()) + "-" + std::to_string(counter++))).string();
-        std::filesystem::remove_all(path_, ec);
-        std::filesystem::create_directories(path_, ec);
-    }
-    ~TempDir() {
-        const char* keep = std::getenv("POYO_KEEP_CACHE");
-        if (keep && *keep == '1') return;
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    const std::string& path() const { return path_; }
-
-private:
-    std::string path_;
-};
-
-inline poyo::EngineOptions CacheOptions(const std::string& dir, uint32_t threads = 0) {
+inline poyo::EngineOptions PrecompileOptions(uint32_t threads = 0) {
     poyo::EngineOptions o;
-    o.diskCacheDir = dir;
     o.compileThreads = threads;
     return o;
-}
-
-// Opens the engine's cache directory directly (tests that corrupt or craft records).
-inline std::unique_ptr<poyo::rt::DiskCache> OpenRaw(const poyo::Engine& engine) {
-    const std::filesystem::path p(poyo::rt::DiskCacheDirectory(engine));
-    return poyo::rt::DiskCache::Open(p.parent_path().string(), p.filename().string(),
-                                       poyo::rt::DiskCacheFingerprint(engine), nullptr);
-}
-
-inline uint64_t DirBytes(const std::string& dir) {
-    uint64_t total = 0;
-    std::error_code ec;
-    for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (it->is_regular_file(ec)) total += it->file_size(ec);
-    }
-    return total;
 }
 
 // main(r3 = n) at org: loops n times calling helper(i) = 3 * i + k, accumulates into r3 and stores partial sums at

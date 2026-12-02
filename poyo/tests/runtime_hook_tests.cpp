@@ -273,9 +273,8 @@ TEST(RuntimeHooks_SetHookWhileRegionOnStack) {
     });
 }
 
-TEST(RuntimeHooks_DiskCacheAndPrecompile) {
-    if (!Machine::Create(Mode::Native)->native) return;  // the disk cache stores native code only
-    cache_test::TempDir dir;
+TEST(RuntimeHooks_Precompile) {
+    if (!Machine::Create(Mode::Native)->native) return;
     // F: li r3, 1; [M] addi r3, r3, 2; addi r3, r3, 4; blr
     Asm f(kF);
     f.li(r3, 1);
@@ -284,38 +283,8 @@ TEST(RuntimeHooks_DiskCacheAndPrecompile) {
     f.blr();
     f.Finish();
     const uint32_t mPc = kF + 4;
-    {
-        auto m = Machine::Create(Mode::Native, cache_test::CacheOptions(dir.path(), 1));
-        m->Load(f);
-        CHECK_EQ(CallR3(*m, kF, 0), 7u);
-        m->engine->FlushDiskCache();
-        CHECK(m->engine->GetCompileStats().diskStored >= 1);
-    }
-    {  // reused while nothing is hooked
-        auto m = Machine::Create(Mode::Native, cache_test::CacheOptions(dir.path(), 1));
-        m->Load(f);
-        CHECK_EQ(CallR3(*m, kF, 0), 7u);
-        CHECK(m->engine->GetCompileStats().diskLoaded >= 1);
-    }
-    {  // not reused once a pc it decoded is hooked: the hook fires
-        auto m = Machine::Create(Mode::Native, cache_test::CacheOptions(dir.path(), 1));
-        m->Load(f);
-        Hk h;
-        h.addR3 = 100;
-        h.result = HookResult::RunOriginal;
-        m->engine->SetHook(mPc, &Generic, &h);
-        CHECK_EQ(CallR3(*m, kF, 0), 107u);
-        CHECK_EQ(h.calls, 1);
-        CHECK_EQ(m->engine->GetCompileStats().diskLoaded, 0u);
-        m->engine->FlushDiskCache();
-    }
-    {  // and the record built with the hook does not shadow the full one once the hook is gone
-        auto m = Machine::Create(Mode::Native, cache_test::CacheOptions(dir.path(), 1));
-        m->Load(f);
-        CHECK_EQ(CallR3(*m, kF, 0), 7u);
-    }
-    {  // Precompile with the hook set, and a hook set after Precompile installed F
-        auto m = Machine::Create(Mode::Native, cache_test::CacheOptions("", 2));
+    {  // Precompile with the hook set, and a hook set after Precompile staged F
+        auto m = Machine::Create(Mode::Native, cache_test::PrecompileOptions(2));
         m->Load(f);
         Hk h;
         h.addR3 = 100;
@@ -327,7 +296,7 @@ TEST(RuntimeHooks_DiskCacheAndPrecompile) {
         CHECK_EQ(CallR3(*m, kF, 0), 107u);
         CHECK_EQ(h.calls, 1);
         m->engine->ClearHook(mPc);
-        auto m2 = Machine::Create(Mode::Native, cache_test::CacheOptions("", 2));
+        auto m2 = Machine::Create(Mode::Native, cache_test::PrecompileOptions(2));
         m2->Load(f);
         m2->engine->Precompile(pcs, 1);
         m2->engine->WaitForPrecompile();

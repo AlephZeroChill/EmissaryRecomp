@@ -20,16 +20,16 @@
 //     of LR, no bctr, no instruction that leaves compiled code (sc, rfi, traps, invalid words, Interp fallbacks), and
 //     not hooked) is lowered in place: LR = the return address (guest-visible), the callee's code, its blr a jump to
 //     the continuation (LR provably still holds it). The callee's words join the region's code ranges (a store to
-//     them invalidates the caller) and its content hash. The region's own entry is never inlined (recursion). The
-//     region's shape then depends on entryPc, the words, the options and which callees are hooked; a region built
-//     while a callee was not hooked must be dropped when a hook is set there (the runtime invalidates the hooked
-//     word, which the code map covers) and is not reused from the disk cache while one is (Runtime::InstallLocked).
+//     them invalidates the caller). The region's own entry is never inlined (recursion). The region's shape then
+//     depends on entryPc, the words, the options and which callees are hooked; a region built while a callee was not
+//     hooked must be dropped when a hook is set there (the runtime invalidates the hooked word, which the code map
+//     covers) and is not installed from staging while one is (Runtime::InstallLocked).
 //   - Hook boundaries: a hooked pc other than entryPc is never decoded, so every edge to it (fall-through, branch,
 //     call continuation) is an Exit and the hook fires through dispatch; a callee containing a hooked word is not
 //     inlined. When entryPc itself is hooked (the region the runtime runs for HookResult::RunOriginal) its words are
-//     decoded but every edge back to entryPc is an Exit too (the hook fires again), and the content hash says so.
-//     So the shape also depends on which decoded pcs are hooked: SetHook drops the regions that decoded the word
-//     (code map), and the runtime never installs a stored region whose words include a hooked pc.
+//     decoded but every edge back to entryPc is an Exit too (the hook fires again). So the shape also depends on
+//     which decoded pcs are hooked: SetHook drops the regions that decoded the word (code map), and the runtime never
+//     installs a staged region whose words include a hooked pc.
 // Instructions without native lowering become Op::Interp (one instruction in the reference interpreter).
 #pragma once
 
@@ -42,9 +42,6 @@
 
 namespace poyo::frontend {
 
-// Bumped whenever the lowering of any word may change, so content hashes (and disk-cache keys) change with it.
-inline constexpr uint32_t kFrontendVersion = 7;  // 2: small-leaf inlining; 3: unfetchable pcs; 4: tail-leaf inlining; 6: leaf-only inlining; 7: mapLowBranchesToMem1
-
 struct RegionOptions {
     uint32_t maxInstructions = 4096;  // decoded words per region; beyond it the region exits to the next pc
     uint32_t maxBlocks = 512;         // block leaders (IR blocks for conditional exits / traps / calls come on top)
@@ -54,7 +51,7 @@ struct RegionOptions {
     bool mapLowBranchesToMem1 = false;    // alias direct branches targeting [0, MEM1) into 0x80000000.. (Wii IBAT1 mod code)
     // Whether a hook is registered at pc: a region boundary, never inlined (see "Hook boundaries"). Null: no hooks.
     // Called during BuildRegion / DiscoverRegion only (the runtime calls them under its lock, or with a private copy of
-    // the hook set). Not hashed itself: the content hash records every decoded word and inlined call.
+    // the hook set).
     bool (*isHooked)(void* user, uint32_t pc) = nullptr;
     void* hookUser = nullptr;
     // Set: inline exactly at these call pcs (RegionShape::inlinedCalls of an earlier DiscoverRegion of the same words,
@@ -75,17 +72,15 @@ struct RegionStats {
     uint32_t interpByOpcode[kStatOpcodes] = {};  // indexed by isa::Opcode
 };
 
-// Reads guest code through `bus` (never writes), discovers the region at `entryPc` and lowers it. The region's shape
-// depends only on entryPc, the words and the options (so Function::contentHash identifies the code). An undecodable
+// Reads guest code through `bus` (never writes), discovers the region at `entryPc` and lowers it. An undecodable
 // word becomes HostExit(Invalid). Returns false only if no region can be built at all (entryPc unaligned).
 bool BuildRegion(const Bus& bus, uint32_t entryPc, const RegionOptions& options, ir::Function& out,
                  std::string* error = nullptr, RegionStats* stats = nullptr);
 
-// The shape of a region without its lowering (the disk cache's cheap probe): exactly the Function::code ranges and
-// Function::contentHash that BuildRegion would produce for the same bus contents, entryPc and options, plus the words
-// it decoded (range by range, ascending pc).
+// The shape of a region without its lowering (used by precompile workers to snapshot guest code under mutex_):
+// exactly the Function::code ranges that BuildRegion would produce for the same bus contents, entryPc and options,
+// plus the words it decoded (range by range, ascending pc).
 struct RegionShape {
-    uint64_t contentHash = 0;
     std::vector<ir::CodeRange> code;
     std::vector<uint32_t> words;
     std::vector<uint32_t> inlinedCalls;  // pcs of the `bl`s inlined (RegionOptions::inlineSites)
