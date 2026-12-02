@@ -7,7 +7,6 @@
 #include "base/hash.h"
 #include "ir/helpers.h"
 #include "ir/passes.h"
-#include "isa/fp.h"
 #include "ir/print.h"
 #include "ir/verify.h"
 #include "mem/test_window.h"
@@ -22,6 +21,7 @@ using namespace poyo::ir;
 using namespace fe_test;
 using namespace fe_test::enc;
 using isa::Opcode;
+using poyo_test_ir::CountOp;
 
 namespace {
 
@@ -62,12 +62,6 @@ bool HasExitTo(const Function& f, uint32_t pc) {
     for (const auto& t : Terminators(f))
         if (t.first == Op::Exit && static_cast<uint32_t>(t.second) == pc) return true;
     return false;
-}
-uint32_t CountOp(const Function& f, Op op) {
-    uint32_t n = 0;
-    for (const Block& b : f.blocks)
-        for (ValueId v : b.insts) n += f.insts[v].op == op;
-    return n;
 }
 
 }  // namespace
@@ -246,7 +240,7 @@ TEST(frontend_native_and_fallback_list) {
 }
 
 TEST(base_hash) {
-    // Stable across hosts and builds (disk-cache keys): fixed values.
+    // Stable across hosts and builds: fixed values.
     constexpr char text[] = "Poyo";
     constexpr size_t kLen = sizeof(text) - 1;
     const uint64_t h1 = Hash64(text, kLen);
@@ -281,29 +275,11 @@ TEST(base_hash) {
                  static_cast<unsigned long long>(h1), mean);
 }
 
-// The helpers the frontend added to helpers.h: equal to the isa functions / the interpreter's mfspr.
-TEST(frontend_helpers_fpscr_and_timebase) {
+// MfTb helper: one time-base read written whole into spr[268] / spr[269], the requested half returned.
+TEST(frontend_helpers_timebase) {
     using namespace poyo::ir;
-    Rng rng(poyo_test::Seed() ^ 0x4E1);
-    const uint64_t specials[] = {0, 0x8000000000000000ull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
-                                 0x7FF8000000000001ull, 0xBFF0000000000000ull, 0x0000000000000001ull,
-                                 0x8000000000000001ull, 0x3FF0000000000000ull};
     auto state = std::make_unique<State>();
     TestWindow w;
-    for (int t = 0; t < 2000; ++t) {
-        const uint64_t b0 = t < 9 ? specials[t] : (rng.Chance(30) ? specials[rng.Below(9)] : rng.Next());
-        const uint64_t b1 = rng.Chance(30) ? specials[rng.Below(9)] : rng.Next();
-        const uint32_t fpscr = rng.U32() & 0xFFFFF7FFu;
-        const double d0 = BitCast<double>(b0), d1 = BitCast<double>(b1);
-        auto call = [&](HelperId id, uint64_t a, uint64_t b, uint64_t c) {
-            return GetHelperInfo(id).fn(*state, w.bus(), 0, a, b, c);
-        };
-        CHECK_EQ(call(HelperId::FResFpscr, b0, fpscr, 0), isa::FResFpscr(d0, fpscr));
-        CHECK_EQ(call(HelperId::FRsqrteFpscr, b0, fpscr, 0), isa::FRsqrteFpscr(d0, fpscr));
-        CHECK_EQ(call(HelperId::PsResFpscr, b0, b1, fpscr), isa::PsResFpscr(isa::Pair{d0, d1}, fpscr));
-        CHECK_EQ(call(HelperId::PsRsqrteFpscr, b0, b1, fpscr), isa::PsRsqrteFpscr(isa::Pair{d0, d1}, fpscr));
-    }
-    // MfTb: one time-base read written whole into spr[268] / spr[269], the requested half returned.
     struct Clock {
         static uint64_t Tb(void*) noexcept { return 0x123456789ABCDEF0ull; }
     };

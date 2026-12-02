@@ -34,6 +34,6 @@ if(POYO_BUILD_TESTS AND TARGET poyo_frontend AND NOT WIN32)
     ${POYO_ROOT}/tests/backend_a64_e2e_tests.cpp
     ${POYO_ROOT}/tests/frontend_test_util.cpp
     ${POYO_ROOT}/tests/case_gen.cpp
-  DEPS poyo_backend_x64 poyo_frontend poyo_interp poyo_mem poyo_isa)
+  DEPS poyo_backend_x64 poyo_frontend poyo_interp poyo_mem poyo_isa poyo_loader)
   target_compile_definitions(poyo_backend_x64_dol_tests PRIVATE POYO_E2E_X64 POYO_DISC_DIR="${POYO_ROOT}/../Disc")
 endif()

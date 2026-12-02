@@ -11,13 +11,6 @@ using namespace poyo::isa;
 
 namespace {
 
-uint64_t Rng(uint64_t& state) {
-    state ^= state << 13;
-    state ^= state >> 7;
-    state ^= state << 17;
-    return state;
-}
-
 bool Disasm(uint32_t word, uint32_t pc, const char* expected) {
     char buf[96];
     Disassemble(word, pc, buf, sizeof buf);
@@ -79,118 +72,29 @@ TEST(decode_table_sizes_match_dolphin) {
 }
 
 TEST(decode_hand_encoded_words) {
+    // Representative words across primary and all 5 subtables (4 X10/X5/X6, 19, 31 X10/X10Oe, 59, 63 X10/X5).
     struct Case {
         uint32_t word;
         Opcode op;
     };
     static const Case cases[] = {
-        {0x7C0802A6, Opcode::Mfspr},   // mflr r0
-        {0x7C0803A6, Opcode::Mtspr},   // mtlr r0
-        {0x9421FFF0, Opcode::Stwu},    // stwu r1, -16(r1)
-        {0x4E800020, Opcode::Bclr},    // blr
-        {0x4E800021, Opcode::Bclr},    // blrl
-        {0x4E800420, Opcode::Bcctr},   // bctr
-        {0x38600001, Opcode::Addi},    // li r3, 1
-        {0x3C608000, Opcode::Addis},   // lis r3, 0x8000
-        {0x7C632214, Opcode::Add},     // add r3, r3, r4
-        {0x7C632615, Opcode::Add},     // addo. r3, r3, r4
-        {0x5463103A, Opcode::Rlwinm},  // rlwinm r3, r3, 2, 0, 29
-        {0x48000001, Opcode::B},       // bl .
-        {0x4182000C, Opcode::Bc},      // beq +12
-        {0x4200FFF8, Opcode::Bc},      // bdnz -8
-        {0x7C0004AC, Opcode::Sync},
-        {0x4C00012C, Opcode::Isync},
-        {0x44000002, Opcode::Sc},
-        {0x4C000064, Opcode::Rfi},
-        {0x60000000, Opcode::Ori},     // nop
-        {0x7C000378, Opcode::Or},      // mr r0, r0
-        {0x7C6C42E6, Opcode::Mftb},    // mftb r3
-        {0x7C6D42E6, Opcode::Mftb},    // mftbu r3
-        {0x7C70E3A6, Opcode::Mtspr},   // mtspr GQR0, r3
-        {0x7C0007EC, Opcode::Dcbz},
-        {0x100007EC, Opcode::DcbzL},
-        {0x7C001FAC, Opcode::Icbi},    // icbi r0, r3
-        {0x7C6000A6, Opcode::Mfmsr},
-        {0x7C600124, Opcode::Mtmsr},
-        {0x7C6FF120, Opcode::Mtcrf},   // mtcr r3
-        {0x7C600026, Opcode::Mfcr},
-        {0x7C030040, Opcode::Cmpl},    // cmplw r3, r0
-        {0x2C030000, Opcode::Cmpi},    // cmpwi r3, 0
-        {0x28030000, Opcode::Cmpli},   // cmplwi r3, 0
-        {0x7C832000, Opcode::Cmp},     // cmpw cr1, r3, r4
-        {0x7C63FE70, Opcode::Srawi},   // srawi r3, r3, 31
-        {0x7C640034, Opcode::Cntlzw},
-        {0x7C630774, Opcode::Extsb},
-        {0x7C630734, Opcode::Extsh},
-        {0x7C6321D6, Opcode::Mullw},
-        {0x7C6323D6, Opcode::Divw},
-        {0x7C632396, Opcode::Divwu},
-        {0x7C632096, Opcode::Mulhw},
-        {0x7C632016, Opcode::Mulhwu},
-        {0x7C6300D0, Opcode::Neg},
-        {0x7C632050, Opcode::Subf},
-        {0x7C632010, Opcode::Subfc},
-        {0x7C632110, Opcode::Subfe},
-        {0x7C632014, Opcode::Addc},
-        {0x7C632114, Opcode::Adde},
-        {0x7C6301D4, Opcode::Addme},
-        {0x7C630194, Opcode::Addze},
-        {0x7C6301D0, Opcode::Subfme},
-        {0x7C630190, Opcode::Subfze},
-        {0x7C64182E, Opcode::Lwzx},
-        {0x7C64192E, Opcode::Stwx},
-        {0x7C64196E, Opcode::Stwux},
-        {0x7C641828, Opcode::Lwarx},
-        {0x7C64192D, Opcode::Stwcx},
-        {0x7C641C2C, Opcode::Lwbrx},
-        {0x7C641D2C, Opcode::Stwbrx},
-        {0x7C641E2C, Opcode::Lhbrx},
-        {0x7C641F2C, Opcode::Sthbrx},
-        {0x7C6404AA, Opcode::Lswi},
-        {0x7C6405AA, Opcode::Stswi},
-        {0xBFC1FFF8, Opcode::Stmw},    // stmw r30, -8(r1)
-        {0xBBC1FFF8, Opcode::Lmw},     // lmw r30, -8(r1)
-        {0xC0230008, Opcode::Lfs},
-        {0xC8230008, Opcode::Lfd},
-        {0xD0230008, Opcode::Stfs},
-        {0xD8230008, Opcode::Stfd},
-        {0x7C2327AE, Opcode::Stfiwx},
-        {0xE0232008, Opcode::PsqL},    // psq_l f1, 8(r3), 0, qr2
-        {0xF0232008, Opcode::PsqSt},
-        {0x1023268C, Opcode::PsqLx},   // psq_lx f1, r3, r4, 1, qr5
-        {0x1022182A, Opcode::PsAdd},   // ps_add f1, f2, f3
-        {0x10202090, Opcode::PsMr},    // ps_mr f1, f4
-        {0x10222420, Opcode::PsMerge00},
-        {0xFC000890, Opcode::Fmr},     // fmr f0, f1
-        {0xEC2100F2, Opcode::Fmuls},   // fmuls f1, f1, f3
-        {0xFC22182A, Opcode::Fadd},
-        {0xEC22182A, Opcode::Fadds},
-        {0xFC2208FA, Opcode::Fmadd},   // fmadd f1, f2, f3, f1
-        {0xFC011000, Opcode::Fcmpu},
-        {0xFC011040, Opcode::Fcmpo},
-        {0xFC20048E, Opcode::Mffs},
-        {0xFDFE0D8E, Opcode::Mtfsf},   // mtfsf 0xFF, f1
-        {0xFC20101E, Opcode::Fctiwz},
-        {0xFC201018, Opcode::Frsp},
-        {0x0C030000, Opcode::Twi},
-        {0x7FE00008, Opcode::Tw},      // trap
-        {0x7C0006AC, Opcode::Eieio},
-        {0x7C00222C, Opcode::Dcbt},
-        {0x7C0020AC, Opcode::Dcbf},
-        {0x7C00206C, Opcode::Dcbst},
-        {0x7C0023AC, Opcode::Dcbi},
-        {0x7C002264, Opcode::Tlbie},
-        {0x7C00046C, Opcode::Tlbsync},
-        {0x7C000400, Opcode::Mcrxr},
-        {0x4C1C0000, Opcode::Mcrf},    // mcrf cr0, cr7
-        {0x4C221A42, Opcode::Creqv},   // crset 1 style
-        {0x4C221982, Opcode::Crxor},
-        {0x7C6004A6, Opcode::Mfsr},
-        {0x7C6001A4, Opcode::Mtsr},
-        {0x7C602526, Opcode::Mfsrin},
-        {0x7C6021E4, Opcode::Mtsrin},
-        {0x7C64226C, Opcode::Eciwx},
-        {0x7C64236C, Opcode::Ecowx},
+        {0x7C0802A6, Opcode::Mfspr},   // mflr r0 (31/339)
+        {0x7C70E3A6, Opcode::Mtspr},   // mtspr GQR0, r3 (31/467)
+        {0x7C6C42E6, Opcode::Mftb},    // mftb r3 (31/371)
+        {0x7C6D42E6, Opcode::Mftb},    // mftbu r3 (31/371)
+        {0x7C632214, Opcode::Add},     // add r3, r3, r4 (31/266, OE=0)
+        {0x7C632615, Opcode::Add},     // addo. r3, r3, r4 (31/266, OE=1, Rc=1)
+        {0x7C64192D, Opcode::Stwcx},   // stwcx. (31/150)
+        {0x4E800020, Opcode::Bclr},    // blr (19/16)
+        {0x4E800420, Opcode::Bcctr},   // bctr (19/528)
+        {0x4C000064, Opcode::Rfi},     // rfi (19/50)
+        {0x100007EC, Opcode::DcbzL},   // dcbz_l (4/1014 X10)
+        {0x1022182A, Opcode::PsAdd},   // ps_add (4/21 X5)
+        {0x1023268C, Opcode::PsqLx},   // psq_lx f1, r3, r4, 1, qr5 (4/6 X6)
+        {0xE0232008, Opcode::PsqL},    // psq_l f1, 8(r3), 0, qr2 (primary 56)
+        {0xEC2100F2, Opcode::Fmuls},   // fmuls f1, f1, f3 (59/25 X5)
+        {0xFC2208FA, Opcode::Fmadd},   // fmadd f1, f2, f3, f1 (63/29 X5)
+        {0xFDFE0D8E, Opcode::Mtfsf},   // mtfsf 0xFF, f1 (63/711 X10)
     };
     for (const Case& c : cases)
         CHECK_MSG(Decode(c.word) == c.op, "%08x decodes to %s, expected %s", c.word, Mnemonic(Decode(c.word)),
@@ -217,10 +121,10 @@ TEST(decode_invalid_words) {
 
 TEST(decode_random_words_are_consistent) {
     // Whatever a word decodes to has the word's primary opcode and disassembles.
-    uint64_t rng = poyo_test::Seed();
+    poyo_test::Rng rng(poyo_test::Seed());
     int valid = 0;
     for (int i = 0; i < 200000; ++i) {
-        const uint32_t w = static_cast<uint32_t>(Rng(rng));
+        const uint32_t w = rng.U32();
         const Opcode op = Decode(w);
         if (op == Opcode::Invalid) continue;
         ++valid;

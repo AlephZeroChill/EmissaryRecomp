@@ -1,5 +1,6 @@
 // Loader: DOL / REL parsing on synthetic files (and main.dol when Disc/ has it), linked-module reading, symbol maps,
 // function-entry discovery, and malformed inputs (mutated / truncated files never crash the parsers).
+#include "dol_test_util.h"
 #include "harness.h"
 
 #include "loader/loader.h"
@@ -7,7 +8,6 @@
 #include "poyo/engine.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -389,33 +389,21 @@ TEST(Loader_SymbolMaps) {
 }
 
 TEST(Loader_MainDol) {
-    const char* env = std::getenv("POYO_MAIN_DOL");
-    const std::string path = env && *env ? env : POYO_DISC_DIR "/DATA/sys/main.dol";
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) {
-        std::fprintf(stderr, "  main.dol: %s not found, skipped\n", path.c_str());
-        return;
-    }
-    std::vector<uint8_t> file;
-    uint8_t buf[1 << 16];
-    size_t n;
-    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) file.insert(file.end(), buf, buf + n);
-    std::fclose(f);
-    DolImage img;
-    std::string error;
-    REQUIRE(ParseDol(file.data(), file.size(), img, &error));
+    poyo_test::MainDol dol;
+    if (!dol.Load()) return;
+    const DolImage& img = dol.image;
     size_t text = 0, textBytes = 0;
     for (const DolSection& s : img.sections) {
         text += s.text;
         if (s.text) textBytes += s.size;
         // The header agrees with the parse.
-        CHECK_EQ(Get32(file, 4u * s.index), s.fileOffset);
-        CHECK_EQ(Get32(file, 0x48u + 4u * s.index), s.address);
+        CHECK_EQ(Get32(dol.file, 4u * s.index), s.fileOffset);
+        CHECK_EQ(Get32(dol.file, 0x48u + 4u * s.index), s.address);
     }
     CHECK(text >= 2);
     auto e = NewEngine();
-    LoadDol(*e, file.data(), img);
-    const std::vector<uint32_t> entries = DolFunctionEntries(e->memory(), img);
+    LoadDol(*e, dol.file.data(), img);
+    const std::vector<uint32_t> entries = dol.Entries(e->memory());
     CHECK(std::binary_search(entries.begin(), entries.end(), img.entry));
     CHECK(entries.size() > 5000);
     std::fprintf(stderr, "  main.dol: %zu sections (%zu text, %zu KiB), entry %08x, %zu function entries\n",
@@ -494,7 +482,6 @@ TEST(Loader_DataCodePointersAndCrossModuleCalls) {
     constexpr uint32_t kRelData = 0x80710000u;
 
     // Populate DOL text with valid instructions (blr) at +0x00 and +0x10, zero at +0x20, invalid opcode at +0x30.
-    constexpr uint32_t kBlr = 0x4E800020u;
     constexpr uint32_t kInvalid = 0x04000000u;
     auto writeWord = [&](uint32_t addr, uint32_t w) {
         const uint8_t b[4] = {static_cast<uint8_t>(w >> 24), static_cast<uint8_t>(w >> 16),

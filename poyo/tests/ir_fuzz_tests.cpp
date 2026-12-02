@@ -9,46 +9,14 @@
 #include "ir/regalloc.h"
 #include "ir/verify.h"
 
-#include <cstdlib>
 #include <string>
 
 using namespace poyo;
 using namespace poyo::ir;
 using namespace poyo_test_ir;
 
-namespace {
-
-// Replays RunDefaultPasses one pass at a time and reports the first one after which behaviour differs.
-void Bisect(const Function& f, int i) {
-    using Pass = bool (*)(Function&);
-    struct Named {
-        const char* name;
-        Pass pass;
-    };
-    const Named order[] = {{"fold", &FoldConstants},     {"unreachable", &RemoveUnreachableBlocks},
-                           {"phis", &CleanupPhis},       {"forward", &ForwardRegLoads},
-                           {"deadstores", &EliminateDeadStores}, {"dce", &EliminateDeadCode}};
-    Function g = f;
-    for (int round = 0; round < 8; ++round) {
-        for (const Named& p : order) {
-            Function before = g;
-            p.pass(g);
-            std::string err, diff;
-            if (!Verify(g, &err) || !SameBehaviour(f, g, static_cast<uint64_t>(i), 4, &diff)) {
-                std::fprintf(stderr, "bisect: round %d pass %s breaks it: %s%s\nbefore the pass:\n%s\nafter:\n%s",
-                             round, p.name, err.c_str(), diff.c_str(), Print(before).c_str(), Print(g).c_str());
-                return;
-            }
-        }
-    }
-    std::fprintf(stderr, "bisect: no single pass breaks it (split / fusion?)\n");
-}
-
-}  // namespace
-
 TEST(ir_fuzz_pipeline) {
-    const char* env = std::getenv("POYO_IR_FUZZ_COUNT");
-    const int count = env ? std::atoi(env) : 400;
+    const int count = static_cast<int>(poyo_test::EnvU64("POYO_IR_FUZZ_COUNT", 400));
     Rng rng(poyo_test::Seed() + 3);
     TargetRegs t;
     for (uint8_t i = 0; i < 6; ++i) t.intRegs.push_back(i);
@@ -76,7 +44,7 @@ TEST(ir_fuzz_pipeline) {
         if (rng.Chance(50)) SplitCriticalEdges(g);
         if (!Verify(g, &err) || !SameBehaviour(f, g, static_cast<uint64_t>(i), 4, &diff)) {
             CHECK_MSG(false, "function %d after passes: %s%s", i, err.c_str(), diff.c_str());
-            Bisect(f, i);
+            std::fprintf(stderr, "before:\n%s\nafter:\n%s", Print(f).c_str(), Print(g).c_str());
             return;
         }
         Allocation a;

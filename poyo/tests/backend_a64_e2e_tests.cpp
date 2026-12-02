@@ -3,8 +3,9 @@
 // guest calls on the host return stack, Op::Interp through the real reference interpreter -- against the reference
 // interpreter. State and the programs' memory must be identical. Built a second time with POYO_E2E_X64 for the x86-64
 // backend (poyo_backend_x64_dol_tests: the same programs and main.dol functions, natively on x86-64).
-#include "harness.h"
+#include "dol_test_util.h"
 #include "frontend_test_util.h"
+#include "harness.h"
 
 #if defined(POYO_E2E_X64)
 #include "backend/x64/x64_backend.h"
@@ -20,22 +21,17 @@
 #include "ir/print.h"
 #include "ir/regalloc.h"
 #include "ir/verify.h"
-#include "isa/cr.h"
 #include "isa/fpenv.h"
 #include "mem/exec_memory.h"
 #include "mem/guest_memory.h"
-#include "oracle_protocol.h"
 #include "runtime/jit_abi.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cinttypes>
-#include <cstdlib>
-#include <sys/mman.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <unordered_map>
+#include <sys/mman.h>
 #include <vector>
 
 using namespace poyo;
@@ -43,7 +39,7 @@ using namespace fe_test;
 
 namespace {
 
-struct Engine {
+struct E2eEngine {
     std::unique_ptr<GuestMemory> ref, mem;
     std::unique_ptr<ExecMemory> exec;
     std::unique_ptr<backend::Backend> be;
@@ -57,17 +53,13 @@ struct Engine {
     std::string error;
     bool codeWritten = false;
     uint64_t regions = 0, interps = 0, smaller = 0;
-    // Host time inside compiled code (trampoline to exit) and inside Lookup (compiling), for a rough measure of the
-    // generated code's speed: native = total - lookup.
-    double totalNs = 0, lookupNs = 0;
-    bool inNative = false;
     // GQR specialization as the runtime does it (ir/gqr_specialize.h), with fixed assumptions instead of the
     // runtime's tracking: a run whose compiled code writes a GQR value the table flags is not comparable (skipped).
     ir::GqrAssumption assume;
     bool gqrWritten = false;
     uint64_t specialized = 0;
 };
-Engine* e = nullptr;
+E2eEngine* e = nullptr;
 
 void GqrWritten(State*, uint32_t) noexcept { e->gqrWritten = true; }
 
@@ -95,21 +87,12 @@ void SlowStore(void* user, uint32_t address, const uint8_t* bytes, uint32_t size
     GuestMemory::SlowStoreRaw(user, address, bytes, size);
 }
 
-uint32_t LookupImpl(State* s, uint32_t pc) noexcept;
 uint32_t Lookup(State* s, uint32_t pc) noexcept {
-    const auto t0 = std::chrono::steady_clock::now();
-    const uint32_t r = LookupImpl(s, pc);
-    if (e->inNative) e->lookupNs += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-    return r;
-}
-
-uint32_t LookupImpl(State* s, uint32_t pc) noexcept {
     ir::Function f;
     ir::Allocation a;
     std::string err;
     // As the runtime does: a region whose allocation does not fit the spill area is rebuilt smaller.
     frontend::RegionOptions o = e->program->options;
-    if (const uint64_t cap = EnvCount("POYO_A64_E2E_MAXINST", 0)) o.maxInstructions = static_cast<uint32_t>(cap);
     for (int attempt = 0;; ++attempt) {
         if (!frontend::BuildRegion(e->bus, pc, o, f, &err) || !ir::Verify(f, &err)) {
             e->error = "BuildRegion: " + err;
@@ -162,9 +145,9 @@ uint32_t LookupImpl(State* s, uint32_t pc) noexcept {
 
 uint32_t Hook(State*, uint32_t) noexcept { return 1; }
 
-Engine& Get() {
+E2eEngine& Get() {
     if (e) return *e;
-    e = new Engine();
+    e = new E2eEngine();
     std::string err;
     e->ref = GuestMemory::Create(&err);
     e->mem = GuestMemory::Create(&err);
@@ -217,15 +200,7 @@ __attribute__((no_sanitize("function"))) uint32_t EnterNative(State& s, uint32_t
     const auto fn = reinterpret_cast<uint32_t (*)(State*, uint8_t*, uint32_t)>(
         reinterpret_cast<uintptr_t>(e->exec->Executable(e->stubs.trampoline)));
     isa::FpEnvScope env(s.fpscr);
-    const auto t0 = std::chrono::steady_clock::now();
-    e->inNative = true;
-    const uint32_t status = fn(&s, e->mem->base(), off);
-    e->inNative = false;
-    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-    e->totalNs += ns;
-    if (EnvCount("POYO_E2E_SLOW_NS", 0) && ns > static_cast<double>(EnvCount("POYO_E2E_SLOW_NS", 0)))
-        std::fprintf(stderr, "  slow: %08x %.0f ns\n", pc, ns);
-    return status;
+    return fn(&s, e->mem->base(), off);
 }
 
 // Runs one program both ways. Returns false with a description on a difference; *skipped when not comparable.
@@ -240,7 +215,7 @@ void DropCode() {
 
 // keepCode: the program runs over code compiled for earlier programs (the same image).
 bool RunProgram(const Program& p, std::string* diff, bool* skipped, bool keepCode = false) {
-    Engine& en = Get();
+    E2eEngine& en = Get();
     *skipped = false;
     en.program = &p;
     en.error.clear();
@@ -253,19 +228,13 @@ bool RunProgram(const Program& p, std::string* diff, bool* skipped, bool keepCod
     State rs = p.init, ns = p.init;
     rs.pc = ns.pc = p.entry;
     ir::ExitReason refReason;
-    uint64_t executed = 0;
     {
         isa::FpEnvScope env(rs.fpscr);
-        refReason = interp::Run(rs, en.refBus, p.end, p.maxInstructions, &executed);
+        refReason = interp::Run(rs, en.refBus, p.end, p.maxInstructions);
     }
     if (refReason == ir::ExitReason::None && rs.pc != p.end) {
         *skipped = true;  // the reference did not finish
         return true;
-    }
-    if (EnvCount("POYO_A64_E2E_VERBOSE", 0)) {
-        std::fprintf(stderr, "  reference: reason %d pc %08x after %" PRIu64 " instructions\n",
-                     static_cast<int>(refReason), rs.pc, executed);
-        std::fflush(stderr);
     }
     const uint32_t status = EnterNative(ns, p.entry);
     if (en.codeWritten || en.gqrWritten) {
@@ -311,37 +280,6 @@ bool RunProgram(const Program& p, std::string* diff, bool* skipped, bool keepCod
         }
     }
     return true;
-}
-
-Program FromCase(const oracle::Case& c) {
-    Program p;
-    p.name = c.name;
-    p.entry = c.start;
-    p.end = c.EndPc();
-    p.maxInstructions = c.MaxInstructions();
-    for (size_t i = 0; i < c.code.size(); ++i) p.words.push_back({c.start + 4 * static_cast<uint32_t>(i), c.code[i]});
-    for (const oracle::MemInit& m : c.memInit) p.mem.push_back({m.address, m.bytes});
-    for (const oracle::MemRange& r : c.memRead) p.compare.push_back({r.address, r.length});
-    State& s = p.init;
-    std::memset(&s, 0, sizeof s);
-    const oracle::RegState& in = c.init;
-    for (int i = 0; i < 32; ++i) s.gpr[i] = in.gpr[i];
-    isa::CrvUnpack(in.cr, s.cr);
-    s.lr = in.lr;
-    s.ctr = in.ctr;
-    SetXer(s, in.xer);
-    s.fpscr = in.fpscr;
-    s.msr = in.msr;
-    for (int i = 0; i < 8; ++i) s.gqr[i] = in.gqr[i];
-    for (int i = 0; i < 32; ++i) {
-        s.fpr[i].ps0 = in.fpr[i][0];
-        s.fpr[i].ps1 = in.fpr[i][1];
-    }
-    s.spr[spr::kHid0] = 0x0011c664;
-    s.spr[spr::kHid2] = 0xe0000000;
-    s.spr[spr::kHid4] = 0x83900000;
-    s.spr[spr::kPvr] = 0x00087102;
-    return p;
 }
 
 void RunFamilies(uint64_t seed, uint32_t count, bool smallCaps) {
@@ -397,83 +335,10 @@ TEST(A64EndToEndSmallRegions) {
 // ---------------------------------------------------------------------------------------------------------------
 // Brawl's main.dol (read from Disc/ at run time, skipped without it): functions run natively on synthetic inputs.
 
-namespace {
-
-uint32_t Be32(const std::vector<uint8_t>& d, size_t off) {
-    return (uint32_t{d[off]} << 24) | (uint32_t{d[off + 1]} << 16) | (uint32_t{d[off + 2]} << 8) | d[off + 3];
-}
-
-struct Dol {
-    std::vector<uint8_t> file;
-    struct Section {
-        uint32_t address, size, offset;
-        bool text;
-    };
-    std::vector<Section> sections;
-    std::vector<uint32_t> entries;
-
-    bool Load() {
-        const char* env = std::getenv("POYO_MAIN_DOL");
-        const std::string path = env && *env ? env : POYO_DISC_DIR "/DATA/sys/main.dol";
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) {
-            std::printf("  main.dol: %s not found, skipped\n", path.c_str());
-            return false;
-        }
-        uint8_t buf[1 << 16];
-        size_t n;
-        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) file.insert(file.end(), buf, buf + n);
-        std::fclose(f);
-        if (file.size() < 0x100) return false;
-        for (int i = 0; i < 18; ++i) {
-            const uint32_t off = Be32(file, 4 * i), addr = Be32(file, 0x48 + 4 * i), size = Be32(file, 0x90 + 4 * i);
-            if (size == 0 || static_cast<size_t>(off) + size > file.size()) continue;
-            sections.push_back({addr, size, off, i < 7});
-        }
-        entries.push_back(Be32(file, 0xE0));
-        for (const Section& s : sections) {
-            if (!s.text) continue;
-            for (uint32_t a = 0; a < s.size; a += 4) {
-                const uint32_t w = Be32(file, s.offset + a);
-                if ((w & 0xFC000003u) != 0x48000001u) continue;  // bl
-                const uint32_t target = s.address + a + static_cast<uint32_t>(static_cast<int32_t>(w << 6) >> 6 & ~3);
-                for (const Section& t : sections)
-                    if (t.text && target - t.address < t.size) entries.push_back(target);
-            }
-        }
-        std::sort(entries.begin(), entries.end());
-        entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
-        return true;
-    }
-};
-
-std::vector<uint8_t>* g_pristine = nullptr;
-
-// Puts back every 64-byte block a program dirtied (MEM1 from the loaded image, MEM2 and the locked cache to zero).
-void RestoreImage(GuestMemory& m) {
-    uint8_t* dirty = m.DirtyMap();
-    static const uint8_t kZero[64] = {};
-    for (uint32_t i = 0; i < kDirtyMem1Bytes; ++i)
-        if (dirty[i]) {
-            m.Write(0x80000000u + 64 * i, g_pristine->data() + 64 * i, 64);
-            dirty[i] = 0;
-        }
-    for (const layout::Bank& bank : {layout::kMem2, layout::kLockedCache}) {
-        const uint32_t first = bank.windowOffset >> layout::kDirtyShift;
-        for (uint32_t i = 0; i < (bank.size >> layout::kDirtyShift); ++i)
-            if (dirty[first + i]) {
-                m.Write(0x80000000u + bank.windowOffset + 64 * i, kZero, 64);
-                dirty[first + i] = 0;
-            }
-    }
-}
-
-}  // namespace
-
 TEST(A64EndToEndMainDol) {
-    Dol dol;
+    poyo_test::MainDol dol;
     if (!dol.Load()) return;
-    Engine& en = Get();
+    E2eEngine& en = Get();
     DropCode();
     for (GuestMemory* m : {en.ref.get(), en.mem.get()}) {
         // A multi-byte access to the window's last bytes reads zeros instead of faulting (synthetic inputs).
@@ -481,20 +346,20 @@ TEST(A64EndToEndMainDol) {
         m->Fill(0x80000000u, 0, layout::kMem1.size);
         m->Fill(0x90000000u, 0, layout::kMem2.size);
         m->Fill(0xA0000000u, 0, layout::kLockedCache.size);
-        for (const Dol::Section& s : dol.sections) m->Write(s.address, dol.file.data() + s.offset, s.size);
+        dol.PlaceInto(*m);
         std::memset(m->DirtyMap(), 0, layout::kDirtySize - 64 * 1024);
     }
     // A store into the text (synthetic inputs make some) would let later programs run regions compiled from modified
     // code after the image is restored: such runs are skipped and the code cache dropped.
-    for (const Dol::Section& s : dol.sections)
+    for (const loader::DolSection& s : dol.image.sections)
         if (s.text) en.protect.push_back(ir::CodeRange{s.address, s.address + s.size});
     DropCode();
-    g_pristine = new std::vector<uint8_t>(layout::kMem1.size);
-    en.ref->Read(0x80000000u, g_pristine->data(), layout::kMem1.size);
+    std::vector<uint8_t> pristine(layout::kMem1.size);
+    en.ref->Read(0x80000000u, pristine.data(), layout::kMem1.size);
+    const std::vector<uint32_t> entries = dol.Entries(*en.ref);
 
-    constexpr uint32_t kScratch = 0x81000000u, kScratchSize = 0x20000u, kStack = 0x81200000u, kEndPc = 0x817FFFF0u;
     const uint64_t want = EnvCount("POYO_A64_DOL_FUNCTIONS", 400);
-    const size_t n = dol.entries.size();
+    const size_t n = entries.size();
     const size_t step = want == 0 || want >= n ? 1 : n / want;
     fe_test::Rng rng(poyo_test::Seed() ^ 0xD01D01);
     uint64_t failures = 0, programs = 0, compared = 0, skipped = 0;
@@ -505,66 +370,27 @@ TEST(A64EndToEndMainDol) {
                                          0x08060806u};
     Assume(EnvCount("POYO_E2E_GQR_ASSUME", 1) ? 0xFF : 0, kGameGqr);  // debugging: 0 = constants only
     const uint64_t specialized0 = en.specialized;
-    double nativeNs = 0, compileNs = 0;  // compared programs only (skipped ones may sit in slow paths)
-    const uint32_t only = static_cast<uint32_t>(EnvCount("POYO_A64_DOL_ONLY", 0));  // debugging: one function
     for (size_t i = 0; i < n; i += step) {
-        Program p;
-        char name[32];
-        std::snprintf(name, sizeof name, "main.dol@%08x", dol.entries[i]);
-        p.name = name;
-        p.entry = dol.entries[i];
-        p.end = kEndPc;
-        p.dataWindows = false;
-        p.maxInstructions = 20000;
-        RandomState(p.init, rng);
-        for (uint32_t r = 0; r < 32; ++r)
-            p.init.gpr[r] = rng.Chance(50) ? kScratch + 4 * rng.Below(kScratchSize / 8) : rng.Below(0x100);
-        p.init.gpr[1] = kStack;
-        p.init.lr = kEndPc;
-        p.init.ctr = rng.Below(16);
+        Program p = MakeDolProgram(entries[i], rng);
         for (int g = 0; g < 8; ++g) p.init.gqr[g] = kGameGqr[g];
-        MemBlock scratch{kScratch, std::vector<uint8_t>(kScratchSize)};
-        for (uint32_t k = 0; k < kScratchSize; k += 4) {
-            const uint32_t v = rng.Chance(30) ? kScratch + 4 * rng.Below(kScratchSize / 8) : rng.Below(64);
-            for (int j = 0; j < 4; ++j) scratch.bytes[k + j] = static_cast<uint8_t>(v >> (24 - 8 * j));
-        }
-        p.mem.push_back(std::move(scratch));
-        p.compare.push_back({kStack - 0x4000, 0x4100});
-        p.compare.push_back({kScratch, kScratchSize});
-        if (only && p.entry != only) continue;  // (after building it: the inputs do not depend on the filter)
-        if ((p.entry < EnvCount("POYO_A64_DOL_FIRST", 0) || p.entry > EnvCount("POYO_A64_DOL_LAST", ~0u)) &&
-            p.entry != EnvCount("POYO_A64_DOL_ALSO", 0))
-            continue;
         ++programs;
-        if (EnvCount("POYO_A64_E2E_VERBOSE", 0)) {
-            std::fprintf(stderr, "%s\n", p.name.c_str());
-            std::fflush(stderr);
-        }
         std::string diff;
         bool skip = false;
-        if (EnvCount("POYO_A64_E2E_NATIVE_OFF", 0)) continue;
-        const double total0 = en.totalNs, lookup0 = en.lookupNs;
         const bool same = RunProgram(p, &diff, &skip, true);
-        if (!skip) {
-            nativeNs += en.totalNs - total0 - (en.lookupNs - lookup0);
-            compileNs += en.lookupNs - lookup0;
-        }
         if (!same) {
             CHECK_MSG(false, "%s: %s", p.name.c_str(), diff.c_str());
             if (++failures >= 5) break;
         }
         if (skip) ++skipped;
         else ++compared;
-        RestoreImage(*en.ref);
-        RestoreImage(*en.mem);
+        poyo_test::RestoreDolImage(*en.ref, pristine);
+        poyo_test::RestoreDolImage(*en.mem, pristine);
         if (en.codeWritten) DropCode();  // regions may have been compiled from the modified code
     }
     std::printf("  main.dol: %" PRIu64 " functions, %" PRIu64 " compared, %" PRIu64 " skipped, %" PRIu64
                 " regions compiled (%" PRIu64 " rebuilt smaller to fit the spill area so far), %" PRIu64
                 " Interp fallbacks compiled so far\n",
                 programs, compared, skipped, en.regions - regions0, en.smaller, en.interps);
-    std::printf("  main.dol: %.2f ms in compiled code (compared functions; excluding %.2f ms compiling on demand)\n",
-                nativeNs / 1e6, compileNs / 1e6);
     std::printf("  main.dol: %" PRIu64 " regions specialized on assumed GQR values\n", en.specialized - specialized0);
     static const uint32_t kNoValues[8] = {};
     Assume(0, kNoValues);

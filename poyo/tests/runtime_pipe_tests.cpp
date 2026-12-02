@@ -4,22 +4,19 @@
 // stores: the handler sees the same bytes in the same order natively, in the IR interpreter and in the reference
 // interpreter (which reports each pipe store on its own; its consecutive pipe stores are merged before comparing),
 // and with the pipe one call per run. Also: drains before hooks, the time base, nested activations and exits;
-// buffer overflow at every alignment and store size; the feature off (today's per-store calls); Precompile and disk
-// cache records with the feature on and off. Printed measurements: ns per pipe store and a vertex loop.
-#include "runtime_cache_test_util.h"
+// buffer overflow at every alignment and store size; the feature off (per-store calls); Precompile with the feature
+// on and off.
+#include "runtime_test_util.h"
 
 #include "mem/guest_map.h"
 #include "poyo/engine.h"
 
-#include <chrono>
-#include <cinttypes>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
+#include <initializer_list>
 #include <vector>
 
 using namespace rt_test;
-using namespace cache_test;
 using poyo::EngineOptions;
 using poyo::ExitKind;
 using poyo::HookResult;
@@ -36,16 +33,7 @@ constexpr uint32_t kData = 0x80030000u;     // word 0: the pipe address (loaded,
 constexpr uint32_t kScratch = 0x80030100u;  // RAM the programs write
 constexpr uint32_t kMarkHook = 0xFFFFFF01u, kMarkHookEnd = 0xFFFFFF02u, kMarkTimebase = 0xFFFFFF03u;
 
-struct Event {
-    uint32_t address;
-    std::vector<uint8_t> bytes;
-};
-struct Recorder {
-    std::vector<Event> events;
-};
-void Record(void* user, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept {
-    static_cast<Recorder*>(user)->events.push_back({address, std::vector<uint8_t>(bytes, bytes + size)});
-}
+using Event = StoreEvent;
 
 bool IsPipe(uint32_t address) { return ((address ^ kPipe) & 0x3FFFFFFFu) == 0; }
 
@@ -91,22 +79,15 @@ struct RefTap {
 void RefSlowStore(void* user, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept {
     RefTap* t = static_cast<RefTap*>(user);
     if (poyo::guest::IsMmio(address) || poyo::guest::IsMmio(address + size - 1))
-        Record(t->rec, address, bytes, size);
+        Recorder::Callback(t->rec, address, bytes, size);
     else if (t->inner.slowStore)
         t->inner.slowStore(t->inner.user, address, bytes, size);
 }
 
 // ---- encodings
-void Emit(Asm& a, Opcode op, uint32_t s, uint32_t ra, int32_t d) { a.Word(interp_test::DForm(op, s, ra, d)); }
-void EmitX(Asm& a, Opcode op, uint32_t s, uint32_t ra, uint32_t rb) { a.Word(interp_test::XForm(op, s, ra, rb)); }
-uint32_t PsqD(Opcode op, uint32_t s, int32_t disp, uint32_t ra, uint32_t w, uint32_t i) {
-    return interp_test::E(op) | (s << 21) | (ra << 16) | (w << 15) | (i << 12) | (static_cast<uint32_t>(disp) & 0xFFFu);
-}
-uint32_t PsqX(Opcode op, uint32_t s, uint32_t ra, uint32_t rb, uint32_t w, uint32_t i) {
-    return interp_test::E(op) | (s << 21) | (ra << 16) | (rb << 11) | (w << 10) | (i << 7);
-}
-uint32_t MtGqr(uint32_t n, uint32_t s) { return interp_test::SprOp(Opcode::Mtspr, s, poyo::spr::kGqr0 + n); }
-constexpr uint32_t kMftbR5 = 0x7CAC42E6u;
+void Emit(Asm& a, Opcode op, uint32_t s, uint32_t ra, int32_t d) { a.Word(poyo_test::ppc::DForm(op, s, ra, d)); }
+void EmitX(Asm& a, Opcode op, uint32_t s, uint32_t ra, uint32_t rb) { a.Word(poyo_test::ppc::XForm(op, s, ra, rb)); }
+constexpr uint32_t kMftbR5 = poyo_test::ppc::SprOp(Opcode::Mftb, r5, 268);
 
 // GQR store halves (type in bits 0-2, scale in bits 8-13) the programs set up from constants.
 constexpr uint32_t kGqrs[8] = {0, 0x00000001u /* illegal: stores nothing */, 0x00000000u /* float */,
@@ -127,7 +108,7 @@ void Setup(Asm& a, bool gqrs = true) {
     if (!gqrs) return;
     for (uint32_t n = 1; n < 8; ++n) {
         a.LoadImm(r5, kGqrs[n]);
-        a.Word(MtGqr(n, r5));
+        a.Word(poyo_test::ppc::Mtspr(poyo::spr::kGqr0 + n, r5));
     }
 }
 
@@ -184,8 +165,8 @@ const Kind kKinds[] = {
          EmitX(a, Opcode::Stwx, r3, r6, r9);
          EmitX(a, Opcode::Stfsx, 1, r6, r9);
          EmitX(a, Opcode::Stfdx, 2, r6, r9);
-         a.Word(PsqX(Opcode::PsqStx, 1, r6, r9, 0, 3));
-         a.Word(PsqX(Opcode::PsqStx, 2, r6, r9, 1, 6));
+         a.Word(poyo_test::ppc::PsqX(Opcode::PsqStx, 1, r6, r9, 0, 3));
+         a.Word(poyo_test::ppc::PsqX(Opcode::PsqStx, 2, r6, r9, 1, 6));
      }},
     {"update", [](Asm& a) {
          Emit(a, Opcode::Stwu, r3, r6, -0x8000);  // r6 = the pipe from here on (still a constant)
@@ -193,27 +174,27 @@ const Kind kKinds[] = {
          Emit(a, Opcode::Sthu, r3, r6, 0);
          Emit(a, Opcode::Stfsu, 1, r6, 0);
          Emit(a, Opcode::Stfdu, 2, r6, 0);
-         a.Word(PsqD(Opcode::PsqStu, 2, 0, r6, 0, 4));
-         a.Word(PsqX(Opcode::PsqStux, 1, r6, r10, 1, 2));
+         a.Word(poyo_test::ppc::PsqD(Opcode::PsqStu, 2, r6, 0, 0, 4));
+         a.Word(poyo_test::ppc::PsqX(Opcode::PsqStux, 1, r6, r10, 1, 2));
          EmitX(a, Opcode::Stwux, r4, r6, r10);
      }},
     {"psq_st", [](Asm& a) {
          uint32_t f = 1;
          for (uint32_t i = 1; i < 8; ++i)
              for (uint32_t w = 0; w < 2; ++w) {
-                 a.Word(PsqD(Opcode::PsqSt, f, 0, r11, w, i));
+                 a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, f, r11, 0, w, i));
                  f = f % 4 + 1;
              }
-         a.Word(PsqD(Opcode::PsqSt, 3, 0, r11, 0, 3));  // NaN and a tiny single, quantized
-         a.Word(PsqD(Opcode::PsqSt, 4, 0, r11, 0, 2));  // a tiny single (the virtual NI on AArch64), float
+         a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, 3, r11, 0, 0, 3));  // NaN and a tiny single, quantized
+         a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, 4, r11, 0, 0, 2));  // a tiny single (the virtual NI on AArch64), float
      }},
     {"computed", [](Asm& a) {  // the pipe address unknown to the compiler: the slow path appends
          Emit(a, Opcode::Stw, r3, r8, 0);
          Emit(a, Opcode::Stb, r4, r8, 0);
          Emit(a, Opcode::Stfs, 1, r8, 0);
          Emit(a, Opcode::Stfd, 2, r8, 0);
-         a.Word(PsqD(Opcode::PsqSt, 1, 0, r8, 0, 3));
-         a.Word(PsqD(Opcode::PsqSt, 2, 0, r8, 1, 2));
+         a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, 1, r8, 0, 0, 3));
+         a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, 2, r8, 0, 1, 2));
          EmitX(a, Opcode::Sthbrx, r3, 0, r8);
          Emit(a, Opcode::Stw, r4, r6, -0x8000);  // and a constant one between
          Emit(a, Opcode::Sth, r3, r8, 0);
@@ -266,7 +247,7 @@ EngineOptions PipeOptions(uint32_t pipe) {
 std::unique_ptr<Machine> NewMachine(Mode mode, uint32_t pipe, Recorder& rec, EngineOptions o = {}) {
     o.gatherPipeAddress = pipe;
     auto m = Machine::Create(mode, o);
-    m->engine->SetStoreHandler(&Record, &rec);
+    m->engine->SetStoreHandler(&Recorder::Callback, &rec);
     m->Write32(kData, kPipe);
     return m;
 }
@@ -347,11 +328,11 @@ TEST(RuntimePipe_RunTimeGqrs) {
     // psq_st with GQRs from State (assumed at the entry, then dynamic once they changed often enough): each call
     // against the reference, cycling the store types of GQR2 / GQR3.
     const auto emit = [](Asm& a) {
-        a.Word(PsqD(Opcode::PsqSt, 1, 0, r11, 0, 2));
-        a.Word(PsqD(Opcode::PsqSt, 2, 0, r11, 1, 3));
-        a.Word(PsqD(Opcode::PsqSt, 3, 0, r8, 0, 2));  // computed address
+        a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, 1, r11, 0, 0, 2));
+        a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, 2, r11, 0, 1, 3));
+        a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, 3, r8, 0, 0, 2));  // computed address
         Emit(a, Opcode::Stw, r3, r6, -0x7FF4);
-        a.Word(PsqD(Opcode::PsqSt, 4, 0, r11, 0, 3));
+        a.Word(poyo_test::ppc::PsqD(Opcode::PsqSt, 4, r11, 0, 0, 3));
     };
     const Asm code = Program(emit, false);
     static const uint32_t kTypes[] = {0x00000000u, 0x00000204u, 0x00000005u, 0x00000306u, 0x00003E07u, 0x00000001u,
@@ -426,9 +407,7 @@ TEST(RuntimePipe_DrainsBeforeTheEmbedderLooks) {
             m->engine->SetHook(kHooked, &MarkHook, &ctx);
             m->engine->SetTimebase(&MarkTimebase, &rec);
             Asm a(kCode);
-            a.stwu(r1, -16, r1);
-            a.mflr(r0);
-            a.stw(r0, 20, r1);
+            a.Prologue();
             Setup(a, false);
             Emit(a, Opcode::Stw, r3, r6, -0x8000);
             Emit(a, Opcode::Stw, r4, r6, -0x8000);
@@ -437,10 +416,7 @@ TEST(RuntimePipe_DrainsBeforeTheEmbedderLooks) {
             Emit(a, Opcode::Stw, r3, r6, -0x8000);
             a.Word(kMftbR5);
             Emit(a, Opcode::Stw, r5, r6, -0x8000);
-            a.lwz(r0, 20, r1);
-            a.mtlr(r0);
-            a.addi(r1, r1, 16);
-            a.blr();
+            a.Epilogue();
             a.Finish();
             m->Load(a);
             Asm n(kNested);
@@ -595,96 +571,5 @@ TEST(RuntimePipe_Precompile) {
         m->engine->Precompile(&pc, 1);
         m->engine->WaitForPrecompile();
         run(*m->engine, rec, ref.events, "precompiled, pipe off");
-    }
-}
-
-// ---- measurements (printed, not checked)
-
-namespace {
-
-struct Counter {
-    uint64_t bytes = 0;
-    uint64_t calls = 0;
-};
-void Count(void* user, uint32_t, const uint8_t* bytes, uint32_t size) noexcept {
-    Counter* c = static_cast<Counter*>(user);
-    c->bytes += size;
-    c->calls += 1;
-    (void)bytes;
-}
-
-// ns per iteration of `body` (n iterations of a bdnz loop), best of 5.
-double TimeLoop(poyo::Engine& e, const Asm& code, uint32_t n) {
-    State s = Init();
-    s.gpr[3] = 1000;
-    e.Call(s, code.org());  // compile
-    double best = 1e30;
-    for (int k = 0; k < 5; ++k) {
-        s = Init();
-        s.gpr[3] = n;
-        const auto t0 = std::chrono::steady_clock::now();
-        e.Call(s, code.org());
-        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-        best = std::min(best, ns / n);
-    }
-    return best;
-}
-
-Asm LoopProgram(void (*body)(Asm&)) {
-    Asm a(kCode);
-    a.mtctr(r3);
-    a.lis(r6, static_cast<int16_t>(0xCC01));
-    a.LoadImm(r7, kData);
-    a.lwz(r8, 0, r7);
-    a.LoadImm(r4, 0x01020304u);
-    const int loop = a.Label();
-    a.Bind(loop);
-    body(a);
-    a.bdnz(loop);
-    a.blr();
-    a.Finish();
-    return a;
-}
-
-}  // namespace
-
-TEST(RuntimePipe_StoreCost) {
-    struct Case {
-        const char* name;
-        void (*body)(Asm&);
-        uint32_t storesPerIter;
-    };
-    const Case cases[] = {
-        {"stw x4, constant address", [](Asm& a) { for (int i = 0; i < 4; ++i) Emit(a, Opcode::Stw, r4, r6, -0x8000); }, 4},
-        {"stfs x4, constant address", [](Asm& a) { for (int i = 0; i < 4; ++i) Emit(a, Opcode::Stfs, 1, r6, -0x8000); }, 4},
-        {"stw x4, computed address", [](Asm& a) { for (int i = 0; i < 4; ++i) Emit(a, Opcode::Stw, r4, r8, 0); }, 4},
-        // A vertex: position (3 floats) and a u32 colour, as GXPosition3f32 / GXColor1u32 inline.
-        {"vertex (3 x stfs + stw)",
-         [](Asm& a) {
-             Emit(a, Opcode::Stfs, 1, r6, -0x8000);
-             Emit(a, Opcode::Stfs, 2, r6, -0x8000);
-             Emit(a, Opcode::Stfs, 3, r6, -0x8000);
-             Emit(a, Opcode::Stw, r4, r6, -0x8000);
-             a.addi(r4, r4, 1);
-         },
-         4},
-    };
-    constexpr uint32_t kN = 200000;
-    for (Mode mode : {Mode::Native, Mode::Ir}) {
-        for (const Case& c : cases) {
-            double ns[2] = {0, 0};
-            for (int on = 0; on < 2; ++on) {
-                Counter cnt;
-                auto m = Machine::Create(mode, PipeOptions(on ? kPipe : 0));
-                m->engine->SetStoreHandler(&Count, &cnt);
-                m->Write32(kData, kPipe);
-                const Asm code = LoopProgram(c.body);
-                m->Load(code);
-                ns[on] = TimeLoop(*m->engine, code, kN);
-                CHECK_EQ(cnt.bytes % (4ull * c.storesPerIter), 0u);
-            }
-            std::fprintf(stderr, "  %s: %-26s pipe off %7.2f ns/iter (%5.2f ns/store), on %7.2f ns/iter (%5.2f ns/store)\n",
-                         ModeName(mode), c.name, ns[0], ns[0] / c.storesPerIter, ns[1], ns[1] / c.storesPerIter);
-        }
     }
 }

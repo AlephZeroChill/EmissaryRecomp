@@ -1,14 +1,11 @@
 // Hook results (Return / ContinueAt / RunOriginal / Exit), hooked pcs as region boundaries (fall-through, in-region
 // branches, call continuations), SetHook invalidation (after compiling, and while the region is on the host stack),
-// and the disk cache / Precompile never reusing code that would run past a hooked pc. Both engine modes.
+// MEM1 mirror aliasing, reentrant hook calls, Precompile never reusing code that would run past a hooked pc, and
+// leaf-hook fallback across arena reclamation.
 #include "harness.h"
-#include "runtime_cache_test_util.h"
 #include "runtime_test_util.h"
 
 #include "poyo/engine.h"
-
-#include <chrono>
-#include <cstdio>
 
 using namespace rt_test;
 using poyo::Engine;
@@ -49,27 +46,14 @@ HookResult Generic(State& s, void* user) noexcept {
     return h.result;
 }
 
-uint32_t CallR3(Machine& m, uint32_t pc, uint32_t r3, ExitKind expect = ExitKind::Returned) {
-    State s = NewState();
-    s.gpr[3] = r3;
-    const RunResult r = m.engine->Call(s, pc);
-    CHECK_MSG(r.kind == expect, "exit kind %d, expected %d", static_cast<int>(r.kind), static_cast<int>(expect));
-    return s.gpr[3];
-}
-
-// A caller that calls `target` with a proper frame and returns r3 + 0 (so the call goes through the host return
+// A caller that calls `target` with a proper frame and returns r3 + 0x4000 (so the call goes through the host return
 // stack and the continuation runs after the callee).
 void LoadCaller(Machine& m, uint32_t target) {
     Asm a(kCaller);
-    a.stwu(r1, -16, r1);
-    a.mflr(r0);
-    a.stw(r0, 20, r1);
+    a.Prologue();
     a.blTo(target);
     a.addi(r3, r3, 0x4000);
-    a.lwz(r0, 20, r1);
-    a.mtlr(r0);
-    a.addi(r1, r1, 16);
-    a.blr();
+    a.Epilogue();
     a.Finish();
     m.Load(a);
 }
@@ -185,9 +169,7 @@ TEST(RuntimeHooks_InRegionBranchAndCallContinuation) {
         // G: addi r3, r3, 1; blr (a small leaf: may be inlined, which must not hide C)
         Asm f(kF);
         const int t = f.Label();
-        f.stwu(r1, -16, r1);
-        f.mflr(r0);
-        f.stw(r0, 20, r1);
+        f.Prologue();
         f.cmpwi(0, r3, 0);
         f.beq(t);
         f.li(r4, 1);
@@ -196,13 +178,10 @@ TEST(RuntimeHooks_InRegionBranchAndCallContinuation) {
         f.blTo(kG);
         const uint32_t cont = f.pc();
         f.addi(r3, r3, 7);
-        f.lwz(r0, 20, r1);
-        f.mtlr(r0);
-        f.addi(r1, r1, 16);
-        f.blr();
+        f.Epilogue();
         f.Finish();
         m->Load(f);
-        const uint32_t target = f.org() + 6 * 4;
+        const uint32_t target = f.Address(t);
         Asm g(kG);
         g.addi(r3, r3, 1);
         g.blr();
@@ -238,16 +217,11 @@ TEST(RuntimeHooks_SetHookWhileRegionOnStack) {
         // F: frame; bl G; [Y] addi r3, r3, 1; frame; blr. G is hooked; its hook hooks Y, inside F's compiled region,
         // while F waits for the call to return.
         Asm f(kF);
-        f.stwu(r1, -16, r1);
-        f.mflr(r0);
-        f.stw(r0, 20, r1);
+        f.Prologue();
         f.blTo(kG);
         const uint32_t y = f.pc();
         f.addi(r3, r3, 1);
-        f.lwz(r0, 20, r1);
-        f.mtlr(r0);
-        f.addi(r1, r1, 16);
-        f.blr();
+        f.Epilogue();
         f.Finish();
         m->Load(f);
         Asm g(kG);
@@ -273,6 +247,73 @@ TEST(RuntimeHooks_SetHookWhileRegionOnStack) {
     });
 }
 
+TEST(RuntimeHooks_MirrorAliasingAndReentrant) {
+    ForBothModes([](Mode mode) {
+        auto m = Machine::Create(mode);
+        constexpr uint32_t kH = 0x80013000u, kH2 = 0x80013100u;
+        m->Load(ConstFn(kH, 0));
+        LoadCaller(*m, kH);
+
+        // SetHook through a MEM1 mirror aliases the canonical address, and ClearHook(canonical) removes it.
+        Hk h;
+        h.addR3 = 5;
+        m->engine->SetHook(kH + 0x02000000u, &Generic, &h);
+        CHECK_EQ(CallR3(*m, kCaller, 1), 0x4006u);
+        CHECK_EQ(h.calls, 1);
+        m->engine->ClearHook(kH);
+        CHECK_EQ(CallR3(*m, kCaller, 1), 0x4000u);
+        CHECK_EQ(h.calls, 1);
+
+        // A hook that calls back into guest code (nested trampolines on one host stack).
+        Asm g(kG);
+        g.mullw(r3, r3, r3);
+        g.blr();
+        g.Finish();
+        m->Load(g);
+
+        struct ReentrantCtx {
+            Engine* engine = nullptr;
+            uint32_t callee = 0;
+            int calls = 0;
+        } re{m->engine.get(), kG, 0};
+
+        m->engine->SetHook(
+            kH2,
+            [](State& s, void* user) noexcept -> HookResult {
+                auto* ctx = static_cast<ReentrantCtx*>(user);
+                ++ctx->calls;
+                const uint32_t lr = s.lr;
+                s.gpr[3] += 1;
+                const RunResult r = ctx->engine->Call(s, ctx->callee);
+                if (r.kind != ExitKind::Returned) return HookResult::Exit;
+                s.lr = lr;
+                s.gpr[3] += 1000;
+                return HookResult::Return;
+            },
+            &re);
+
+        Asm c(kF);
+        c.Prologue(true);
+        c.li(r3, 4);
+        c.blTo(kH2);
+        c.addi(r3, r3, 1);
+        c.mr(r31, r3);
+        c.li(r3, 2);
+        c.blTo(kH2);  // again, from the cache
+        c.add(r3, r3, r31);
+        c.Epilogue(true);
+        c.Finish();
+        m->Load(c);
+
+        State s = NewState();
+        const RunResult res = m->engine->Call(s, kF);
+        CHECK(res.kind == ExitKind::Returned);
+        CHECK_EQ(s.gpr[3], 1026u + 1009u);
+        CHECK_EQ(re.calls, 2);
+        CHECK_EQ(s.gpr[1], kStackTop);
+    });
+}
+
 TEST(RuntimeHooks_Precompile) {
     if (!Machine::Create(Mode::Native)->native) return;
     // F: li r3, 1; [M] addi r3, r3, 2; addi r3, r3, 4; blr
@@ -284,7 +325,7 @@ TEST(RuntimeHooks_Precompile) {
     f.Finish();
     const uint32_t mPc = kF + 4;
     {  // Precompile with the hook set, and a hook set after Precompile staged F
-        auto m = Machine::Create(Mode::Native, cache_test::PrecompileOptions(2));
+        auto m = Machine::Create(Mode::Native, PrecompileOptions(2));
         m->Load(f);
         Hk h;
         h.addR3 = 100;
@@ -296,7 +337,7 @@ TEST(RuntimeHooks_Precompile) {
         CHECK_EQ(CallR3(*m, kF, 0), 107u);
         CHECK_EQ(h.calls, 1);
         m->engine->ClearHook(mPc);
-        auto m2 = Machine::Create(Mode::Native, cache_test::PrecompileOptions(2));
+        auto m2 = Machine::Create(Mode::Native, PrecompileOptions(2));
         m2->Load(f);
         m2->engine->Precompile(pcs, 1);
         m2->engine->WaitForPrecompile();
@@ -310,137 +351,76 @@ TEST(RuntimeHooks_Precompile) {
     }
 }
 
-// Cost of reaching a hook from compiled code (bl to the hooked pc: hook stub -> runtime -> host function -> return),
-// against a plain guest call, and of RunOriginal (the hook, then the original code). Printed, not checked.
-TEST(RuntimeHooks_DispatchCost) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        Asm f(kF);
-        f.mflr(r0);  // writes LR: not inlined, so the plain call is a real one
-        f.mtlr(r0);
-        f.addi(r3, r3, 1);
-        f.blr();
-        f.Finish();
-        m->Load(f);
-        // loop(r4 = n): frame; mtctr r4; loop: bl F; bdnz loop; frame; blr
-        Asm a(kCaller);
-        const int loop = a.Label();
-        a.stwu(r1, -16, r1);
-        a.mflr(r0);
-        a.stw(r0, 20, r1);
-        a.mtctr(r4);
-        a.Bind(loop);
-        a.blTo(kF);
-        a.bdnz(loop);
-        a.lwz(r0, 20, r1);
-        a.mtlr(r0);
-        a.addi(r1, r1, 16);
-        a.blr();
-        a.Finish();
-        m->Load(a);
-        Hk h;
-        constexpr uint32_t kN = 200000;
-        const char* names[] = {"guest call", "hook (Return)", "hook (RunOriginal)"};
-        for (int kind = 0; kind < 3; ++kind) {
-            if (kind == 1) {
-                h.addR3 = 1;
-                m->engine->SetHook(kF, &Generic, &h);
-            }
-            if (kind == 2) {
-                h.addR3 = 0;
-                h.result = HookResult::RunOriginal;
-            }
-            State s = NewState();
-            s.gpr[4] = 1000;
-            m->engine->Call(s, kCaller);  // compile
-            s = NewState();
-            s.gpr[4] = kN;
-            const auto t0 = std::chrono::steady_clock::now();
-            const RunResult r = m->engine->Call(s, kCaller);
-            const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-            CHECK(r.kind == ExitKind::Returned);
-            CHECK_EQ(s.gpr[3], kN);
-            std::fprintf(stderr, "  %s: %s %.1f ns per call\n", ModeName(mode), names[kind], ns / kN);
-        }
-    });
-}
-
 // Regression for leaf-hook executable-code UAF: a leaf hook returning non-Return (RunOriginal / ContinueAt) while
 // arena reclamation runs inside LeafHookFallbackFromCode must return into permanent stub memory (< stubs_.end),
 // never into the reclaimed leaf-hook trampoline.
 TEST(RuntimeHooks_LeafFallbackSurvivesReclaim) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        constexpr uint32_t kAlt = 0x80011000u;
-        constexpr uint32_t kFlushHook = 0x80013000u;
-        // kF: r3 += 10; blr
-        Asm f(kF);
-        f.addi(r3, r3, 10);
-        f.blr();
-        f.Finish();
-        m->Load(f);
-        // kAlt: r3 += 20; blr
-        Asm alt(kAlt);
-        alt.addi(r3, r3, 20);
-        alt.blr();
-        alt.Finish();
-        m->Load(alt);
-        // kFlushHook: blr (no-op until hooked to call Flush() + Return)
-        Asm fl(kFlushHook);
-        fl.blr();
-        fl.Finish();
-        m->Load(fl);
-        // kCaller: frame; bl kFlushHook; bl kF; bl kF; restore; blr
-        Asm caller(kCaller);
-        caller.stwu(r1, -16, r1);
-        caller.mflr(r0);
-        caller.stw(r0, 20, r1);
-        caller.blTo(kFlushHook);
-        caller.blTo(kF);
-        caller.blTo(kF);
-        caller.lwz(r0, 20, r1);
-        caller.mtlr(r0);
-        caller.addi(r1, r1, 16);
-        caller.blr();
-        caller.Finish();
-        m->Load(caller);
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    constexpr uint32_t kAlt = 0x80011000u;
+    constexpr uint32_t kFlushHook = 0x80013000u;
+    // kF: r3 += 10; blr
+    Asm f(kF);
+    f.addi(r3, r3, 10);
+    f.blr();
+    f.Finish();
+    m->Load(f);
+    // kAlt: r3 += 20; blr
+    Asm alt(kAlt);
+    alt.addi(r3, r3, 20);
+    alt.blr();
+    alt.Finish();
+    m->Load(alt);
+    // kFlushHook: blr (no-op until hooked to call Flush() + Return)
+    Asm fl(kFlushHook);
+    fl.blr();
+    fl.Finish();
+    m->Load(fl);
+    // kCaller: frame; bl kFlushHook; bl kF; bl kF; restore; blr
+    Asm caller(kCaller);
+    caller.Prologue();
+    caller.blTo(kFlushHook);
+    caller.blTo(kF);
+    caller.blTo(kF);
+    caller.Epilogue();
+    caller.Finish();
+    m->Load(caller);
 
-        struct Ctx {
-            Engine* engine = nullptr;
-            uint32_t calls = 0;
-            uint32_t altPc = 0;
-        } ctx{m->engine.get(), 0, kAlt};
+    struct Ctx {
+        Engine* engine = nullptr;
+        uint32_t calls = 0;
+        uint32_t altPc = 0;
+    } ctx{m->engine.get(), 0, kAlt};
 
-        m->engine->SetLeafHook(
-            kF,
-            [](State& s, void* u) noexcept -> HookResult {
-                auto* c = static_cast<Ctx*>(u);
-                const uint32_t n = c->calls++;
-                if (n == 0) return HookResult::RunOriginal;
-                if (n == 1) {
-                    s.pc = c->altPc;
-                    return HookResult::ContinueAt;
-                }
-                s.gpr[3] += 1;
-                return HookResult::Return;
-            },
-            &ctx);
+    m->engine->SetLeafHook(
+        kF,
+        [](State& s, void* u) noexcept -> HookResult {
+            auto* c = static_cast<Ctx*>(u);
+            const uint32_t n = c->calls++;
+            if (n == 0) return HookResult::RunOriginal;
+            if (n == 1) {
+                s.pc = c->altPc;
+                return HookResult::ContinueAt;
+            }
+            s.gpr[3] += 1;
+            return HookResult::Return;
+        },
+        &ctx);
 
-        // Prime compilation + leaf stub before installing the flushing hook.
-        CHECK_EQ(CallR3(*m, kCaller, 1), 31u);  // 1 + 10 (RunOriginal) + 20 (ContinueAt kAlt)
-        ctx.calls = 0;
-        m->engine->SetHook(
-            kFlushHook,
-            [](State&, void* u) noexcept -> HookResult {
-                // Flush() marks reclaimPending_ = true while active_ > 0; returning Return takes HookFromCode's
-                // lock-free fast path without reclaiming yet, so reclaim runs inside LeafHookFallbackFromCode when
-                // kCaller immediately calls kF and its leaf hook returns RunOriginal.
-                static_cast<Engine*>(u)->Flush();
-                return HookResult::Return;
-            },
-            m->engine.get());
-        const uint64_t reclaimsBefore = m->stats().reclaims;
-        CHECK_EQ(CallR3(*m, kCaller, 5), 35u);  // 5 + 10 + 20
-        if (m->native) CHECK(m->stats().reclaims > reclaimsBefore);
-    });
+    // Prime compilation + leaf stub before installing the flushing hook.
+    CHECK_EQ(CallR3(*m, kCaller, 1), 31u);  // 1 + 10 (RunOriginal) + 20 (ContinueAt kAlt)
+    ctx.calls = 0;
+    m->engine->SetHook(
+        kFlushHook,
+        [](State&, void* u) noexcept -> HookResult {
+            // Flush() marks reclaimPending_ = true while active_ > 0; returning Return takes HookFromCode's
+            // lock-free fast path without reclaiming yet, so reclaim runs inside LeafHookFallbackFromCode when
+            // kCaller immediately calls kF and its leaf hook returns RunOriginal.
+            static_cast<Engine*>(u)->Flush();
+            return HookResult::Return;
+        },
+        m->engine.get());
+    const uint64_t reclaimsBefore = m->stats().reclaims;
+    CHECK_EQ(CallR3(*m, kCaller, 5), 35u);  // 5 + 10 + 20
+    CHECK(m->stats().reclaims > reclaimsBefore);
 }

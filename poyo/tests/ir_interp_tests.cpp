@@ -286,33 +286,41 @@ void SetOv(Builder& b, ValueId ov) {
 
 TEST(ir_interp_matches_reference_interpreter) {
     // D=3, A=4, B=5 for arithmetic; S=4, A=3, B=5 for logical / shift forms.
-    CrossCheck("add", XForm(266, 3, 4, 5), [](Builder& b) { b.Set(GprReg(3), b.Add(R(b, 4), R(b, 5))); });
-    CrossCheck("subf", XForm(40, 3, 4, 5), [](Builder& b) { b.Set(GprReg(3), b.Sub(R(b, 5), R(b, 4))); });
-    CrossCheck("mullw", XForm(235, 3, 4, 5), [](Builder& b) { b.Set(GprReg(3), b.Mul(R(b, 4), R(b, 5))); });
-    CrossCheck("mulhw", XForm(75, 3, 4, 5), [](Builder& b) { b.Set(GprReg(3), b.MulHS(R(b, 4), R(b, 5))); });
-    CrossCheck("mulhwu", XForm(11, 3, 4, 5), [](Builder& b) { b.Set(GprReg(3), b.MulHU(R(b, 4), R(b, 5))); });
-    CrossCheck("divw", XForm(491, 3, 4, 5), [](Builder& b) { b.Set(GprReg(3), b.DivS(R(b, 4), R(b, 5))); });
-    CrossCheck("divwu", XForm(459, 3, 4, 5), [](Builder& b) { b.Set(GprReg(3), b.DivU(R(b, 4), R(b, 5))); });
-    CrossCheck("divwo", XForm(491, 3, 4, 5, true), [](Builder& b) {
-        b.Set(GprReg(3), b.DivS(R(b, 4), R(b, 5)));
-        SetOv(b, b.OvDivS(R(b, 4), R(b, 5)));
-    });
-    CrossCheck("divwuo", XForm(459, 3, 4, 5, true), [](Builder& b) {
-        b.Set(GprReg(3), b.DivU(R(b, 4), R(b, 5)));
-        SetOv(b, b.OvDivU(R(b, 4), R(b, 5)));
-    });
-    CrossCheck("mullwo", XForm(235, 3, 4, 5, true), [](Builder& b) {
-        b.Set(GprReg(3), b.Mul(R(b, 4), R(b, 5)));
-        SetOv(b, b.OvMul(R(b, 4), R(b, 5)));
-    });
-    CrossCheck("addo", XForm(266, 3, 4, 5, true), [](Builder& b) {
-        b.Set(GprReg(3), b.Add(R(b, 4), R(b, 5)));
-        SetOv(b, b.OvAdd(R(b, 4), R(b, 5)));
-    });
-    CrossCheck("subfo", XForm(40, 3, 4, 5, true), [](Builder& b) {
-        b.Set(GprReg(3), b.Sub(R(b, 5), R(b, 4)));
-        SetOv(b, b.OvSub(R(b, 5), R(b, 4)));
-    });
+    struct Bin { const char* name; uint32_t word; Op op; bool swap = false; };
+    const Bin kBins[] = {
+        {"add", XForm(266, 3, 4, 5), Op::Add},       {"subf", XForm(40, 3, 4, 5), Op::Sub, true},
+        {"mullw", XForm(235, 3, 4, 5), Op::Mul},     {"mulhw", XForm(75, 3, 4, 5), Op::MulHS},
+        {"mulhwu", XForm(11, 3, 4, 5), Op::MulHU},   {"divw", XForm(491, 3, 4, 5), Op::DivS},
+        {"divwu", XForm(459, 3, 4, 5), Op::DivU},    {"and", XForm(28, 4, 3, 5), Op::And},
+        {"andc", XForm(60, 4, 3, 5), Op::AndC},      {"or", XForm(444, 4, 3, 5), Op::Or},
+        {"orc", XForm(412, 4, 3, 5), Op::OrC},       {"xor", XForm(316, 4, 3, 5), Op::Xor},
+        {"nand", XForm(476, 4, 3, 5), Op::Nand},     {"nor", XForm(124, 4, 3, 5), Op::Nor},
+        {"eqv", XForm(284, 4, 3, 5), Op::Eqv},       {"slw", XForm(24, 4, 3, 5), Op::Shl},
+        {"srw", XForm(536, 4, 3, 5), Op::Shr},
+        // rlwnm rA, rS, rB, 0, 31 (rotate by register, full mask)
+        {"rlwnm", (23u << 26) | (4u << 21) | (3u << 16) | (5u << 11) | (31u << 1), Op::Rotl},
+    };
+    for (const Bin& c : kBins)
+        CrossCheck(c.name, c.word, [c](Builder& b) {
+            b.Set(GprReg(3), b.Emit(c.op, Type::I32, R(b, c.swap ? 5 : 4), R(b, c.swap ? 4 : 5)));
+        });
+    struct BinOe { const char* name; uint32_t xo; Op op, ov; bool swap = false; };
+    const BinOe kOe[] = {
+        {"divwo", 491, Op::DivS, Op::OvDivS},  {"divwuo", 459, Op::DivU, Op::OvDivU},
+        {"mullwo", 235, Op::Mul, Op::OvMul},   {"addo", 266, Op::Add, Op::OvAdd},
+        {"subfo", 40, Op::Sub, Op::OvSub, true},
+    };
+    for (const BinOe& c : kOe)
+        CrossCheck(c.name, XForm(c.xo, 3, 4, 5, true), [c](Builder& b) {
+            const ValueId x = R(b, c.swap ? 5 : 4), y = R(b, c.swap ? 4 : 5);
+            b.Set(GprReg(3), b.Emit(c.op, Type::I32, x, y));
+            SetOv(b, b.Emit(c.ov, Type::I32, x, y));
+        });
+    struct Un { const char* name; uint32_t word; Op op; };
+    for (const Un& c : {Un{"neg", XForm(104, 3, 4, 0), Op::Neg}, Un{"cntlzw", XForm(26, 4, 3, 0), Op::Cntlz},
+                        Un{"extsb", XForm(954, 4, 3, 0), Op::Extsb}, Un{"extsh", XForm(922, 4, 3, 0), Op::Extsh}})
+        CrossCheck(c.name, c.word, [c](Builder& b) { b.Set(GprReg(3), b.Emit(c.op, Type::I32, R(b, 4))); });
+
     CrossCheck("addc", XForm(10, 3, 4, 5), [](Builder& b) {
         b.Set(GprReg(3), b.Add(R(b, 4), R(b, 5)));
         b.Set(Reg::XerCa, b.CarryAdd(R(b, 4), R(b, 5)));
@@ -334,17 +342,6 @@ TEST(ir_interp_matches_reference_interpreter) {
         b.Set(GprReg(3), b.Adde(na, R(b, 5), ca));
         b.Set(Reg::XerCa, b.CarryAdde(na, R(b, 5), ca));
     });
-    CrossCheck("neg", XForm(104, 3, 4, 0), [](Builder& b) { b.Set(GprReg(3), b.Neg(R(b, 4))); });
-    CrossCheck("and", XForm(28, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.And(R(b, 4), R(b, 5))); });
-    CrossCheck("andc", XForm(60, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.AndC(R(b, 4), R(b, 5))); });
-    CrossCheck("or", XForm(444, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.Or(R(b, 4), R(b, 5))); });
-    CrossCheck("orc", XForm(412, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.OrC(R(b, 4), R(b, 5))); });
-    CrossCheck("xor", XForm(316, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.Xor(R(b, 4), R(b, 5))); });
-    CrossCheck("nand", XForm(476, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.Nand(R(b, 4), R(b, 5))); });
-    CrossCheck("nor", XForm(124, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.Nor(R(b, 4), R(b, 5))); });
-    CrossCheck("eqv", XForm(284, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.Eqv(R(b, 4), R(b, 5))); });
-    CrossCheck("slw", XForm(24, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.Shl(R(b, 4), R(b, 5))); });
-    CrossCheck("srw", XForm(536, 4, 3, 5), [](Builder& b) { b.Set(GprReg(3), b.Shr(R(b, 4), R(b, 5))); });
     CrossCheck("sraw", XForm(792, 4, 3, 5), [](Builder& b) {
         b.Set(GprReg(3), b.Sar(R(b, 4), R(b, 5)));
         b.Set(Reg::XerCa, b.CarrySar(R(b, 4), R(b, 5)));
@@ -355,12 +352,6 @@ TEST(ir_interp_matches_reference_interpreter) {
             b.Set(Reg::XerCa, b.CarrySarI(R(b, 4), sh));
         });
     }
-    CrossCheck("cntlzw", XForm(26, 4, 3, 0), [](Builder& b) { b.Set(GprReg(3), b.Cntlz(R(b, 4))); });
-    CrossCheck("extsb", XForm(954, 4, 3, 0), [](Builder& b) { b.Set(GprReg(3), b.Extsb(R(b, 4))); });
-    CrossCheck("extsh", XForm(922, 4, 3, 0), [](Builder& b) { b.Set(GprReg(3), b.Extsh(R(b, 4))); });
-    // rlwnm rA, rS, rB, 0, 31 (rotate by register, full mask)
-    CrossCheck("rlwnm", (23u << 26) | (4u << 21) | (3u << 16) | (5u << 11) | (0u << 6) | (31u << 1),
-               [](Builder& b) { b.Set(GprReg(3), b.Rotl(R(b, 4), R(b, 5))); });
     // cmpw cr2, r4, r5 / cmplw cr3, r4, r5: the 64-bit difference, XER[SO] not copied (Jit64, isa/cr.h).
     CrossCheck("cmpw", (31u << 26) | (2u << 23) | (4u << 16) | (5u << 11), [](Builder& b) {
         b.Set(CrReg(2), b.CmpS(R(b, 4), R(b, 5)));
@@ -474,34 +465,41 @@ ValueId Ea(Builder& b) { return b.Add(b.Get(GprReg(4)), b.ConstI32(0x10)); }
 // The FP ops through the isa functions, against the interpreter: operand order (a, c, b), which lanes are written,
 // conversions on loads and stores, quantized loads and stores with the GQR fields.
 TEST(ir_interp_fp_matches_reference_interpreter) {
-    CrossCheck("fadd", AForm(63, 21, 3, 4, 5, 0), [](Builder& b) { SetPs0(b, 3, b.FAdd(P0(b, 4), P0(b, 5))); });
-    CrossCheck("fsub", AForm(63, 20, 3, 4, 5, 0), [](Builder& b) { SetPs0(b, 3, b.FSub(P0(b, 4), P0(b, 5))); });
-    CrossCheck("fmul", AForm(63, 25, 3, 4, 0, 6), [](Builder& b) { SetPs0(b, 3, b.FMul(P0(b, 4), P0(b, 6))); });
-    CrossCheck("fdiv", AForm(63, 18, 3, 4, 5, 0), [](Builder& b) { SetPs0(b, 3, b.FDiv(P0(b, 4), P0(b, 5))); });
-    CrossCheck("fmadd", AForm(63, 29, 3, 4, 5, 6),
-               [](Builder& b) { SetPs0(b, 3, b.FMadd(P0(b, 4), P0(b, 6), P0(b, 5))); });
-    CrossCheck("fnmsub", AForm(63, 30, 3, 4, 5, 6),
-               [](Builder& b) { SetPs0(b, 3, b.FNmsub(P0(b, 4), P0(b, 6), P0(b, 5))); });
-    CrossCheck("fsel", AForm(63, 23, 3, 4, 5, 6),
-               [](Builder& b) { SetPs0(b, 3, b.FSel(P0(b, 4), P0(b, 6), P0(b, 5))); });
-    CrossCheck("fadds", AForm(59, 21, 3, 4, 5, 0), [](Builder& b) { SetBoth(b, 3, b.FAddS(P0(b, 4), P0(b, 5))); });
-    CrossCheck("fmuls", AForm(59, 25, 3, 4, 0, 6), [](Builder& b) { SetBoth(b, 3, b.FMulS(P0(b, 4), P0(b, 6))); });
-    CrossCheck("fmadds", AForm(59, 29, 3, 4, 5, 6),
-               [](Builder& b) { SetBoth(b, 3, b.FMaddS(P0(b, 4), P0(b, 6), P0(b, 5))); });
-    CrossCheck("fneg", XForm4(63, 40, 3, 0, 5), [](Builder& b) { SetPs0(b, 3, b.FNeg(P0(b, 5))); });
-    CrossCheck("fabs", XForm4(63, 264, 3, 0, 5), [](Builder& b) { SetPs0(b, 3, b.FAbs(P0(b, 5))); });
-    CrossCheck("fctiwz", XForm4(63, 15, 3, 0, 5), [](Builder& b) { SetPs0(b, 3, b.FCtiwz(P0(b, 5))); });
-    CrossCheck("frsp", XForm4(63, 12, 3, 0, 5), [](Builder& b) { SetBoth(b, 3, b.FRsp(P0(b, 5))); });
+    struct ScalarFp { const char* name; uint32_t word; Op op; bool single; uint32_t a, b, c; };
+    const ScalarFp kScalar[] = {
+        {"fadd", AForm(63, 21, 3, 4, 5, 0), Op::FAdd, false, 4, 5, 0},
+        {"fsub", AForm(63, 20, 3, 4, 5, 0), Op::FSub, false, 4, 5, 0},
+        {"fmul", AForm(63, 25, 3, 4, 0, 6), Op::FMul, false, 4, 6, 0},
+        {"fdiv", AForm(63, 18, 3, 4, 5, 0), Op::FDiv, false, 4, 5, 0},
+        {"fmadd", AForm(63, 29, 3, 4, 5, 6), Op::FMadd, false, 4, 6, 5},
+        {"fnmsub", AForm(63, 30, 3, 4, 5, 6), Op::FNmsub, false, 4, 6, 5},
+        {"fsel", AForm(63, 23, 3, 4, 5, 6), Op::FSel, false, 4, 6, 5},
+        {"fadds", AForm(59, 21, 3, 4, 5, 0), Op::FAddS, true, 4, 5, 0},
+        {"fmuls", AForm(59, 25, 3, 4, 0, 6), Op::FMulS, true, 4, 6, 0},
+        {"fmadds", AForm(59, 29, 3, 4, 5, 6), Op::FMaddS, true, 4, 6, 5},
+        {"fneg", XForm4(63, 40, 3, 0, 5), Op::FNeg, false, 5, 0, 0},
+        {"fabs", XForm4(63, 264, 3, 0, 5), Op::FAbs, false, 5, 0, 0},
+        {"fctiwz", XForm4(63, 15, 3, 0, 5), Op::FCtiwz, false, 5, 0, 0},
+        {"frsp", XForm4(63, 12, 3, 0, 5), Op::FRsp, true, 5, 0, 0},
+    };
+    for (const ScalarFp& s : kScalar)
+        CrossCheck(s.name, s.word, [s](Builder& b) {
+            const ValueId r = b.Emit(s.op, Type::F64, P0(b, s.a), s.b ? P0(b, s.b) : kNoValue,
+                                     s.c ? P0(b, s.c) : kNoValue);
+            (s.single ? SetBoth : SetPs0)(b, 3, r);
+        });
+    struct PairFp { const char* name; uint32_t word; Op op; uint32_t b, c; };
+    for (const PairFp& p : {
+             PairFp{"ps_add", AForm(4, 21, 3, 4, 5, 0), Op::PsAdd, 5, 0},
+             PairFp{"ps_madd", AForm(4, 29, 3, 4, 5, 6), Op::PsMadd, 6, 5},
+             PairFp{"ps_sum0", AForm(4, 10, 3, 4, 5, 6), Op::PsSum0, 6, 5},
+             PairFp{"ps_muls1", AForm(4, 13, 3, 4, 0, 6), Op::PsMuls1, 6, 0},
+             PairFp{"ps_merge01", XForm4(4, 560, 3, 4, 5), Op::PsMerge01, 5, 0},
+         })
+        CrossCheck(p.name, p.word, [p](Builder& b) {
+            b.Set(FprReg(3), b.Ps(p.op, F(b, 4), F(b, p.b), p.c ? F(b, p.c) : kNoValue));
+        });
     CrossCheck("fcmpu", XForm4(63, 0, 2u << 2, 4, 5), [](Builder& b) { b.Set(CrReg(2), b.CmpF(P0(b, 4), P0(b, 5))); });
-    CrossCheck("ps_add", AForm(4, 21, 3, 4, 5, 0), [](Builder& b) { b.Set(FprReg(3), b.Ps(Op::PsAdd, F(b, 4), F(b, 5))); });
-    CrossCheck("ps_madd", AForm(4, 29, 3, 4, 5, 6),
-               [](Builder& b) { b.Set(FprReg(3), b.Ps(Op::PsMadd, F(b, 4), F(b, 6), F(b, 5))); });
-    CrossCheck("ps_sum0", AForm(4, 10, 3, 4, 5, 6),
-               [](Builder& b) { b.Set(FprReg(3), b.Ps(Op::PsSum0, F(b, 4), F(b, 6), F(b, 5))); });
-    CrossCheck("ps_muls1", AForm(4, 13, 3, 4, 0, 6),
-               [](Builder& b) { b.Set(FprReg(3), b.Ps(Op::PsMuls1, F(b, 4), F(b, 6))); });
-    CrossCheck("ps_merge01", XForm4(4, 560, 3, 4, 5),
-               [](Builder& b) { b.Set(FprReg(3), b.Ps(Op::PsMerge01, F(b, 4), F(b, 5))); });
     CrossCheck("ps_cmpu1", XForm4(4, 64, 3u << 2, 4, 5), [](Builder& b) { b.Set(CrReg(3), b.Ps(Op::PsCmp1, F(b, 4), F(b, 5))); });
     // lfs f3, 0x10(r4) / lfd / stfs / stfd
     CrossCheck("lfs", (48u << 26) | (3u << 21) | (4u << 16) | 0x10u,

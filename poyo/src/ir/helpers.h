@@ -22,13 +22,6 @@ enum class HelperId : uint16_t {
     // mfspr / mftb of TBL (268) or TBU (269), exactly as the interpreter's mfspr: one time-base read written whole
     // into State::spr[268] / spr[269], then the requested half returned. (imm = 268 or 269) -> I32
     MfTb,
-    // FPSCR after fres / frsqrte (isa::FResFpscr / FRsqrteFpscr): (a: I64 bits of frB's ps0, b: I32 fpscr) -> I32
-    FResFpscr,
-    FRsqrteFpscr,
-    // FPSCR after ps_res / ps_rsqrte (isa::PsResFpscr / PsRsqrteFpscr): (a: I64 ps0 bits, b: I64 ps1 bits,
-    // c: I32 fpscr) -> I32
-    PsResFpscr,
-    PsRsqrteFpscr,
     Count
 };
 

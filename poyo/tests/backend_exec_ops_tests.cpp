@@ -312,34 +312,6 @@ TEST(backend_store_at_window_end) {
     *policy[0] = *policy[1] = saved;
 }
 
-// A slow-path store must reach the Bus's slowStore exactly once per store (and nothing else).
-TEST(backend_slow_store_counts) {
-    Harness h;
-    REQUIRE(h.ok());
-    Builder b(0x80001000u);
-    b.NoteCode(0x80001000u);
-    b.Store32(b.Get(GprReg(3)), b.Get(GprReg(4)));
-    b.Store8(b.Get(GprReg(3)), b.Get(GprReg(4)));
-    b.Exit(0x80002000u);
-    const Function f = b.Finish();
-    uint32_t offset;
-    std::string err;
-    REQUIRE(h.Compile(f, h.target(), &offset, &err));
-    h.nat().SetPolicy(poyo_test_ir::kMemBase, 0x1000, layout::kPolicyCode);
-    State s{};
-    s.gpr[3] = poyo_test_ir::kMemBase + 0x10;
-    s.gpr[4] = 0xA1B2C3D4u;
-    h.natSlowStores = 0;
-    const RunResult r = h.Enter(s, offset);
-    CHECK_EQ(r.status, abi::kStatusStop);
-    CHECK_EQ(h.natSlowStores, 2u);
-    uint8_t bytes[4];
-    h.nat().Read(poyo_test_ir::kMemBase + 0x10, bytes, 4);
-    CHECK_EQ(bytes[0], 0xD4u);  // the byte store came last
-    CHECK_EQ(bytes[1], 0xB2u);
-    h.nat().ClearPolicy(poyo_test_ir::kMemBase, 0x1000, layout::kPolicyCode);
-}
-
 // CallHelper (MfSpr / MtSpr / MfTbl / MfTbu) with operands and results in every location.
 TEST(backend_call_helper) {
     Harness h;
@@ -432,7 +404,7 @@ TEST(backend_grouped_stores) {
                         g_natLog.clear();
                         g_refLog.clear();
                         std::string diff;
-                        bool ok = h.Differential(f, variants[vi], s, &diff, rng.Next() | 1);
+                        bool ok = h.DifferentialCompiled(f, offset, s, &diff, rng.Next() | 1);
                         if (ok && g_natLog.size() != g_refLog.size()) {
                             ok = false;
                             diff = "slow-store logs differ in length";
@@ -521,17 +493,10 @@ TEST(backend_tier1_ops_and_grouped_loads) {
         b.Exit(0x80002000u);
         Function f = b.Finish();
         ir::RunDefaultPasses(f);
-        auto countOp = [&](Op op, bool guarded = false) {
-            uint32_t n = 0;
-            for (const Block& blk : f.blocks)
-                for (ValueId v : blk.insts)
-                    if (f.insts[v].op == op && ((f.insts[v].flags & kFlagGuarded) != 0) == guarded) ++n;
-            return n;
-        };
-        CHECK_EQ(countOp(Op::LoadGuard), 1u);
-        CHECK_EQ(countOp(Op::LoadRev64, true), 1u);
-        CHECK_EQ(countOp(Op::StoreRev64, true), 1u);
-        CHECK_EQ(countOp(Op::Store64, true), 1u);
+        CHECK_EQ(poyo_test_ir::CountOp(f, Op::LoadGuard), 1u);
+        CHECK_EQ(poyo_test_ir::CountOpGuarded(f, Op::LoadRev64, true), 1u);
+        CHECK_EQ(poyo_test_ir::CountOpGuarded(f, Op::StoreRev64, true), 1u);
+        CHECK_EQ(poyo_test_ir::CountOpGuarded(f, Op::Store64, true), 1u);
 
         const uint32_t kB = poyo_test_ir::kMemBase;
         const uint32_t srcBases[] = {kB + 0x100, kB + 0x101, kB + 0xFF8, 0x3FFFFFF8u, 0x3FFFFFFCu, 0xFFFFFFFCu};

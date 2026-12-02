@@ -6,7 +6,6 @@
 #include "harness.h"
 #include "backend_exec_support.h"
 #include "ir_test_support.h"
-#include "psq_test_util.h"
 
 #include "ir/builder.h"
 #include "ir/ir_interp.h"
@@ -17,7 +16,6 @@
 #include "runtime/jit_abi.h"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -29,14 +27,20 @@ using poyo_test_ir::Rng;
 
 namespace {
 
+// Leading kNCoreSpecial entries cover every boundary class (zeroes, subnormals, fres exponent edges, +-1, +-DBL_MAX,
+// infinities, QNaN/SNaN including bits 28..27 set for Force25Bit rounding); the remainder add single/double rounding
+// and int32 conversion boundaries.
+constexpr uint32_t kNCoreSpecial = 24;
 const uint64_t kSpecial[] = {
     0x0000000000000000ull, 0x8000000000000000ull, 0x0000000000000001ull, 0x8000000000000001ull,
     0x000FFFFFFFFFFFFFull, 0x800FFFFFFFFFFFFFull, 0x0010000000000000ull, 0x8010000000000000ull,
-    0x3FF0000000000000ull, 0xBFF0000000000000ull, 0x3FF8000000000000ull, 0xC004000000000000ull,
-    0x3FE0000000000000ull, 0xBFE0000000000000ull, 0x7FEFFFFFFFFFFFFFull, 0xFFEFFFFFFFFFFFFFull,
+    0x37E0000000000000ull, 0x37F0000000000000ull, 0x47CFFFFFFFFFFFFFull, 0x47D0000000000000ull,  // fres exp 894..1149
+    0x3FF0000000000000ull, 0xBFF0000000000000ull, 0x7FEFFFFFFFFFFFFFull, 0xFFEFFFFFFFFFFFFFull,
     0x7FF0000000000000ull, 0xFFF0000000000000ull, 0x7FF8000000000000ull, 0xFFF8000000000000ull,
-    0x7FF0000000000001ull, 0xFFF4000000000000ull, 0x7FFFFFFFFFFFFFFFull, 0x7FF8000000000123ull,
-    0xFFF0000020000001ull,  // sNaN whose payload sits below the single bits
+    0x7FF0000000000001ull, 0xFFF0000000000001ull, 0x7FF8000018000000ull, 0xFFF0000018000000ull,
+    // Additional rounding / single-limit / int32-limit specials
+    0x3FF8000000000000ull, 0xC004000000000000ull, 0x3FE0000000000000ull, 0xBFE0000000000000ull,
+    0xFFF4000000000000ull, 0x7FFFFFFFFFFFFFFFull, 0x7FF8000000000123ull, 0xFFF0000020000001ull,
     0x3FF0000010000000ull, 0x3FF0000010000001ull, 0x3FF000000FFFFFFFull, 0xBFF0000030000000ull,
     0x47EFFFFFE0000000ull, 0x47EFFFFFF0000000ull, 0xC7EFFFFFF0000000ull, 0x3810000000000000ull,
     0x380FFFFFC0000000ull, 0x36A0000000000000ull, 0x3690000000000000ull, 0xB6A8000000000000ull,
@@ -50,10 +54,8 @@ constexpr uint32_t kNSpecial = sizeof kSpecial / sizeof kSpecial[0];
 uint64_t g_checks = 0;
 
 uint64_t Scale() {
-    const char* e = std::getenv("POYO_BACKEND_FP_SCALE");
-    if (!e) e = std::getenv("POYO_X64_FP_SCALE");
-    const long v = e ? std::atol(e) : 1;
-    return v > 0 ? static_cast<uint64_t>(v) : 1;
+    const uint64_t v = poyo_test::EnvU64("POYO_BACKEND_FP_SCALE", poyo_test::EnvU64("POYO_X64_FP_SCALE", 1));
+    return v ? v : 1;
 }
 
 uint64_t B(double d) { return BitCast<uint64_t>(d); }
@@ -143,28 +145,22 @@ Function Build(const FpSpec& sp, uint32_t constMask, const uint64_t consts[3]) {
     return b.Finish();
 }
 
-struct Runner {
-    Harness& h;
-    const char* name;
-    State base;
-
-    // Reference vs native on one state; no memory involved.
-    bool Run(const Function& f, uint32_t offset, State& s, std::string* diff) {
-        State sr = s, sn = s;
-        IrResult rr;
-        {
-            isa::FpEnvScope env(sr.fpscr);
-            rr = RunIr(f, sr, h.refBus());
-        }
-        const RunResult rn = h.Enter(sn, offset);
-        if (rn.status != abi::kStatusStop || sn.pc != sr.pc) {
-            *diff = "exit differs";
-            return false;
-        }
-        (void)rr;
-        return poyo_test_ir::SameState(sn, sr, diff);
+// Reference vs native on one state when no guest memory is touched.
+bool DiffNoMem(Harness& h, const Function& f, uint32_t offset, const State& s, std::string* diff,
+               State* outRef = nullptr) {
+    State sr = s, sn = s;
+    {
+        isa::FpEnvScope env(sr.fpscr);
+        RunIr(f, sr, h.refBus());
     }
-};
+    const RunResult rn = h.Enter(sn, offset);
+    if (outRef) *outRef = sr;
+    if (rn.status != abi::kStatusStop || sn.pc != sr.pc) {
+        if (diff) *diff = "exit differs";
+        return false;
+    }
+    return poyo_test_ir::SameState(sn, sr, diff);
+}
 
 void SetOperand(State& s, K k, uint32_t i, uint64_t lo, uint64_t hi) {
     switch (k) {
@@ -207,7 +203,6 @@ bool RunSpec(Harness& h, const FpSpec& sp, const char* fsName, uint64_t seed) {
                        sp.op == Op::PsMadds0 || sp.op == Op::PsMadds1;
     State base;
     poyo_test_ir::RandomState(base, rng);
-    Runner r{h, fsName, base};
     for (uint32_t mask = 0; mask < (1u << sp.n); ++mask) {
         // Constants only for scalar operand kinds.
         bool okMask = true;
@@ -232,7 +227,7 @@ bool RunSpec(Harness& h, const FpSpec& sp, const char* fsName, uint64_t seed) {
                     auto check = [&](const char* what) {
                         ++g_checks;
                         std::string diff;
-                        if (r.Run(f, offset, s, &diff)) return true;
+                        if (DiffNoMem(h, f, offset, s, &diff)) return true;
                         CHECK_MSG(false,
                                   "%s %s %s mask %u variant %d fpscr %x: f1 %016llx:%016llx f2 %016llx:%016llx f3 "
                                   "%016llx:%016llx r3 %08x cr3 %016llx: %s\n%s",
@@ -322,79 +317,12 @@ TEST(backend_sync_fp_env) {
         s.gpr[3] = rng.Below(8);
         s.fpr[1].ps0 = RandomF64(rng);
         s.fpr[2].ps0 = RandomF64(rng);
-        State sr = s, sn = s;
-        {
-            isa::FpEnvScope env(sr.fpscr);
-            RunIr(f, sr, h.refBus());
-        }
-        h.Enter(sn, offset);
         std::string diff;
-        if (!poyo_test_ir::SameState(sn, sr, &diff)) {
+        if (!DiffNoMem(h, f, offset, s, &diff)) {
             CHECK_MSG(false, "run %d: %s", run, diff.c_str());
             return;
         }
     }
-}
-
-// Quantized loads / stores (thunks) with every GQR type, known and unknown, through memory.
-namespace {
-void PsqOps(const BackendOptions& o) {
-    Harness h(o);
-    REQUIRE(h.ok());
-    Rng rng(poyo_test::Seed() + 9);
-    for (int form = 0; form < 4; ++form) {
-        for (uint32_t w = 0; w < 2; ++w) {
-            for (uint32_t type : {0u, 4u, 5u, 6u, 7u, 2u}) {
-                const uint32_t scale = rng.Below(64);
-                Builder b(0x80001000u);
-                b.NoteCode(0x80001000u);
-                const ValueId addr = b.Get(GprReg(3));
-                switch (form) {
-                    case 0: b.Set(FprReg(4), b.PsqLoad(addr, b.Get(Reg::Gqr0), w)); break;
-                    case 1: b.Set(FprReg(4), b.PsqLoadK(addr, w, type, scale)); break;
-                    case 2: b.PsqStore(addr, b.Get(FprReg(1)), b.Get(Reg::Gqr0), w); break;
-                    default: b.PsqStoreK(addr, b.Get(FprReg(1)), w, type, scale); break;
-                }
-                b.Exit(0x80002000u);
-                const Function f = b.Finish();
-                for (int vi = 0; vi < 2; ++vi) {
-                    const TargetRegs t = vi ? Limited(h.target(), 0, 0) : h.target();
-                    for (int run = 0; run < 40; ++run) {
-                        State s;
-                        poyo_test_ir::RandomState(s, rng);
-                        s.fpscr = rng.Below(8);
-                        s.gpr[3] = poyo_test_ir::kMemBase + rng.Below(0x1000);
-                        s.gqr[0] = (type | (scale << 8)) << (rng.Chance(50) ? 16 : 0) | (type << 16) | (scale << 24);
-                        s.fpr[1].ps0 = RandomF64(rng);
-                        s.fpr[1].ps1 = RandomF64(rng);
-                        const bool slow = run % 2 == 1;  // the stores take the slow path
-                        if (slow) {
-                            h.nat().SetPolicy(poyo_test_ir::kMemBase, 0x2000, layout::kPolicyCode);
-                            h.ref().SetPolicy(poyo_test_ir::kMemBase, 0x2000, layout::kPolicyCode);
-                        }
-                        std::string diff;
-                        const bool same = h.Differential(f, t, s, &diff, rng.Next() | 1);
-                        if (slow) {
-                            h.nat().ClearPolicy(poyo_test_ir::kMemBase, 0x2000, layout::kPolicyCode);
-                            h.ref().ClearPolicy(poyo_test_ir::kMemBase, 0x2000, layout::kPolicyCode);
-                        }
-                        if (!same) {
-                            CHECK_MSG(false, "form %d w %u type %u%s: %s\n%s", form, w, type, slow ? " (slow)" : "",
-                                      diff.c_str(), Print(f).c_str());
-                            return;
-                        }
-                    }
-                }
-                h.MaybeReset();
-            }
-        }
-    }
-}
-
-}  // namespace
-
-TEST(backend_psq_ops) {
-    for (const BackendConfig& cfg : BackendConfigs()) PsqOps(cfg.options);
 }
 
 // Native quantized loads / stores against the IR interpreter (isa::PsqLoadValue / PsqStoreValue):
@@ -403,6 +331,46 @@ TEST(backend_psq_ops) {
 // boundaries plus specials, every rounding mode with NI off and on, aligned / misaligned / slow-path (policy) stores,
 // operands in registers and spilled.
 namespace {
+
+int Scale6(uint32_t scale) {
+    return (scale & 0x20u) ? static_cast<int>(scale & 0x3Fu) - 64 : static_cast<int>(scale & 0x3Fu);
+}
+
+// 2^e as a double (|e| < 1000).
+double Pow2(int e) { return BitCast<double>(static_cast<uint64_t>(1023 + e) << 52); }
+
+// A register value for a store of (type, scale): mostly k * 2^-scale near an integer boundary (so 2^scale * the single
+// lands on n, n +- tiny, n + 0.5 ...), with low bits that the double -> single rounding sees.
+uint64_t PsqStoreValue(Rng& rng, uint32_t scale) {
+    const int s = Scale6(scale);
+    switch (rng.Below(10)) {
+        case 0: return kSpecial[rng.Below(kNSpecial)];
+        case 1: return rng.Next();
+        case 2: return (rng.Next() & 0x800FFFFFFFFFFFFFull) | (uint64_t{0x360 + rng.Below(0x30)} << 52);  // tiny singles
+        default: {
+            static const int32_t kAround[] = {0, 1, -1, 127, 128, -128, -129, 255, 256, 32767, 32768, -32768, -32769,
+                                              65535, 65536, 70000, -70000, 2147483647, -2147483647 - 1};
+            const double base = rng.Chance(50) ? static_cast<double>(kAround[rng.Below(sizeof kAround / 4)])
+                                               : static_cast<double>(static_cast<int32_t>(rng.Below(140000)) - 70000);
+            static const double kFrac[] = {0.0, 0.5, -0.5, 0.25, 0.75, 0.9999999, -0.9999999, 0.49999997, 1e-9};
+            const double v = (base + kFrac[rng.Below(sizeof kFrac / sizeof kFrac[0])]) * Pow2(-s);
+            uint64_t b = B(v);
+            if (rng.Chance(50)) b ^= rng.Next() & 0x1FFFFFFFull;  // below single precision: the rounding decides
+            if (rng.Chance(10)) b ^= 0x8000000000000000ull;
+            return b;
+        }
+    }
+}
+
+// A big-endian guest word for loads: singles of every class, or plain integers.
+uint32_t PsqLoadWord(Rng& rng) {
+    static const uint32_t kSingles[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu, 0x00800000u, 0x3F800000u,
+                                        0xBF800000u, 0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u,
+                                        0x7F800001u, 0xFFBFFFFFu, 0x7FA00000u, 0x00007FFFu, 0x0000FF80u, 0x80FF7F01u};
+    if (rng.Chance(30)) return kSingles[rng.Below(sizeof kSingles / 4)];
+    return rng.U32();
+}
+
 void PsqExhaustive(const BackendOptions& o, const char* name, uint32_t runsPerFn) {
     Harness h(o);
     REQUIRE(h.ok());
@@ -446,12 +414,12 @@ void PsqExhaustive(const BackendOptions& o, const char* name, uint32_t runsPerFn
                             const uint32_t half = type | (scale << 8);
                             const uint32_t other = static_cast<uint32_t>(rng.Next()) & 0x3F07u;
                             s.gqr[0] = load ? (half << 16) | other : half | (other << 16);
-                            s.fpr[1].ps0 = psq_test::StoreValue(rng, scale);
-                            s.fpr[1].ps1 = psq_test::StoreValue(rng, scale);
+                            s.fpr[1].ps0 = PsqStoreValue(rng, scale);
+                            s.fpr[1].ps1 = PsqStoreValue(rng, scale);
                             h.RandomizeMemory(rng.Next() | 1);
                             uint8_t words[8];
                             for (int k = 0; k < 2; ++k) {
-                                const uint32_t wd = psq_test::LoadWord(rng);
+                                const uint32_t wd = PsqLoadWord(rng);
                                 for (int i = 0; i < 4; ++i) words[4 * k + i] = static_cast<uint8_t>(wd >> (24 - 8 * i));
                             }
                             h.nat().Write(a, words, 8);
@@ -577,15 +545,9 @@ void SingleProvenance(const BackendOptions& o, const char* name) {
                             s.fpr[3].ps0 = bb;
                             if (rng.Chance(50)) s.fpr[1].ps1 = a, s.fpr[3].ps1 = bb;
                         }
-                        State sr = s, sn = s;
-                        {
-                            isa::FpEnvScope env(sr.fpscr);
-                            RunIr(f, sr, h.refBus());
-                        }
-                        h.Enter(sn, offset);
                         ++checks;
                         std::string diff;
-                        if (!poyo_test_ir::SameState(sn, sr, &diff)) {
+                        if (!DiffNoMem(h, f, offset, s, &diff)) {
                             CHECK_MSG(false, "%s %s shape %d variant %d fpscr %x r3 %08x r4 %08x f1 %016llx:%016llx "
                                       "f2 %016llx:%016llx f3 %016llx:%016llx: %s\n%s",
                                       name, OpName(op), shape, vi, s.fpscr, s.gpr[3], s.gpr[4],
@@ -623,32 +585,6 @@ void DirectedFpBoundaries(const BackendOptions& o, const char* name) {
     Harness h(o);
     REQUIRE(h.ok());
     constexpr uint32_t kFx = 1u << 31, kZx = 1u << 26, kVxSqrt = 1u << 9;
-    const uint64_t kInputs[] = {
-        0x0000000000000000ull,  // +0.0
-        0x8000000000000000ull,  // -0.0
-        0x0000000000000001ull,  // +min subnormal
-        0x8000000000000001ull,  // -min subnormal
-        0x000FFFFFFFFFFFFFull,  // +max subnormal
-        0x800FFFFFFFFFFFFFull,  // -max subnormal
-        0x0010000000000000ull,  // +min normal
-        0x8010000000000000ull,  // -min normal
-        0x37E0000000000000ull,  // exp 894 (< 895 -> +FLT_MAX)
-        0x37F0000000000000ull,  // exp 895 (table max -> finite single)
-        0x47CFFFFFFFFFFFFFull,  // exp 1148 (table min)
-        0x47D0000000000000ull,  // exp 1149 (>= 1149 -> +0.0)
-        0x3FF0000000000000ull,  // +1.0
-        0xBFF0000000000000ull,  // -1.0
-        0x7FEFFFFFFFFFFFFFull,  // +DBL_MAX
-        0xFFEFFFFFFFFFFFFFull,  // -DBL_MAX
-        0x7FF0000000000000ull,  // +inf
-        0xFFF0000000000000ull,  // -inf
-        0x7FF8000000000000ull,  // +QNaN
-        0xFFF8000000000000ull,  // -QNaN
-        0x7FF0000000000001ull,  // +SNaN
-        0xFFF0000000000001ull,  // -SNaN
-        0x7FF8000018000000ull,  // QNaN with bits 28..27 set (Force25Bit rounds into bit 29!)
-        0xFFF0000018000000ull,  // SNaN with bits 28..27 set
-    };
     const uint32_t kFpscrFlags[] = {0, kFx, kZx, kVxSqrt, kFx | kZx, kFx | kVxSqrt, kZx | kVxSqrt, kFx | kZx | kVxSqrt};
 
     auto setFpscrEx = [](Builder& b, ValueId fpscr, ValueId cond, uint32_t flag, uint32_t bit) {
@@ -698,17 +634,16 @@ void DirectedFpBoundaries(const BackendOptions& o, const char* name) {
             return;
         }
 
-        const size_t nIn = sizeof kInputs / sizeof kInputs[0];
         for (uint32_t rm = 0; rm < 8; ++rm) {
             for (uint32_t fl : kFpscrFlags) {
                 const uint32_t initFpscr = fl | rm;
-                for (size_t i = 0; i < nIn; ++i) {
-                    const size_t jLimit = kind >= 2 ? nIn : 1;
-                    for (size_t j = 0; j < jLimit; ++j) {
+                for (uint32_t i = 0; i < kNCoreSpecial; ++i) {
+                    const uint32_t jLimit = kind >= 2 ? kNCoreSpecial : 1;
+                    for (uint32_t j = 0; j < jLimit; ++j) {
                         State s{};
                         s.fpscr = initFpscr;
-                        s.fpr[1].ps0 = kInputs[i];
-                        s.fpr[1].ps1 = kind >= 2 ? kInputs[j] : 0x3FF0000000000000ull;
+                        s.fpr[1].ps0 = kSpecial[i];
+                        s.fpr[1].ps1 = kind >= 2 ? kSpecial[j] : 0x3FF0000000000000ull;
                         s.fpr[2].ps0 = 0x123456789ABCDEF0ull;
                         s.fpr[2].ps1 = 0xFEDCBA9876543210ull;
                         const double d0 = BitCast<double>(s.fpr[1].ps0);
@@ -717,16 +652,10 @@ void DirectedFpBoundaries(const BackendOptions& o, const char* name) {
                                                    : kind == 1 ? isa::FRsqrteFpscr(d0, initFpscr)
                                                    : kind == 2 ? isa::PsResFpscr({d0, d1}, initFpscr)
                                                                : isa::PsRsqrteFpscr({d0, d1}, initFpscr);
-                        State sr = s, sn = s;
-                        {
-                            isa::FpEnvScope env(sr.fpscr);
-                            RunIr(f, sr, h.refBus());
-                        }
-                        h.Enter(sn, offset);
+                        State sr;
+                        std::string diff;
+                        CHECK_MSG(DiffNoMem(h, f, offset, s, &diff, &sr), "%s kind %d: %s", name, kind, diff.c_str());
                         CHECK_EQ(sr.fpscr, wantFpscr);
-                        CHECK_EQ(sn.fpscr, wantFpscr);
-                        CHECK_EQ(sn.fpr[2].ps0, sr.fpr[2].ps0);
-                        CHECK_EQ(sn.fpr[2].ps1, sr.fpr[2].ps1);
                     }
                 }
             }
@@ -750,21 +679,16 @@ void DirectedFpBoundaries(const BackendOptions& o, const char* name) {
             CHECK_MSG(false, "%s fres-mul: %s", name, err.c_str());
             return;
         }
-        for (uint64_t x : kInputs) {
+        for (uint32_t i = 0; i < kNCoreSpecial; ++i) {
+            const uint64_t x = kSpecial[i];
             for (uint32_t rm = 0; rm < 8; ++rm) {
                 State s{};
                 s.fpscr = rm;
                 s.gpr[3] = static_cast<uint32_t>(x >> 32);
                 s.fpr[1].ps0 = x;
                 s.fpr[2].ps0 = 0x3FF0000000000000ull;  // 1.0 (non-NaN so frC's NaN wins)
-                State sr = s, sn = s;
-                {
-                    isa::FpEnvScope env(sr.fpscr);
-                    RunIr(f, sr, h.refBus());
-                }
-                h.Enter(sn, offset);
-                CHECK_EQ(sn.fpr[4].ps0, sr.fpr[4].ps0);
-                CHECK_EQ(sn.fpr[4].ps1, sr.fpr[4].ps1);
+                std::string diff;
+                CHECK_MSG(DiffNoMem(h, f, offset, s, &diff), "%s fres-mul: %s", name, diff.c_str());
             }
         }
         h.MaybeReset();
@@ -794,13 +718,8 @@ void DirectedFpBoundaries(const BackendOptions& o, const char* name) {
                         State s{};
                         s.fpscr = rm;
                         s.fpr[1].ps0 = bits;
-                        State sr = s, sn = s;
-                        {
-                            isa::FpEnvScope env(sr.fpscr);
-                            RunIr(f, sr, h.refBus());
-                        }
-                        h.Enter(sn, offset);
-                        CHECK_EQ(sn.gpr[3], sr.gpr[3]);
+                        std::string diff;
+                        CHECK_MSG(DiffNoMem(h, f, offset, s, &diff), "%s d2s: %s", name, diff.c_str());
                     }
                 }
             }
@@ -842,18 +761,12 @@ void DirectedFpBoundaries(const BackendOptions& o, const char* name) {
                 s.fpr[3].ps0 = s.fpr[3].ps1 = vb;
             } else {
                 for (int k = 1; k <= 3; ++k) {
-                    s.fpr[k].ps0 = kInputs[rng.Below(sizeof kInputs / sizeof kInputs[0])];
-                    s.fpr[k].ps1 = kInputs[rng.Below(sizeof kInputs / sizeof kInputs[0])];
+                    s.fpr[k].ps0 = kSpecial[rng.Below(kNCoreSpecial)];
+                    s.fpr[k].ps1 = kSpecial[rng.Below(kNCoreSpecial)];
                 }
             }
-            State sr = s, sn = s;
-            {
-                isa::FpEnvScope env(sr.fpscr);
-                RunIr(f, sr, h.refBus());
-            }
-            h.Enter(sn, offset);
-            CHECK_EQ(sn.fpr[4].ps0, sr.fpr[4].ps0);
-            CHECK_EQ(sn.fpr[4].ps1, sr.fpr[4].ps1);
+            std::string diff;
+            CHECK_MSG(DiffNoMem(h, f, offset, s, &diff), "%s fma213 %s: %s", name, OpName(op), diff.c_str());
         }
         h.MaybeReset();
     }
@@ -956,6 +869,9 @@ TEST(backend_fp_psq_pack_unpack_boundaries) {
         b.Set(FprReg(3), b.Emit(Op::PsqUnpackF32, Type::V128, raw32));
         b.Exit(0x80002000u);
         const Function f = b.Finish();
+        uint32_t offset = 0;
+        std::string err;
+        REQUIRE(h.Compile(f, h.target(), &offset, &err));
 
         for (uint32_t fpscr = 0; fpscr < 8; ++fpscr) {
             for (size_t i = 0; i < std::size(doubles); ++i) {
@@ -972,10 +888,10 @@ TEST(backend_fp_psq_pack_unpack_boundaries) {
                 h.ref().Write(0x80010014u, &s1, 4);
                 h.ref().Write(0x80010018u, &s0, 4);
                 std::string diff;
-                CHECK_MSG(h.Differential(f, h.target(), s, &diff), "%s fpscr=%u i=%zu: %s", name, fpscr, i,
+                CHECK_MSG(h.DifferentialCompiled(f, offset, s, &diff), "%s fpscr=%u i=%zu: %s", name, fpscr, i,
                           diff.c_str());
             }
         }
     };
-    run(BackendOptions{}, "default");
+    for (const BackendConfig& cfg : BackendConfigs()) run(cfg.options, cfg.name);
 }

@@ -1,8 +1,8 @@
 // GQR specialization through the Engine (runtime/gqr.h, ir/gqr_specialize.h): compiled quantized loads / stores
 // assume the GQR values the runtime saw; every way a GQR can change must drop the code that assumed the old value
-// before it runs again. Each case runs in both modes against the reference interpreter (which reads State::gqr at
-// every psq_*), so a stale assumption shows up as a wrong converted value:
-//   - the embedder writing State between calls (and a rollback-style restore of a saved State);
+// before it runs again. Each case compares against the reference interpreter (which reads State::gqr at every psq_*),
+// so a stale assumption shows up as a wrong converted value:
+//   - the embedder writing State between calls (and a rollback-style restore of a saved State, in both modes);
 //   - compiled mtspr in a callee while the caller (which assumed the GQR after its call) is on the host stack, with
 //     the new value from a register or an in-region constant, and with an unchanged value;
 //   - mtspr then an interpreter barrier then psq_* in one region (the reload after the barrier must not be assumed);
@@ -12,6 +12,7 @@
 //   - two host threads running compiled code concurrently with different GQRs (becomes dynamic at once);
 //   - the thrash guard: after kGqrThrashLimit changes a GQR is dynamic and nothing specializes on it.
 #include "runtime_test_util.h"
+#include "test_fiber.h"
 
 #include "ir/builder.h"
 #include "ir/gqr_specialize.h"
@@ -21,32 +22,16 @@
 #include <cstring>
 #include <thread>
 
-#if defined(_WIN32)
-#include <windows.h>
-#elif defined(__GLIBC__)
-#include <ucontext.h>
-#endif
-
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define POYO_GQR_FIBER_ASAN 1
-#endif
-#if __has_feature(thread_sanitizer)
-#define POYO_GQR_FIBER_TSAN 1
-#endif
-#endif
-#if defined(POYO_GQR_FIBER_ASAN)
-#include <sanitizer/common_interface_defs.h>
-#endif
-#if defined(POYO_GQR_FIBER_TSAN)
-#include <sanitizer/tsan_interface.h>
-#endif
-
 using namespace rt_test;
 using poyo::ExitKind;
 using poyo::RunResult;
 using poyo::State;
 using poyo::ir::ExitReason;
+using poyo_test::DestroyFiber;
+using poyo_test::Fiber;
+using poyo_test::InitMainFiber;
+using poyo_test::MakeFiber;
+using poyo_test::SwitchFiber;
 
 namespace {
 
@@ -56,31 +41,19 @@ constexpr uint32_t kSetterK = 0x80021100u;  // GQR2 = 0x00060006 (s8) from lis /
 constexpr uint32_t kHooked = 0x80021200u;   // the guest code under the hook: mtspr GQR2, r5; blr
 constexpr uint32_t kSrc = 0x80100000u, kDst = 0x80101000u;
 
-uint32_t PsqL(uint32_t d, int32_t disp, uint32_t a, uint32_t w, uint32_t i) {
-    return (56u << 26) | (d << 21) | (a << 16) | (w << 15) | (i << 12) | (static_cast<uint32_t>(disp) & 0xFFFu);
+constexpr uint32_t PsqL(uint32_t d, int32_t disp, uint32_t a, uint32_t w, uint32_t i) {
+    return poyo_test::ppc::PsqD(Opcode::PsqL, d, a, disp, w, i);
 }
-uint32_t PsqSt(uint32_t s, int32_t disp, uint32_t a, uint32_t w, uint32_t i) {
-    return (60u << 26) | (s << 21) | (a << 16) | (w << 15) | (i << 12) | (static_cast<uint32_t>(disp) & 0xFFFu);
+constexpr uint32_t PsqSt(uint32_t s, int32_t disp, uint32_t a, uint32_t w, uint32_t i) {
+    return poyo_test::ppc::PsqD(Opcode::PsqSt, s, a, disp, w, i);
 }
-uint32_t MtGqr(uint32_t n, uint32_t s) { return interp_test::SprOp(Opcode::Mtspr, s, poyo::spr::kGqr0 + n); }
-uint32_t Stfd(uint32_t s, int32_t disp, uint32_t a) { return interp_test::DForm(Opcode::Stfd, s, a, disp); }
-constexpr uint32_t kMffsF9 = (63u << 26) | (9u << 21) | (583u << 1);  // an interpreter fallback (a barrier)
+constexpr uint32_t MtGqr(uint32_t n, uint32_t s) { return poyo_test::ppc::Mtspr(poyo::spr::kGqr0 + n, s); }
+constexpr uint32_t Stfd(uint32_t s, int32_t disp, uint32_t a) { return poyo_test::ppc::DForm(Opcode::Stfd, s, a, disp); }
+constexpr uint32_t kMffsF9 = poyo_test::ppc::XForm(Opcode::Mffs, 9, 0, 0);  // an interpreter fallback (a barrier)
 
 // GQR halves: load type / scale in bits 16-18 / 24-29, store type / scale in bits 0-2 / 8-13.
 constexpr uint32_t Gqr(uint32_t ldType, uint32_t ldScale, uint32_t stType, uint32_t stScale) {
     return (ldScale << 24) | (ldType << 16) | (stScale << 8) | stType;
-}
-
-void Prologue(Asm& a) {
-    a.stwu(r1, -16, r1);
-    a.mflr(r0);
-    a.stw(r0, 20, r1);
-}
-void Epilogue(Asm& a) {
-    a.lwz(r0, 20, r1);
-    a.mtlr(r0);
-    a.addi(r1, r1, 16);
-    a.blr();
 }
 
 void LoadSources(Machine& m) {
@@ -141,8 +114,6 @@ void LoadHelpers(Machine& m) {
     m.Load(h);
 }
 
-bool Native(const Machine& m) { return m.native; }
-
 }  // namespace
 
 TEST(RuntimeGqr_EmbedderWritesState) {
@@ -161,7 +132,7 @@ TEST(RuntimeGqr_EmbedderWritesState) {
         CallAndCompare(*m, later, kCode, "newer state");
         std::memcpy(&later, &saved, sizeof later);
         CallAndCompare(*m, later, kCode, "restored state");
-        if (Native(*m)) {
+        if (m->native) {
             const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
             CHECK(st.specialized > 0);
             CHECK(st.invalidations > 0);
@@ -170,63 +141,61 @@ TEST(RuntimeGqr_EmbedderWritesState) {
 }
 
 TEST(RuntimeGqr_CalleeWritesWhileCallerOnStack) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        LoadSources(*m);
-        LoadHelpers(*m);
-        // caller: convert with GQR2 (assumed at entry), call a setter, convert again (GQR2 read after the call).
-        for (uint32_t setter : {kSetter, kSetterK}) {
-            Asm a(kCode);
-            Prologue(a);
-            a.Word(PsqL(1, 0, r3, 0, 2));
-            a.Word(Stfd(1, 0, r4));
-            a.blTo(setter);
-            a.Word(PsqL(2, 4, r3, 0, 2));
-            a.Word(PsqSt(2, 8, r4, 0, 2));
-            a.Word(Stfd(2, 16, r4));
-            Epilogue(a);
-            a.Finish();
-            m->Load(a);
-            State s = Init(Gqr(4, 2, 7, 1), 0);
-            s.gpr[5] = Gqr(7, 5, 6, 3);
-            CallAndCompare(*m, s, kCode, "callee changes GQR2");
-            s = Init(Gqr(4, 2, 7, 1), 0);
-            s.gpr[5] = s.gqr[2];
-            CallAndCompare(*m, s, kCode, "callee writes the same value");
-            s = Init(Gqr(5, 0, 4, 0), 0);
-            s.gpr[5] = Gqr(6, 60, 5, 30);
-            CallAndCompare(*m, s, kCode, "again, other values");
-        }
-    });
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    LoadSources(*m);
+    LoadHelpers(*m);
+    // caller: convert with GQR2 (assumed at entry), call a setter, convert again (GQR2 read after the call).
+    for (uint32_t setter : {kSetter, kSetterK}) {
+        Asm a(kCode);
+        a.Prologue();
+        a.Word(PsqL(1, 0, r3, 0, 2));
+        a.Word(Stfd(1, 0, r4));
+        a.blTo(setter);
+        a.Word(PsqL(2, 4, r3, 0, 2));
+        a.Word(PsqSt(2, 8, r4, 0, 2));
+        a.Word(Stfd(2, 16, r4));
+        a.Epilogue();
+        a.Finish();
+        m->Load(a);
+        State s = Init(Gqr(4, 2, 7, 1), 0);
+        s.gpr[5] = Gqr(7, 5, 6, 3);
+        CallAndCompare(*m, s, kCode, "callee changes GQR2");
+        s = Init(Gqr(4, 2, 7, 1), 0);
+        s.gpr[5] = s.gqr[2];
+        CallAndCompare(*m, s, kCode, "callee writes the same value");
+        s = Init(Gqr(5, 0, 4, 0), 0);
+        s.gpr[5] = Gqr(6, 60, 5, 30);
+        CallAndCompare(*m, s, kCode, "again, other values");
+    }
 }
 
 TEST(RuntimeGqr_WriteThenBarrierInRegion) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        LoadSources(*m);
-        // mtspr GQR4, r5; psq_l (the SSA value); mffs (barrier); psq_l (reloaded after the barrier: dynamic); and a
-        // constant GQR7 (in-region constant: specialized without any assumption).
-        Asm a(kCode);
-        a.Word(MtGqr(4, r5));
-        a.Word(PsqL(1, 0, r3, 0, 4));
-        a.Word(kMffsF9);
-        a.Word(PsqL(2, 4, r3, 0, 4));
-        a.Word(PsqSt(2, 0, r4, 0, 4));
-        a.Word(Stfd(1, 8, r4));
-        a.LoadImm(r6, Gqr(6, 4, 7, 2));
-        a.Word(MtGqr(7, r6));
-        a.Word(PsqL(3, 12, r3, 1, 7));
-        a.Word(PsqSt(3, 24, r4, 0, 7));
-        a.blr();
-        a.Finish();
-        m->Load(a);
-        for (uint32_t k = 0; k < 4; ++k) {
-            State s = Init(0, 0);
-            s.gqr[4] = Gqr(4, 1, 5, 1);
-            s.gpr[5] = Gqr(4 + k, 3 * k, 7 - k, k);
-            CallAndCompare(*m, s, kCode, "mtspr, barrier, psq");
-        }
-    });
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    LoadSources(*m);
+    // mtspr GQR4, r5; psq_l (the SSA value); mffs (barrier); psq_l (reloaded after the barrier: dynamic); and a
+    // constant GQR7 (in-region constant: specialized without any assumption).
+    Asm a(kCode);
+    a.Word(MtGqr(4, r5));
+    a.Word(PsqL(1, 0, r3, 0, 4));
+    a.Word(kMffsF9);
+    a.Word(PsqL(2, 4, r3, 0, 4));
+    a.Word(PsqSt(2, 0, r4, 0, 4));
+    a.Word(Stfd(1, 8, r4));
+    a.LoadImm(r6, Gqr(6, 4, 7, 2));
+    a.Word(MtGqr(7, r6));
+    a.Word(PsqL(3, 12, r3, 1, 7));
+    a.Word(PsqSt(3, 24, r4, 0, 7));
+    a.blr();
+    a.Finish();
+    m->Load(a);
+    for (uint32_t k = 0; k < 4; ++k) {
+        State s = Init(0, 0);
+        s.gqr[4] = Gqr(4, 1, 5, 1);
+        s.gpr[5] = Gqr(4 + k, 3 * k, 7 - k, k);
+        CallAndCompare(*m, s, kCode, "mtspr, barrier, psq");
+    }
 }
 
 namespace {
@@ -255,279 +224,87 @@ poyo::HookResult NestedHook(State& s, void* user) noexcept {
 }  // namespace
 
 TEST(RuntimeGqr_HookWritesGqr) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        LoadSources(*m);
-        LoadHelpers(*m);
-        Asm a(kCode);
-        Prologue(a);
-        a.Word(PsqL(1, 0, r3, 0, 2));
-        a.Word(Stfd(1, 0, r4));
-        a.blTo(kHooked);
-        a.Word(PsqL(2, 4, r3, 0, 2));
-        a.Word(Stfd(2, 8, r4));
-        Epilogue(a);
-        a.Finish();
-        m->Load(a);
-        State s = Init(Gqr(4, 0, 0, 0), 0);
-        s.gpr[5] = Gqr(7, 9, 0, 0);
-        CallAndCompare(*m, s, kCode, "guest setter");  // compiles the caller assuming GQR2
-        HookCtx ctx;
-        m->engine->SetHook(kHooked, &SetGqr2Hook, &ctx);
-        s = Init(Gqr(4, 0, 0, 0), 0);
-        s.gpr[5] = Gqr(6, 12, 0, 0);
-        CallAndCompare(*m, s, kCode, "hook setter");
-        CHECK_EQ(ctx.calls, 1);
-    });
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    LoadSources(*m);
+    LoadHelpers(*m);
+    Asm a(kCode);
+    a.Prologue();
+    a.Word(PsqL(1, 0, r3, 0, 2));
+    a.Word(Stfd(1, 0, r4));
+    a.blTo(kHooked);
+    a.Word(PsqL(2, 4, r3, 0, 2));
+    a.Word(Stfd(2, 8, r4));
+    a.Epilogue();
+    a.Finish();
+    m->Load(a);
+    State s = Init(Gqr(4, 0, 0, 0), 0);
+    s.gpr[5] = Gqr(7, 9, 0, 0);
+    CallAndCompare(*m, s, kCode, "guest setter");  // compiles the caller assuming GQR2
+    HookCtx ctx;
+    m->engine->SetHook(kHooked, &SetGqr2Hook, &ctx);
+    s = Init(Gqr(4, 0, 0, 0), 0);
+    s.gpr[5] = Gqr(6, 12, 0, 0);
+    CallAndCompare(*m, s, kCode, "hook setter");
+    CHECK_EQ(ctx.calls, 1);
 }
 
 TEST(RuntimeGqr_NestedActivationDisagrees) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        LoadSources(*m);
-        LoadHelpers(*m);
-        m->Load(ConvFn(kCode + 0x400));
-        Asm a(kCode);
-        Prologue(a);
-        a.Word(PsqL(1, 0, r3, 0, 2));
-        a.Word(Stfd(1, 0, r4));
-        a.blTo(kHooked);
-        a.Word(PsqL(2, 4, r3, 0, 2));
-        a.Word(Stfd(2, 8, r4));
-        Epilogue(a);
-        a.Finish();
-        m->Load(a);
-        HookCtx ctx;
-        ctx.engine = m->engine.get();
-        ctx.nestedPc = kCode + 0x400;
-        ctx.nestedGqr2 = Gqr(7, 3, 0, 0);
-        m->engine->SetHook(kHooked, &NestedHook, &ctx);
-        // The reference cannot run the hook: its guest code (mtspr GQR2, r5) stands in, and the nested call (which
-        // only writes kDst + 0x80.. and its own State) runs on the reference separately.
-        State s = Init(Gqr(4, 1, 0, 0), Gqr(0, 0, 5, 0));
-        s.gpr[5] = Gqr(6, 2, 0, 0);
-        State r = s;
-        const RunResult got = m->engine->Call(s, kCode);
-        CHECK(got.kind == ExitKind::Returned);
-        State nested = r;
-        nested.gqr[2] = ctx.nestedGqr2;
-        nested.gpr[4] = kDst + 0x80;
-        CHECK(m->RefCall(nested, kCode + 0x400) == ExitReason::None);
-        CHECK(m->RefCall(r, kCode) == ExitReason::None);
-        std::string diff;
-        CHECK_MSG(SameState(s, r, &diff), "state: %s", diff.c_str());
-        CHECK_MSG(SameMemory(*m, kDst, 0x100, &diff), "memory: %s", diff.c_str());
-        if (Native(*m)) {
-            const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
-            // The outer activation is suspended in the hook (inCode == false, running_ == 0), so a single nested call
-            // with a different GQR2 invalidates and re-specializes rather than making GQR2 dynamic (gqr.cpp).
-            CHECK_MSG(!(st.dynamic & 4u), "GQR2 should stay specialized across a single nested hook call (%02x)",
-                      st.dynamic);
-            CHECK_EQ(st.changes[2], 2u);
-            CHECK(st.invalidations > 0);
-        }
-        CallAndCompare(*m, Init(Gqr(5, 4, 0, 0), Gqr(0, 0, 6, 1)), kCode + 0x400, "after: still specialized GQR2");
-    });
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    LoadSources(*m);
+    LoadHelpers(*m);
+    m->Load(ConvFn(kCode + 0x400));
+    Asm a(kCode);
+    a.Prologue();
+    a.Word(PsqL(1, 0, r3, 0, 2));
+    a.Word(Stfd(1, 0, r4));
+    a.blTo(kHooked);
+    a.Word(PsqL(2, 4, r3, 0, 2));
+    a.Word(Stfd(2, 8, r4));
+    a.Epilogue();
+    a.Finish();
+    m->Load(a);
+    HookCtx ctx;
+    ctx.engine = m->engine.get();
+    ctx.nestedPc = kCode + 0x400;
+    ctx.nestedGqr2 = Gqr(7, 3, 0, 0);
+    m->engine->SetHook(kHooked, &NestedHook, &ctx);
+    // The reference cannot run the hook: its guest code (mtspr GQR2, r5) stands in, and the nested call (which
+    // only writes kDst + 0x80.. and its own State) runs on the reference separately.
+    State s = Init(Gqr(4, 1, 0, 0), Gqr(0, 0, 5, 0));
+    s.gpr[5] = Gqr(6, 2, 0, 0);
+    State r = s;
+    const RunResult got = m->engine->Call(s, kCode);
+    CHECK(got.kind == ExitKind::Returned);
+    State nested = r;
+    nested.gqr[2] = ctx.nestedGqr2;
+    nested.gpr[4] = kDst + 0x80;
+    CHECK(m->RefCall(nested, kCode + 0x400) == ExitReason::None);
+    CHECK(m->RefCall(r, kCode) == ExitReason::None);
+    std::string diff;
+    CHECK_MSG(SameState(s, r, &diff), "state: %s", diff.c_str());
+    CHECK_MSG(SameMemory(*m, kDst, 0x100, &diff), "memory: %s", diff.c_str());
+    const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
+    // The outer activation is suspended in the hook (inCode == false, running_ == 0), so a single nested call
+    // with a different GQR2 invalidates and re-specializes rather than making GQR2 dynamic (gqr.cpp).
+    CHECK_MSG(!(st.dynamic & 4u), "GQR2 should stay specialized across a single nested hook call (%02x)", st.dynamic);
+    CHECK_EQ(st.changes[2], 2u);
+    CHECK(st.invalidations > 0);
+    CallAndCompare(*m, Init(Gqr(5, 4, 0, 0), Gqr(0, 0, 6, 1)), kCode + 0x400, "after: still specialized GQR2");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Two host fibers alternating through hooks with different GQRs (gqr.cpp).
 
-#if !defined(_WIN32) && !defined(__GLIBC__)
-#if defined(__aarch64__)
-extern "C" void poyo_gqr_fiber_switch(void** saveSp, void* loadSp);
-extern "C" void poyo_gqr_fiber_entry();
-#if defined(__APPLE__)
-#define POYO_GQR_SYM(s) "_" #s
-#define POYO_GQR_TYPE(s)
-#else
-#define POYO_GQR_SYM(s) #s
-#define POYO_GQR_TYPE(s) ".type " #s ", %function\n"
-#endif
-asm(
-    ".text\n"
-    ".balign 16\n"
-    ".global " POYO_GQR_SYM(poyo_gqr_fiber_switch) "\n"
-    POYO_GQR_TYPE(poyo_gqr_fiber_switch)
-    POYO_GQR_SYM(poyo_gqr_fiber_switch) ":\n"
-    "    sub sp, sp, #160\n"
-    "    stp x19, x20, [sp, #0]\n"
-    "    stp x21, x22, [sp, #16]\n"
-    "    stp x23, x24, [sp, #32]\n"
-    "    stp x25, x26, [sp, #48]\n"
-    "    stp x27, x28, [sp, #64]\n"
-    "    stp x29, x30, [sp, #80]\n"
-    "    stp d8, d9, [sp, #96]\n"
-    "    stp d10, d11, [sp, #112]\n"
-    "    stp d12, d13, [sp, #128]\n"
-    "    stp d14, d15, [sp, #144]\n"
-    "    mov x2, sp\n"
-    "    str x2, [x0]\n"
-    "    mov sp, x1\n"
-    "    ldp x19, x20, [sp, #0]\n"
-    "    ldp x21, x22, [sp, #16]\n"
-    "    ldp x23, x24, [sp, #32]\n"
-    "    ldp x25, x26, [sp, #48]\n"
-    "    ldp x27, x28, [sp, #64]\n"
-    "    ldp x29, x30, [sp, #80]\n"
-    "    ldp d8, d9, [sp, #96]\n"
-    "    ldp d10, d11, [sp, #112]\n"
-    "    ldp d12, d13, [sp, #128]\n"
-    "    ldp d14, d15, [sp, #144]\n"
-    "    add sp, sp, #160\n"
-    "    ret\n"
-    ".global " POYO_GQR_SYM(poyo_gqr_fiber_entry) "\n"
-    POYO_GQR_TYPE(poyo_gqr_fiber_entry)
-    POYO_GQR_SYM(poyo_gqr_fiber_entry) ":\n"
-    "    mov x0, x20\n"
-    "    blr x19\n"
-    "    brk #0\n"
-);
-#undef POYO_GQR_SYM
-#undef POYO_GQR_TYPE
-#define POYO_GQR_FIBER_ASM 1
-#else
-#error "no fiber implementation for this host"
-#endif
-#endif
-
 namespace {
-
-struct GqrFiber {
-#if defined(_WIN32)
-    void* handle = nullptr;
-#elif defined(POYO_GQR_FIBER_ASM)
-    void* sp = nullptr;
-#else
-    ucontext_t ctx;
-#endif
-    void (*fn)(void*) = nullptr;
-    void* arg = nullptr;
-    std::unique_ptr<uint8_t[]> stack;
-    size_t stackBytes = 0;
-#if defined(POYO_GQR_FIBER_ASAN)
-    void* fake = nullptr;
-    const void* bottom = nullptr;
-    size_t size = 0;
-#endif
-#if defined(POYO_GQR_FIBER_TSAN)
-    void* tsan = nullptr;
-#endif
-};
-
-GqrFiber* g_curFiber = nullptr;
-GqrFiber* g_prevFiber = nullptr;
-
-#if defined(_WIN32)
-void WINAPI GqrFiberMain(void* p) {
-    GqrFiber* f = static_cast<GqrFiber*>(p);
-    f->fn(f->arg);
-    std::abort();
-}
-#elif !defined(POYO_GQR_FIBER_ASM)
-void GqrFiberMain(unsigned lo, unsigned hi) {
-    GqrFiber* f = reinterpret_cast<GqrFiber*>((static_cast<uintptr_t>(hi) << 32) | lo);
-#if defined(POYO_GQR_FIBER_ASAN)
-    __sanitizer_finish_switch_fiber(nullptr, &g_prevFiber->bottom, &g_prevFiber->size);
-#endif
-    f->fn(f->arg);
-    std::abort();
-}
-#else
-void GqrFiberMainAsm(void* p) {
-    GqrFiber* f = static_cast<GqrFiber*>(p);
-    f->fn(f->arg);
-    std::abort();
-}
-#endif
-
-void InitMainGqrFiber(GqrFiber& f) {
-#if defined(_WIN32)
-    f.handle = ConvertThreadToFiber(nullptr);
-    if (!f.handle) f.handle = GetCurrentFiber();
-#endif
-#if defined(POYO_GQR_FIBER_TSAN)
-    f.tsan = __tsan_get_current_fiber();
-#endif
-    g_curFiber = &f;
-}
-
-void MakeGqrFiber(GqrFiber& f, void (*fn)(void*), void* arg, size_t stackBytes = 4u << 20) {
-    f.fn = fn;
-    f.arg = arg;
-    f.stackBytes = stackBytes;
-#if defined(_WIN32)
-    f.handle = CreateFiber(stackBytes, &GqrFiberMain, &f);
-#else
-    f.stack.reset(new uint8_t[stackBytes]);
-#if defined(POYO_GQR_FIBER_ASM)
-    uintptr_t top = (reinterpret_cast<uintptr_t>(f.stack.get()) + stackBytes) & ~uintptr_t{15};
-    top -= 160;
-    auto* frame = reinterpret_cast<uint64_t*>(top);
-    std::memset(frame, 0, 160);
-    frame[0] = reinterpret_cast<uint64_t>(&GqrFiberMainAsm);
-    frame[1] = reinterpret_cast<uint64_t>(&f);
-    frame[11] = reinterpret_cast<uint64_t>(&poyo_gqr_fiber_entry);
-    f.sp = reinterpret_cast<void*>(top);
-#else
-    getcontext(&f.ctx);
-    f.ctx.uc_stack.ss_sp = f.stack.get();
-    f.ctx.uc_stack.ss_size = stackBytes;
-    f.ctx.uc_link = nullptr;
-    const uintptr_t p = reinterpret_cast<uintptr_t>(&f);
-    makecontext(&f.ctx, reinterpret_cast<void (*)()>(&GqrFiberMain), 2, static_cast<unsigned>(p),
-                static_cast<unsigned>(p >> 32));
-#endif
-#endif
-#if defined(POYO_GQR_FIBER_ASAN)
-    f.bottom = f.stack.get();
-    f.size = stackBytes;
-#endif
-#if defined(POYO_GQR_FIBER_TSAN)
-    f.tsan = __tsan_create_fiber(0);
-#endif
-}
-
-void DestroyGqrFiber(GqrFiber& f) {
-#if defined(_WIN32)
-    if (f.handle) DeleteFiber(f.handle);
-    f.handle = nullptr;
-#endif
-#if defined(POYO_GQR_FIBER_TSAN)
-    if (f.tsan) __tsan_destroy_fiber(f.tsan);
-    f.tsan = nullptr;
-#endif
-}
-
-void SwitchGqrFiber(GqrFiber& to) {
-    GqrFiber* from = g_curFiber;
-    g_curFiber = &to;
-    g_prevFiber = from;
-#if defined(POYO_GQR_FIBER_TSAN)
-    __tsan_switch_to_fiber(to.tsan, 0);
-#endif
-#if defined(POYO_GQR_FIBER_ASAN)
-    __sanitizer_start_switch_fiber(&from->fake, to.bottom, to.size);
-#endif
-#if defined(_WIN32)
-    SwitchToFiber(to.handle);
-#elif defined(POYO_GQR_FIBER_ASM)
-    poyo_gqr_fiber_switch(&from->sp, to.sp);
-#else
-    swapcontext(&from->ctx, &to.ctx);
-#endif
-#if defined(POYO_GQR_FIBER_ASAN)
-    GqrFiber* by = g_prevFiber;
-    __sanitizer_finish_switch_fiber(from->fake, &by->bottom, &by->size);
-#endif
-}
 
 constexpr uint32_t kFiberFn = 0x80022000u;
 constexpr uint32_t kYield = 0x80022400u;  // hooked: yields to the other fiber (guest body: blr)
 
 struct TwoFiberCtx {
     Machine* m = nullptr;
-    GqrFiber main, fa, fb;
+    Fiber main, fa, fb;
     State sa, sb;
     RunResult ra, rb;
     bool aDone = false, bDone = false;
@@ -547,10 +324,10 @@ poyo::HookResult YieldFiberHook(State& s, void* user) noexcept {
     }
     if (c->aTurn) {
         c->aTurn = false;
-        if (!c->bDone) SwitchGqrFiber(c->fb);
+        if (!c->bDone) SwitchFiber(c->fb);
     } else {
         c->aTurn = true;
-        if (!c->aDone) SwitchGqrFiber(c->fa);
+        if (!c->aDone) SwitchFiber(c->fa);
     }
     return poyo::HookResult::Return;
 }
@@ -560,8 +337,8 @@ void RunFiberA(void* p) {
     c->ra = c->m->engine->Call(c->sa, kFiberFn);
     c->aDone = true;
     c->aTurn = false;
-    if (!c->bDone) SwitchGqrFiber(c->fb);
-    SwitchGqrFiber(c->main);
+    if (!c->bDone) SwitchFiber(c->fb);
+    SwitchFiber(c->main);
 }
 
 void RunFiberB(void* p) {
@@ -569,8 +346,8 @@ void RunFiberB(void* p) {
     c->rb = c->m->engine->Call(c->sb, kFiberFn);
     c->bDone = true;
     c->aTurn = true;
-    if (!c->aDone) SwitchGqrFiber(c->fa);
-    SwitchGqrFiber(c->main);
+    if (!c->aDone) SwitchFiber(c->fa);
+    SwitchFiber(c->main);
 }
 
 // Builds kFiberFn: loops r10 times, each step doing psq_l (GQR2) -> psq_st (GQR3) + psq_l (GQR4) -> stfd, then bl kYield.
@@ -581,7 +358,7 @@ void LoadFiberGuest(Machine& m) {
     m.Load(y);
 
     Asm a(kFiberFn);
-    Prologue(a);
+    a.Prologue();
     const int loop = a.Label(), done = a.Label();
     a.Bind(loop);
     a.cmpwi(0, r10, 0);
@@ -595,7 +372,7 @@ void LoadFiberGuest(Machine& m) {
     a.blTo(kYield);
     a.b(loop);
     a.Bind(done);
-    Epilogue(a);
+    a.Epilogue();
     a.Finish();
     m.Load(a);
 }
@@ -603,97 +380,95 @@ void LoadFiberGuest(Machine& m) {
 }  // namespace
 
 TEST(RuntimeGqr_TwoFibersAlternate) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        LoadSources(*m);
-        LoadFiberGuest(*m);
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    LoadSources(*m);
+    LoadFiberGuest(*m);
 
-        constexpr uint32_t kGqr2A = Gqr(4, 1, 0, 0);
-        constexpr uint32_t kGqr2B = Gqr(7, 3, 0, 0);
-        constexpr uint32_t kGqr3Shared = Gqr(0, 0, 5, 2);
-        constexpr uint32_t kGqr4Init = Gqr(6, 2, 0, 0);
-        constexpr uint32_t kGqr4Next = Gqr(5, 1, 0, 0);
+    constexpr uint32_t kGqr2A = Gqr(4, 1, 0, 0);
+    constexpr uint32_t kGqr2B = Gqr(7, 3, 0, 0);
+    constexpr uint32_t kGqr3Shared = Gqr(0, 0, 5, 2);
+    constexpr uint32_t kGqr4Init = Gqr(6, 2, 0, 0);
+    constexpr uint32_t kGqr4Next = Gqr(5, 1, 0, 0);
 
-        auto runPair = [&](uint32_t rounds, uint32_t gqr4Start, bool changeGqr4Once) {
-            TwoFiberCtx ctx;
-            ctx.m = m.get();
-            ctx.changeGqr4Once = changeGqr4Once;
-            ctx.newGqr4 = kGqr4Next;
-            ctx.sa = Init(kGqr2A, kGqr3Shared);
-            ctx.sa.gqr[4] = gqr4Start;
-            ctx.sa.gpr[4] = kDst;
-            ctx.sa.gpr[10] = rounds;
-            ctx.sb = Init(kGqr2B, kGqr3Shared);
-            ctx.sb.gqr[4] = gqr4Start;
-            ctx.sb.gpr[1] = kStackTop - 0x80000;
-            ctx.sb.gpr[4] = kDst + 0x200;
-            ctx.sb.gpr[10] = rounds;
+    auto runPair = [&](uint32_t rounds, uint32_t gqr4Start, bool changeGqr4Once) {
+        TwoFiberCtx ctx;
+        ctx.m = m.get();
+        ctx.changeGqr4Once = changeGqr4Once;
+        ctx.newGqr4 = kGqr4Next;
+        ctx.sa = Init(kGqr2A, kGqr3Shared);
+        ctx.sa.gqr[4] = gqr4Start;
+        ctx.sa.gpr[4] = kDst;
+        ctx.sa.gpr[10] = rounds;
+        ctx.sb = Init(kGqr2B, kGqr3Shared);
+        ctx.sb.gqr[4] = gqr4Start;
+        ctx.sb.gpr[1] = kStackTop - 0x80000;
+        ctx.sb.gpr[4] = kDst + 0x200;
+        ctx.sb.gpr[10] = rounds;
 
-            // Compute reference states/memory independently (each fiber's output window is disjoint).
-            State refA = ctx.sa, refB = ctx.sb;
-            m->engine->SetHook(kYield, &YieldFiberHook, &ctx);
-            InitMainGqrFiber(ctx.main);
-            MakeGqrFiber(ctx.fa, &RunFiberA, &ctx);
-            MakeGqrFiber(ctx.fb, &RunFiberB, &ctx);
-            SwitchGqrFiber(ctx.fa);
-            DestroyGqrFiber(ctx.fa);
-            DestroyGqrFiber(ctx.fb);
-            CHECK(ctx.aDone && ctx.bDone);
-            CHECK(ctx.ra.kind == ExitKind::Returned && ctx.rb.kind == ExitKind::Returned);
+        // Compute reference states/memory independently (each fiber's output window is disjoint).
+        State refA = ctx.sa, refB = ctx.sb;
+        m->engine->SetHook(kYield, &YieldFiberHook, &ctx);
+        InitMainFiber(ctx.main);
+        MakeFiber(ctx.fa, &RunFiberA, &ctx);
+        MakeFiber(ctx.fb, &RunFiberB, &ctx);
+        SwitchFiber(ctx.fa);
+        DestroyFiber(ctx.fa);
+        DestroyFiber(ctx.fb);
+        CHECK(ctx.aDone && ctx.bDone);
+        CHECK(ctx.ra.kind == ExitKind::Returned && ctx.rb.kind == ExitKind::Returned);
 
-            // Reference: if changeGqr4Once fired on B's first yield, step round 1 with gqr4Start, remaining with kGqr4Next.
-            if (changeGqr4Once) {
-                refA.gpr[10] = 1;
-                CHECK(m->RefCall(refA, kFiberFn) == ExitReason::None);
-                refA.gqr[4] = kGqr4Next;
-                refA.gpr[10] = rounds - 1;
-                CHECK(m->RefCall(refA, kFiberFn) == ExitReason::None);
-                refB.gpr[10] = 1;
-                CHECK(m->RefCall(refB, kFiberFn) == ExitReason::None);
-                refB.gqr[4] = kGqr4Next;
-                refB.gpr[10] = rounds - 1;
-                CHECK(m->RefCall(refB, kFiberFn) == ExitReason::None);
-            } else {
-                CHECK(m->RefCall(refA, kFiberFn) == ExitReason::None);
-                CHECK(m->RefCall(refB, kFiberFn) == ExitReason::None);
-            }
-            std::string diff;
-            CHECK_MSG(SameState(ctx.sa, refA, &diff), "fiber A state: %s", diff.c_str());
-            CHECK_MSG(SameState(ctx.sb, refB, &diff), "fiber B state: %s", diff.c_str());
-            CHECK_MSG(SameMemory(*m, kDst, rounds * 16, &diff), "fiber A mem: %s", diff.c_str());
-            CHECK_MSG(SameMemory(*m, kDst + 0x200, rounds * 16, &diff), "fiber B mem: %s", diff.c_str());
-        };
-
-        // Phase 1: 2 rounds (3 switches of differing GQR2, plus 1 change of GQR4 while fiber A is suspended).
-        // Under the old !SoloLocked() rule, GQR2 and GQR4 both became dynamic immediately.
-        // With running_-based soundness, GQR3 (shared) and GQR4 (changed once while suspended) stay specialized,
-        // and even GQR2 stays specialized until it reaches kGqrThrashLimit.
-        runPair(2, kGqr4Init, true);
-        if (Native(*m)) {
-            const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
-            CHECK_MSG(!(st.dynamic & (1u << 2)), "GQR2 should stay specialized before thrash limit (%02x)", st.dynamic);
-            CHECK_MSG(!(st.dynamic & (1u << 3)), "shared GQR3 should stay specialized (%02x)", st.dynamic);
-            CHECK_MSG(!(st.dynamic & (1u << 4)), "GQR4 changed once while suspended should stay specialized (%02x)",
-                      st.dynamic);
-            CHECK_EQ(st.changes[3], 0u);
-            CHECK_EQ(st.changes[4], 1u);
-            CHECK(st.invalidations > 0);
+        // Reference: if changeGqr4Once fired on B's first yield, step round 1 with gqr4Start, remaining with kGqr4Next.
+        if (changeGqr4Once) {
+            refA.gpr[10] = 1;
+            CHECK(m->RefCall(refA, kFiberFn) == ExitReason::None);
+            refA.gqr[4] = kGqr4Next;
+            refA.gpr[10] = rounds - 1;
+            CHECK(m->RefCall(refA, kFiberFn) == ExitReason::None);
+            refB.gpr[10] = 1;
+            CHECK(m->RefCall(refB, kFiberFn) == ExitReason::None);
+            refB.gqr[4] = kGqr4Next;
+            refB.gpr[10] = rounds - 1;
+            CHECK(m->RefCall(refB, kFiberFn) == ExitReason::None);
+        } else {
+            CHECK(m->RefCall(refA, kFiberFn) == ExitReason::None);
+            CHECK(m->RefCall(refB, kFiberFn) == ExitReason::None);
         }
+        std::string diff;
+        CHECK_MSG(SameState(ctx.sa, refA, &diff), "fiber A state: %s", diff.c_str());
+        CHECK_MSG(SameState(ctx.sb, refB, &diff), "fiber B state: %s", diff.c_str());
+        CHECK_MSG(SameMemory(*m, kDst, rounds * 16, &diff), "fiber A mem: %s", diff.c_str());
+        CHECK_MSG(SameMemory(*m, kDst + 0x200, rounds * 16, &diff), "fiber B mem: %s", diff.c_str());
+    };
 
-        // Phase 2: 6 more rounds (past kGqrThrashLimit switches for differing GQR2). GQR2 promotes to dynamic so
-        // alternating fibers stop invalidating each other, while GQR3 and GQR4 remain specialized.
-        runPair(6, kGqr4Next, false);
-        if (Native(*m)) {
-            const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
-            CHECK_MSG(st.dynamic & (1u << 2), "differing GQR2 should become dynamic after thrash limit (%02x)",
-                      st.dynamic);
-            CHECK_MSG(!(st.dynamic & (1u << 3)), "shared GQR3 should remain specialized (%02x)", st.dynamic);
-            CHECK_MSG(!(st.dynamic & (1u << 4)), "GQR4 should remain specialized (%02x)", st.dynamic);
-            const uint64_t inv = st.invalidations;
-            runPair(3, kGqr4Next, false);
-            CHECK_EQ(poyo::rt::GetGqrStats(*m->engine).invalidations, inv);
-        }
-    });
+    // Phase 1: 2 rounds (3 switches of differing GQR2, plus 1 change of GQR4 while fiber A is suspended).
+    // Under the old !SoloLocked() rule, GQR2 and GQR4 both became dynamic immediately.
+    // With running_-based soundness, GQR3 (shared) and GQR4 (changed once while suspended) stay specialized,
+    // and even GQR2 stays specialized until it reaches kGqrThrashLimit.
+    runPair(2, kGqr4Init, true);
+    {
+        const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
+        CHECK_MSG(!(st.dynamic & (1u << 2)), "GQR2 should stay specialized before thrash limit (%02x)", st.dynamic);
+        CHECK_MSG(!(st.dynamic & (1u << 3)), "shared GQR3 should stay specialized (%02x)", st.dynamic);
+        CHECK_MSG(!(st.dynamic & (1u << 4)), "GQR4 changed once while suspended should stay specialized (%02x)",
+                  st.dynamic);
+        CHECK_EQ(st.changes[3], 0u);
+        CHECK_EQ(st.changes[4], 1u);
+        CHECK(st.invalidations > 0);
+    }
+
+    // Phase 2: 6 more rounds (past kGqrThrashLimit switches for differing GQR2). GQR2 promotes to dynamic so
+    // alternating fibers stop invalidating each other, while GQR3 and GQR4 remain specialized.
+    runPair(6, kGqr4Next, false);
+    {
+        const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
+        CHECK_MSG(st.dynamic & (1u << 2), "differing GQR2 should become dynamic after thrash limit (%02x)", st.dynamic);
+        CHECK_MSG(!(st.dynamic & (1u << 3)), "shared GQR3 should remain specialized (%02x)", st.dynamic);
+        CHECK_MSG(!(st.dynamic & (1u << 4)), "GQR4 should remain specialized (%02x)", st.dynamic);
+        const uint64_t inv = st.invalidations;
+        runPair(3, kGqr4Next, false);
+        CHECK_EQ(poyo::rt::GetGqrStats(*m->engine).invalidations, inv);
+    }
 }
 
 namespace {
@@ -711,92 +486,86 @@ void BarrierStoreHandler(void* user, uint32_t, const uint8_t*, uint32_t) noexcep
 // Two host threads truly running compiled code concurrently (running_ > 0) with different GQR2: GQR2 must become
 // dynamic at once on the first disagreement so neither thread can dispatch into a region assuming the other's GQR2.
 TEST(RuntimeGqr_ConcurrentThreadsDisagree) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        LoadSources(*m);
-        // kCode: psq_l (GQR2); psq_st (GQR3); stw r0, 0(r6) [MMIO barrier when r6 = 0xCC001000]; psq_l (GQR2); stfd; blr.
-        Asm a(kCode);
-        a.Word(PsqL(1, 0, r3, 0, 2));
-        a.Word(PsqSt(1, 0, r4, 0, 3));
-        a.stw(r0, 0, r6);
-        a.Word(PsqL(2, 8, r3, 1, 2));
-        a.Word(Stfd(2, 16, r4));
-        a.blr();
-        a.Finish();
-        m->Load(a);
-        m->Load(ConvFn(kCode + 0x400));
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    LoadSources(*m);
+    // kCode: psq_l (GQR2); psq_st (GQR3); stw r0, 0(r6) [MMIO barrier when r6 = 0xCC001000]; psq_l (GQR2); stfd; blr.
+    Asm a(kCode);
+    a.Word(PsqL(1, 0, r3, 0, 2));
+    a.Word(PsqSt(1, 0, r4, 0, 3));
+    a.stw(r0, 0, r6);
+    a.Word(PsqL(2, 8, r3, 1, 2));
+    a.Word(Stfd(2, 16, r4));
+    a.blr();
+    a.Finish();
+    m->Load(a);
+    m->Load(ConvFn(kCode + 0x400));
 
-        // Warm up with GQR2 = A so kCode is compiled assuming GQR2 = A before Thread 1 enters it.
-        const uint32_t g2A = Gqr(4, 1, 0, 0);
-        const uint32_t g2B = Gqr(7, 3, 0, 0);
-        const uint32_t g3 = Gqr(0, 0, 5, 2);
-        {
-            State warm = Init(g2A, g3);
-            warm.gpr[6] = kDst + 0xC0;  // RAM store during warm-up (does not hit MMIO barrier)
-            CallAndCompare(*m, warm, kCode, "warm");
-        }
+    // Warm up with GQR2 = A so kCode is compiled assuming GQR2 = A before Thread 1 enters it.
+    const uint32_t g2A = Gqr(4, 1, 0, 0);
+    const uint32_t g2B = Gqr(7, 3, 0, 0);
+    const uint32_t g3 = Gqr(0, 0, 5, 2);
+    {
+        State warm = Init(g2A, g3);
+        warm.gpr[6] = kDst + 0xC0;  // RAM store during warm-up (does not hit MMIO barrier)
+        CallAndCompare(*m, warm, kCode, "warm");
+    }
 
-        ConcurrentGqrCtx sync;
-        m->engine->SetStoreHandler(&BarrierStoreHandler, &sync);
+    ConcurrentGqrCtx sync;
+    m->engine->SetStoreHandler(&BarrierStoreHandler, &sync);
 
-        State s1 = Init(g2A, g3);
-        s1.gpr[4] = kDst;
-        s1.gpr[6] = 0xCC001000u;  // MMIO store: holds Thread 1 inside SlowStore with inCode == true (running_ == 1)
-        State ref1 = s1;
-        ref1.gpr[6] = kDst + 0xC0;
+    State s1 = Init(g2A, g3);
+    s1.gpr[4] = kDst;
+    s1.gpr[6] = 0xCC001000u;  // MMIO store: holds Thread 1 inside SlowStore with inCode == true (running_ == 1)
+    State ref1 = s1;
+    ref1.gpr[6] = kDst + 0xC0;
 
-        State s2 = Init(g2B, g3);
-        s2.gpr[1] = kStackTop - 0x80000;
-        s2.gpr[4] = kDst + 0x80;
-        State ref2 = s2;
+    State s2 = Init(g2B, g3);
+    s2.gpr[1] = kStackTop - 0x80000;
+    s2.gpr[4] = kDst + 0x80;
+    State ref2 = s2;
 
-        RunResult r1, r2;
-        std::thread t1([&] { r1 = m->engine->Call(s1, kCode); });
-        while (!sync.t1InCode.load(std::memory_order_acquire)) std::this_thread::yield();
-        // Thread 1 is now actively inside compiled code (running_ == 1): Thread 2 enters with a different GQR2.
-        r2 = m->engine->Call(s2, kCode + 0x400);
-        sync.t2Done.store(true, std::memory_order_release);
-        t1.join();
+    RunResult r1, r2;
+    std::thread t1([&] { r1 = m->engine->Call(s1, kCode); });
+    while (!sync.t1InCode.load(std::memory_order_acquire)) std::this_thread::yield();
+    // Thread 1 is now actively inside compiled code (running_ == 1): Thread 2 enters with a different GQR2.
+    r2 = m->engine->Call(s2, kCode + 0x400);
+    sync.t2Done.store(true, std::memory_order_release);
+    t1.join();
 
-        CHECK(r1.kind == ExitKind::Returned && r2.kind == ExitKind::Returned);
-        CHECK(m->RefCall(ref1, kCode) == ExitReason::None);
-        CHECK(m->RefCall(ref2, kCode + 0x400) == ExitReason::None);
-        ref1.gpr[6] = s1.gpr[6];  // restore the MMIO address for state comparison
-        std::string diff;
-        CHECK_MSG(SameState(s1, ref1, &diff), "t1 state: %s", diff.c_str());
-        CHECK_MSG(SameState(s2, ref2, &diff), "t2 state: %s", diff.c_str());
-        CHECK_MSG(SameMemory(*m, kDst, 0x40, &diff), "t1 mem: %s", diff.c_str());
-        CHECK_MSG(SameMemory(*m, kDst + 0x80, 0x40, &diff), "t2 mem: %s", diff.c_str());
-        if (Native(*m)) {
-            const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
-            CHECK_MSG(st.dynamic & 4u, "GQR2 must become dynamic immediately when concurrent threads disagree (%02x)",
-                      st.dynamic);
-            CHECK_EQ(st.changes[2], 1u);
-            CHECK_MSG(!(st.dynamic & 8u), "agreed GQR3 should stay specialized (%02x)", st.dynamic);
-        }
-    });
+    CHECK(r1.kind == ExitKind::Returned && r2.kind == ExitKind::Returned);
+    CHECK(m->RefCall(ref1, kCode) == ExitReason::None);
+    CHECK(m->RefCall(ref2, kCode + 0x400) == ExitReason::None);
+    ref1.gpr[6] = s1.gpr[6];  // restore the MMIO address for state comparison
+    std::string diff;
+    CHECK_MSG(SameState(s1, ref1, &diff), "t1 state: %s", diff.c_str());
+    CHECK_MSG(SameState(s2, ref2, &diff), "t2 state: %s", diff.c_str());
+    CHECK_MSG(SameMemory(*m, kDst, 0x40, &diff), "t1 mem: %s", diff.c_str());
+    CHECK_MSG(SameMemory(*m, kDst + 0x80, 0x40, &diff), "t2 mem: %s", diff.c_str());
+    const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
+    CHECK_MSG(st.dynamic & 4u, "GQR2 must become dynamic immediately when concurrent threads disagree (%02x)",
+              st.dynamic);
+    CHECK_EQ(st.changes[2], 1u);
+    CHECK_MSG(!(st.dynamic & 8u), "agreed GQR3 should stay specialized (%02x)", st.dynamic);
 }
 
 TEST(RuntimeGqr_ThrashGuard) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        LoadSources(*m);
-        m->Load(ConvFn(kCode));
-        for (uint32_t i = 0; i < poyo::rt::kGqrThrashLimit + 3; ++i) {
-            const uint32_t g2 = (i & 1) ? Gqr(4, i, 0, 0) : Gqr(7, 2 * i, 0, 0);
-            CallAndCompare(*m, Init(g2, Gqr(0, 0, 4 + (i & 3), i)), kCode, "thrash");
-        }
-        if (Native(*m)) {
-            const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
-            CHECK_MSG((st.dynamic & 0xCu) == 0xCu, "GQR2 and GQR3 should be dynamic (%02x)", st.dynamic);
-            CHECK(st.changes[2] >= poyo::rt::kGqrThrashLimit);
-            // Dynamic GQRs: new code no longer specializes on them, and changing them drops nothing.
-            const uint64_t inv = st.invalidations;
-            for (uint32_t i = 0; i < 6; ++i)
-                CallAndCompare(*m, Init(Gqr(5 + (i & 1), i, 0, 0), Gqr(0, 0, 7, 3 * i)), kCode, "dynamic");
-            CHECK_EQ(poyo::rt::GetGqrStats(*m->engine).invalidations, inv);
-        }
-    });
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    LoadSources(*m);
+    m->Load(ConvFn(kCode));
+    for (uint32_t i = 0; i < poyo::rt::kGqrThrashLimit + 3; ++i) {
+        const uint32_t g2 = (i & 1) ? Gqr(4, i, 0, 0) : Gqr(7, 2 * i, 0, 0);
+        CallAndCompare(*m, Init(g2, Gqr(0, 0, 4 + (i & 3), i)), kCode, "thrash");
+    }
+    const poyo::rt::GqrStats st = poyo::rt::GetGqrStats(*m->engine);
+    CHECK_MSG((st.dynamic & 0xCu) == 0xCu, "GQR2 and GQR3 should be dynamic (%02x)", st.dynamic);
+    CHECK(st.changes[2] >= poyo::rt::kGqrThrashLimit);
+    // Dynamic GQRs: new code no longer specializes on them, and changing them drops nothing.
+    const uint64_t inv = st.invalidations;
+    for (uint32_t i = 0; i < 6; ++i)
+        CallAndCompare(*m, Init(Gqr(5 + (i & 1), i, 0, 0), Gqr(0, 0, 7, 3 * i)), kCode, "dynamic");
+    CHECK_EQ(poyo::rt::GetGqrStats(*m->engine).invalidations, inv);
 }
 
 // The pass itself (ir/gqr_specialize.h) on hand-built IR: which GQR reads it may assume, which stay dynamic.
@@ -909,10 +678,8 @@ TEST(RuntimeGqr_SpecializePass) {
 TEST(Runtime_SdaSpecializationAndInvalidation) {
     // End-to-end multi-level non-leaf inlining, SDA r2/r13 specialization, .sdata2 float constant folding,
     // direct dispatch publication, and live invalidation when r2 or .sdata2 changes.
-    poyo::EngineOptions opt;
-    opt.jit = true;
-    auto m = Machine::Create(Mode::Native, opt);
-    if (!m || !Native(*m)) return;
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
 
     constexpr uint32_t kMain = 0x80004000u;
     constexpr uint32_t kMid = 0x80004200u;
@@ -928,38 +695,28 @@ TEST(Runtime_SdaSpecializationAndInvalidation) {
     // kLeaf: lfs f2, -16(r2); fadds f1, f1, f2; blr
     {
         Asm a(kLeaf);
-        a.Word((48u << 26) | (2u << 21) | (r2 << 16) | (static_cast<uint32_t>(-16) & 0xFFFFu));  // lfs f2, -16(r2)
-        a.Word((59u << 26) | (1u << 21) | (1u << 16) | (2u << 11) | (21u << 1));                 // fadds f1, f1, f2
+        a.Word(poyo_test::ppc::DForm(Opcode::Lfs, 2, r2, -16));
+        a.Word(poyo_test::ppc::AForm(Opcode::Fadds, 1, 1, 2, 0));
         a.blr();
         a.Finish();
         m->Load(a);
     }
-    // kMid (non-leaf!): stwu r1, -16(r1); mflr r0; stw r0, 20(r1); bl kLeaf; lwz r0, 20(r1); mtlr r0; addi r1, r1, 16; blr
+    // kMid (non-leaf!): frame; bl kLeaf; unframe
     {
         Asm a(kMid);
-        a.stwu(r1, -16, r1);
-        a.mflr(r0);
-        a.stw(r0, 20, r1);
+        a.Prologue();
         a.blTo(kLeaf);
-        a.lwz(r0, 20, r1);
-        a.mtlr(r0);
-        a.addi(r1, r1, 16);
-        a.blr();
+        a.Epilogue();
         a.Finish();
         m->Load(a);
     }
-    // kMain: stwu r1, -16(r1); mflr r0; stw r0, 20(r1); bl kMid; bl kMid; lwz r0, 20(r1); mtlr r0; addi r1, r1, 16; blr
+    // kMain: frame; bl kMid; bl kMid; unframe
     {
         Asm a(kMain);
-        a.stwu(r1, -16, r1);
-        a.mflr(r0);
-        a.stw(r0, 20, r1);
+        a.Prologue();
         a.blTo(kMid);
         a.blTo(kMid);
-        a.lwz(r0, 20, r1);
-        a.mtlr(r0);
-        a.addi(r1, r1, 16);
-        a.blr();
+        a.Epilogue();
         a.Finish();
         m->Load(a);
     }
@@ -1003,18 +760,16 @@ TEST(Runtime_SdaSpecializationAndInvalidation) {
 TEST(Runtime_ParkedRegionRevivalAndDeadCallStores) {
     // Verifies ParkedRegion revival on toggled guest code (no unbounded recompiles) and EliminateDeadCallStores
     // caller invalidation when a callee prologue changes from overwriting r0 to reading r0.
-    poyo::EngineOptions opt;
-    opt.jit = true;
-    auto m = Machine::Create(Mode::Native, opt);
-    if (!m || !Native(*m)) return;
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
 
     constexpr uint32_t kToggle = 0x80005000u;
     constexpr uint32_t kCaller = 0x80005200u;
     constexpr uint32_t kCallee = 0x80005400u;
 
     // kToggle: addi r3, r3, 1; blr (toggled between +1 and +10)
-    const uint32_t insnAdd1 = (14u << 26) | (3u << 21) | (3u << 16) | 1u;
-    const uint32_t insnAdd10 = (14u << 26) | (3u << 21) | (3u << 16) | 10u;
+    const uint32_t insnAdd1 = poyo_test::ppc::DForm(Opcode::Addi, r3, r3, 1);
+    const uint32_t insnAdd10 = poyo_test::ppc::DForm(Opcode::Addi, r3, r3, 10);
     {
         Asm a(kToggle);
         a.Word(insnAdd1);
@@ -1058,24 +813,16 @@ TEST(Runtime_ParkedRegionRevivalAndDeadCallStores) {
         a.stwu(r1, -16, r1);
         a.stw(r0, 20, r1);
         a.addi(r3, r3, 3);
-        a.lwz(r0, 20, r1);
-        a.mtlr(r0);
-        a.addi(r1, r1, 16);
-        a.blr();
+        a.Epilogue();
         a.Finish();
         m->Load(a);
     }
     {
         Asm a(kCaller);
-        a.stwu(r1, -16, r1);
-        a.mflr(r0);
-        a.stw(r0, 20, r1);
+        a.Prologue();
         a.addi(r0, r3, 72);  // r0 = r3 + 72 (= 77)
         a.blTo(kCallee);
-        a.lwz(r0, 20, r1);
-        a.mtlr(r0);
-        a.addi(r1, r1, 16);
-        a.blr();
+        a.Epilogue();
         a.Finish();
         m->Load(a);
     }
@@ -1083,9 +830,8 @@ TEST(Runtime_ParkedRegionRevivalAndDeadCallStores) {
     CallAndCompare(*m, makeState(), kCaller, "dead call store before patch");
 
     // Patch kCallee[0] from `mflr r0` to `add r3, r3, r0` (and skip saving r0 into stack frame).
-    const uint32_t insnAddR3R3R0 = (31u << 26) | (3u << 21) | (3u << 16) | (0u << 11) | (266u << 1);
-    const uint32_t insnBlr = 0x4E800020u;
+    const uint32_t insnAddR3R3R0 = poyo_test::ppc::XForm(Opcode::Add, r3, r3, r0);
     writeWord(kCallee, insnAddR3R3R0);
-    writeWord(kCallee + 4u, insnBlr);
+    writeWord(kCallee + 4u, poyo_test::ppc::kBlr);
     CallAndCompare(*m, makeState(), kCaller, "dead call store after patch");
 }

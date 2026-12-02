@@ -149,13 +149,6 @@ inline void FmaInputs(Rng& r, double& a, double& b, double& c) {
     }
 }
 
-// Sets the host environment for an FPSCR's RN and NI and restores the previous one after.
-struct Env {
-    uint32_t saved;
-    explicit Env(uint32_t fpscr) : saved(poyo::isa::GetHostFpControl()) { poyo::isa::ApplyFpscr(fpscr); }
-    ~Env() { poyo::isa::SetHostFpControl(saved); }
-};
-
 // Same bits, or both NaN when `nanAny`.
 inline bool SameBits(double x, double y, bool nanAny = false) {
     if (nanAny && poyo::isa::fpi::IsNan(x) && poyo::isa::fpi::IsNan(y)) return true;

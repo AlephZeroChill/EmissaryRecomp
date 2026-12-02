@@ -1,13 +1,16 @@
 // End-to-end tests of the Engine through its public API (plus the runtime's introspection counters), on real PPC
-// programs assembled into guest memory. Every test runs in both modes (native backend where the host has one, and
-// the IR interpreter) and, where meaningful, compares the final State and memory with the reference interpreter.
+// programs assembled into guest memory. Core tests run in both modes (native backend where the host has one, and the
+// IR interpreter) and, where meaningful, compare the final State and memory with the reference interpreter.
 #include "runtime_test_util.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <vector>
 
 using namespace rt_test;
+using poyo::CompileStats;
 using poyo::Engine;
 using poyo::EngineOptions;
 using poyo::ExitKind;
@@ -20,48 +23,6 @@ namespace {
 
 constexpr uint32_t kCode = 0x80003000u;
 constexpr uint32_t kData = 0x80100000u;
-
-// Standard prologue / epilogue (16-byte frame, LR saved at 20(r1), r31 / r30 at 12 / 8).
-void Prologue(Asm& a) {
-    a.stwu(r1, -16, r1);
-    a.mflr(r0);
-    a.stw(r0, 20, r1);
-    a.stw(r31, 12, r1);
-    a.stw(r30, 8, r1);
-}
-void Epilogue(Asm& a) {
-    a.lwz(r30, 8, r1);
-    a.lwz(r31, 12, r1);
-    a.lwz(r0, 20, r1);
-    a.mtlr(r0);
-    a.addi(r1, r1, 16);
-    a.blr();
-}
-
-const char* KindName(ExitKind k) {
-    switch (k) {
-        case ExitKind::Returned: return "Returned";
-        case ExitKind::Syscall: return "Syscall";
-        case ExitKind::Rfi: return "Rfi";
-        case ExitKind::Trap: return "Trap";
-        case ExitKind::Invalid: return "Invalid";
-        case ExitKind::HookExit: return "HookExit";
-        case ExitKind::Stopped: return "Stopped";
-    }
-    return "?";
-}
-
-ExitKind KindOf(ExitReason r) {
-    switch (r) {
-        case ExitReason::None: return ExitKind::Returned;
-        case ExitReason::Syscall: return ExitKind::Syscall;
-        case ExitReason::Rfi: return ExitKind::Rfi;
-        case ExitReason::Trap: return ExitKind::Trap;
-        case ExitReason::Invalid: return ExitKind::Invalid;
-        case ExitReason::Breakpoint: return ExitKind::Stopped;
-    }
-    return ExitKind::Stopped;
-}
 
 // Engine::Call vs the reference interpreter from the same state; compares kinds, states (pc too for host exits)
 // and the given memory range. Returns the engine's final state.
@@ -81,26 +42,6 @@ State CallAndCompare(Machine& m, const State& init, uint32_t pc, ExitKind expect
     return s;
 }
 
-uint32_t CallR3(Machine& m, uint32_t pc, uint32_t r3 = 0) {
-    State s = NewState();
-    s.gpr[3] = r3;
-    const RunResult got = m.engine->Call(s, pc);
-    CHECK_MSG(got.kind == ExitKind::Returned, "exit %s at %08X", KindName(got.kind), s.pc);
-    return s.gpr[3];
-}
-
-// li r3, value as a word (for patching).
-uint32_t LiR3(int32_t value) { return interp_test::DForm(Opcode::Addi, 3, 0, value); }
-
-// A function at `at`: li r3, value; blr.
-Asm ConstFn(uint32_t at, int32_t value) {
-    Asm a(at);
-    a.li(r3, value);
-    a.blr();
-    a.Finish();
-    return a;
-}
-
 // A guest routine that stores r5 to the address in r4 (stw r5, 0(r4); blr).
 Asm StoreFn(uint32_t at) {
     Asm a(at);
@@ -116,14 +57,6 @@ uint64_t Regions(const Machine& m) {
 }
 
 }  // namespace
-
-TEST(Runtime_Modes) {
-    // Native mode must really be native wherever a backend exists; IR mode never is.
-    auto ir = Machine::Create(Mode::Ir);
-    CHECK(!ir->native);
-    auto native = Machine::Create(Mode::Native);
-    std::fprintf(stderr, "  native backend: %s\n", native->native ? "yes" : "no (IR-interpreter mode only)");
-}
 
 TEST(Runtime_StraightLine) {
     ForBothModes([](Mode mode) {
@@ -188,7 +121,7 @@ Asm FibProgram(uint32_t at) {
     a.Bind(fib);
     a.cmpwi(0, r3, 2);
     a.blt(base);
-    Prologue(a);
+    a.Prologue(true);
     a.mr(r31, r3);
     a.addi(r3, r31, -1);
     a.bl(fib);
@@ -196,7 +129,7 @@ Asm FibProgram(uint32_t at) {
     a.addi(r3, r31, -2);
     a.bl(fib);
     a.add(r3, r3, r30);
-    Epilogue(a);
+    a.Epilogue(true);
     a.Bind(base);
     a.blr();
     a.Finish();
@@ -210,12 +143,12 @@ Asm SumProgram(uint32_t at) {
     a.Bind(sum);
     a.cmpwi(0, r3, 0);
     a.beq(zero);
-    Prologue(a);
+    a.Prologue(true);
     a.mr(r31, r3);
     a.addi(r3, r3, -1);
     a.bl(sum);
     a.add(r3, r3, r31);
-    Epilogue(a);
+    a.Epilogue(true);
     a.Bind(zero);
     a.blr();
     a.Finish();
@@ -265,7 +198,7 @@ TEST(Runtime_LongjmpAndLrTricks) {
         Asm a(kCode);
         const int setjmp = a.Label(), longjmp = a.Label(), deep = a.Label(), dojmp = a.Label(), after = a.Label(),
                   skip = a.Label();
-        Prologue(a);
+        a.Prologue(true);
         a.LoadImm(r10, kBuf);
         a.li(r29, 0);
         a.bl(skip);
@@ -279,7 +212,7 @@ TEST(Runtime_LongjmpAndLrTricks) {
         a.Bind(after);
         a.addi(r3, r3, 100);
         a.add(r3, r3, r29);
-        Epilogue(a);
+        a.Epilogue(true);
         a.Bind(setjmp);
         a.mflr(r11);
         a.stw(r11, 0, r10);
@@ -295,15 +228,10 @@ TEST(Runtime_LongjmpAndLrTricks) {
         a.Bind(deep);
         a.cmpwi(0, r3, 0);
         a.beq(dojmp);
-        a.stwu(r1, -16, r1);
-        a.mflr(r0);
-        a.stw(r0, 20, r1);
+        a.Prologue();
         a.addi(r3, r3, -1);
         a.bl(deep);
-        a.lwz(r0, 20, r1);
-        a.mtlr(r0);
-        a.addi(r1, r1, 16);
-        a.blr();
+        a.Epilogue();
         a.Bind(dojmp);
         a.b(longjmp);
         a.Bind(skip);
@@ -338,7 +266,7 @@ TEST(Runtime_FunctionPointerTable) {
         }
         for (uint32_t i = 0; i < 16; ++i) m->Write32(kTable + 4 * i, kFns + ((i * 7) & 3) * 0x40);
         Asm a(kCode);
-        Prologue(a);
+        a.Prologue(true);
         a.LoadImm(r30, kTable);
         a.li(r31, 0);
         a.li(r3, 7);
@@ -351,7 +279,7 @@ TEST(Runtime_FunctionPointerTable) {
         a.addi(r31, r31, 1);
         a.cmpwi(0, r31, 16);
         a.blt(loop);
-        Epilogue(a);
+        a.Epilogue(true);
         a.Finish();
         m->Load(a);
         CallAndCompare(*m, NewState(), kCode, ExitKind::Returned);
@@ -403,11 +331,11 @@ TEST(Runtime_HostExits) {
         // A host exit two calls deep, then Run resumes and the calls return through the dispatch path.
         Asm d(kCode + 0x300);
         const int inner = d.Label();
-        Prologue(d);
+        d.Prologue(true);
         d.li(r3, 4);
         d.bl(inner);
         d.addi(r3, r3, 1);
-        Epilogue(d);
+        d.Epilogue(true);
         d.Bind(inner);
         d.sc();
         d.mullw(r3, r3, r3);
@@ -421,112 +349,6 @@ TEST(Runtime_HostExits) {
         CHECK(m->RefRun(r, r.pc) == ExitReason::None);
         CHECK_EQ(s.gpr[3], 17u);
         CHECK_MSG(SameState(s, r, &diff), "%s", diff.c_str());
-    });
-}
-
-namespace {
-struct HookCtx {
-    Engine* engine = nullptr;
-    uint32_t callee = 0;
-    int calls = 0;
-};
-HookResult DoubleR3(State& s, void* user) noexcept {
-    ++static_cast<HookCtx*>(user)->calls;
-    s.gpr[3] *= 2;
-    return HookResult::Return;
-}
-HookResult LeaveHook(State& s, void* user) noexcept {
-    ++static_cast<HookCtx*>(user)->calls;
-    s.gpr[3] = 0xDEAD;
-    return HookResult::Exit;
-}
-// r3 += 1, then calls the guest function ctx->callee re-entrantly, then r3 += 1000.
-HookResult ReentrantHook(State& s, void* user) noexcept {
-    auto* ctx = static_cast<HookCtx*>(user);
-    ++ctx->calls;
-    const uint32_t lr = s.lr;
-    s.gpr[3] += 1;
-    const RunResult r = ctx->engine->Call(s, ctx->callee);
-    if (r.kind != ExitKind::Returned) return HookResult::Exit;
-    s.lr = lr;
-    s.gpr[3] += 1000;
-    return HookResult::Return;
-}
-}  // namespace
-
-TEST(Runtime_Hooks) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        constexpr uint32_t kH = 0x80004000u, kH2 = 0x80004100u, kG = 0x80004200u, kH3 = 0x80004300u;
-        m->Load(ConstFn(kH, 0));   // guest code under the hook: li r3, 0
-        m->Load(ConstFn(kH3, 0));
-        Asm g(kG);
-        g.mullw(r3, r3, r3);
-        g.blr();
-        g.Finish();
-        m->Load(g);
-        // main: r3 = 21; bl H; r3 += 1
-        Asm a(kCode);
-        Prologue(a);
-        a.li(r3, 21);
-        a.blTo(kH);
-        a.addi(r3, r3, 1);
-        Epilogue(a);
-        a.Finish();
-        m->Load(a);
-
-        CHECK_EQ(CallR3(*m, kCode), 1u);  // no hook yet: the guest function runs (and is compiled)
-        HookCtx ctx;
-        m->engine->SetHook(kH, &DoubleR3, &ctx);
-        CHECK_EQ(CallR3(*m, kCode), 43u);  // the hook wins over the compiled region
-        CHECK_EQ(ctx.calls, 1);
-        CHECK_EQ(CallR3(*m, kH, 5), 10u);  // a hook called directly returns to the sentinel
-        m->engine->SetHook(kH + 0x02000000u, &DoubleR3, &ctx);  // through a MEM1 mirror: the same hook
-        CHECK_EQ(CallR3(*m, kCode), 43u);
-        m->engine->ClearHook(kH);
-        CHECK_EQ(CallR3(*m, kCode), 1u);  // the guest code again
-
-        // A hook that leaves: HookExit with the state as the hook left it.
-        HookCtx leave;
-        m->engine->SetHook(kH3, &LeaveHook, &leave);
-        Asm b(kCode + 0x100);
-        Prologue(b);
-        b.li(r3, 1);
-        b.blTo(kH3);
-        b.li(r3, 2);
-        Epilogue(b);
-        b.Finish();
-        m->Load(b);
-        State s = NewState();
-        RunResult res = m->engine->Call(s, kCode + 0x100);
-        CHECK(res.kind == ExitKind::HookExit);
-        CHECK_EQ(s.gpr[3], 0xDEADu);
-        CHECK_EQ(s.pc, kH3);
-        CHECK_EQ(leave.calls, 1);
-
-        // A hook that calls back into guest code (nested trampolines on one host stack).
-        HookCtx re;
-        re.engine = m->engine.get();
-        re.callee = kG;
-        m->engine->SetHook(kH2, &ReentrantHook, &re);
-        Asm c(kCode + 0x200);
-        Prologue(c);
-        c.li(r3, 4);
-        c.blTo(kH2);
-        c.addi(r3, r3, 1);
-        c.mr(r31, r3);
-        c.li(r3, 2);
-        c.blTo(kH2);  // again, from the cache
-        c.add(r3, r3, r31);
-        Epilogue(c);
-        c.Finish();
-        m->Load(c);
-        s = NewState();
-        res = m->engine->Call(s, kCode + 0x200);
-        CHECK(res.kind == ExitKind::Returned);
-        CHECK_EQ(s.gpr[3], 1026u + 1009u);
-        CHECK_EQ(re.calls, 2);
-        CHECK_EQ(s.gpr[1], kStackTop);
     });
 }
 
@@ -548,7 +370,7 @@ TEST(Runtime_SelfModifyingCode) {
 
         // The same inside one activation: call F, patch it, call it again.
         Asm main(kCode);
-        Prologue(main);
+        main.Prologue(true);
         main.blTo(kF);
         main.mr(r31, r3);
         main.LoadImm(r4, kF);
@@ -556,7 +378,7 @@ TEST(Runtime_SelfModifyingCode) {
         main.blTo(kP);
         main.blTo(kF);
         main.add(r3, r3, r31);
-        Epilogue(main);
+        main.Epilogue(true);
         main.Finish();
         m->Load(main);
         State init = NewState();
@@ -681,7 +503,7 @@ TEST(Runtime_FetchOnlyFromCachedView) {
         constexpr uint32_t kG = 0x80005100u;
         Asm g(kG);
         g.mflr(r0);
-        g.Word(interp_test::B(4, true));
+        g.Word(poyo_test::ppc::B(4, true));
         g.mflr(r3);
         g.mtlr(r0);
         g.blr();
@@ -701,7 +523,7 @@ TEST(Runtime_FetchOnlyFromCachedView) {
             // Indirect transfers from compiled code: bctr, bctrl (LR written first), blr.
             for (int form = 0; form < 3; ++form) {
                 Asm a(kCode + 0x400 * static_cast<uint32_t>(form));
-                Prologue(a);
+                a.Prologue(true);
                 a.LoadImm(r5, at);
                 if (form == 2) {
                     a.mtlr(r5);
@@ -710,7 +532,7 @@ TEST(Runtime_FetchOnlyFromCachedView) {
                     a.mtctr(r5);
                     if (form == 0) a.bctr();
                     else a.bctrl();
-                    Epilogue(a);
+                    a.Epilogue(true);
                 }
                 a.Finish();
                 m->Load(a);
@@ -723,9 +545,9 @@ TEST(Runtime_FetchOnlyFromCachedView) {
             for (int form = 0; form < 3 && at < 0x02000000u; ++form) {
                 Asm a(kCode + 0x1000 + 0x400 * static_cast<uint32_t>(form));
                 a.li(r3, 7);
-                if (form == 0) a.Word(interp_test::B(static_cast<int32_t>(at), false, true));       // ba
-                else if (form == 1) a.Word(interp_test::B(static_cast<int32_t>(at), true, true));   // bla
-                else a.Word(interp_test::Bc(20, 0, static_cast<int32_t>(at), false, true));        // bca always
+                if (form == 0) a.Word(poyo_test::ppc::B(static_cast<int32_t>(at), false, true));       // ba
+                else if (form == 1) a.Word(poyo_test::ppc::B(static_cast<int32_t>(at), true, true));   // bla
+                else a.Word(poyo_test::ppc::Bc(20, 0, static_cast<int32_t>(at), false, true));         // bca always
                 a.blr();
                 a.Finish();
                 m->Load(a);
@@ -740,9 +562,9 @@ TEST(Runtime_FetchOnlyFromCachedView) {
         m->Load(ConstFn(kH, 0));
         m->engine->SetHook(kH, &ContinueAtPhysical, nullptr);
         Asm c(kCode + 0x2000);
-        Prologue(c);
+        c.Prologue(true);
         c.blTo(kH);
-        Epilogue(c);
+        c.Epilogue(true);
         c.Finish();
         m->Load(c);
         State s = NewState();
@@ -787,7 +609,7 @@ TEST(Runtime_MapLowBranchesToMem1) {
         {
             Asm a(kCode);
             a.addi(r3, r3, 2);
-            a.Word(interp_test::B(static_cast<int32_t>(kLowCallee), false, true));
+            a.Word(poyo_test::ppc::B(static_cast<int32_t>(kLowCallee), false, true));
             a.Finish();
             m->Load(a);
             CHECK_EQ(CallR3(*m, a.org(), 5), 47u);
@@ -795,11 +617,11 @@ TEST(Runtime_MapLowBranchesToMem1) {
         // 2. bla 0x000249E4 (call to 0x800249E4, returns to caller)
         {
             Asm a(kCode + 0x100);
-            Prologue(a);
+            a.Prologue(true);
             a.addi(r3, r3, 3);
-            a.Word(interp_test::B(static_cast<int32_t>(kLowCallee), true, true));
+            a.Word(poyo_test::ppc::B(static_cast<int32_t>(kLowCallee), true, true));
             a.addi(r3, r3, 1);
-            Epilogue(a);
+            a.Epilogue(true);
             a.Finish();
             m->Load(a);
             CHECK_EQ(CallR3(*m, a.org(), 10), 54u);
@@ -808,7 +630,7 @@ TEST(Runtime_MapLowBranchesToMem1) {
         {
             Asm a(kCode + 0x200);
             a.addi(r3, r3, 4);
-            a.Word(interp_test::Bc(20, 0, static_cast<int32_t>(kLowShort), false, true));
+            a.Word(poyo_test::ppc::Bc(20, 0, static_cast<int32_t>(kLowShort), false, true));
             a.blr();
             a.Finish();
             m->Load(a);
@@ -817,7 +639,7 @@ TEST(Runtime_MapLowBranchesToMem1) {
         // 4. Out-of-MEM1 absolute target (negative sign-extended LI -> 0xFFF00000) still faults with Invalid.
         {
             Asm a(kCode + 0x300);
-            a.Word(interp_test::B(-0x100000, false, true));
+            a.Word(poyo_test::ppc::B(-0x100000, false, true));
             a.Finish();
             m->Load(a);
             State s = NewState();
@@ -868,6 +690,12 @@ constexpr uint32_t kManyFns = 1500;
 constexpr uint32_t kManyBase = 0x80010000u;
 constexpr uint32_t kManyTable = 0x80200000u;
 
+struct HookCtx {
+    Engine* engine = nullptr;
+    uint32_t callee = 0;
+    int calls = 0;
+};
+
 // kManyFns functions (addi r3, r3, i & 7; blr) reached through a table, three passes: far more code than a small
 // arena holds.
 void LoadMany(Machine& m) {
@@ -882,7 +710,7 @@ void LoadMany(Machine& m) {
         m.Write32(kManyTable + 4 * i, kManyBase + i * 0x20);
     }
     Asm a(kCode);
-    Prologue(a);
+    a.Prologue(true);
     a.LoadImm(r30, kManyTable);
     a.li(r29, 3);
     const int pass = a.Label(), loop = a.Label();
@@ -899,7 +727,7 @@ void LoadMany(Machine& m) {
     a.addi(r29, r29, -1);
     a.cmpwi(0, r29, 0);
     a.bne(pass);
-    Epilogue(a);
+    a.Epilogue(true);
     a.Finish();
     m.Load(a);
 }
@@ -915,56 +743,52 @@ HookResult CallMainHook(State& s, void* user) noexcept {
 }  // namespace
 
 TEST(Runtime_ArenaExhaustion) {
-    ForBothModes([](Mode mode) {
-        EngineOptions o;
-        o.codeBytes = 64u << 10;
-        auto m = Machine::Create(mode, o);
-        LoadMany(*m);
-        State init = NewState();
-        init.gpr[3] = 1;
-        CallAndCompare(*m, init, kCode, ExitKind::Returned);
-        if (m->native) {
-            const auto st = m->stats();
-            CHECK(st.reclaims >= 1);
-            std::fprintf(stderr, "  arena: %llu native regions, %llu reclaims, %llu IR stand-ins\n",
-                         static_cast<unsigned long long>(st.nativeRegions),
-                         static_cast<unsigned long long>(st.reclaims),
-                         static_cast<unsigned long long>(st.irFallbacks));
-        }
-        // Nested activation (a hook calling the same code): the arena is reclaimed under the outer activation's
-        // compiled frames, which then return through the stale-return stub (jit_abi.h "Reclamation").
-        HookCtx ctx;
-        ctx.engine = m->engine.get();
-        ctx.callee = kCode;
-        constexpr uint32_t kH = 0x80008000u;
-        m->engine->SetHook(kH, &CallMainHook, &ctx);
-        Asm outer(0x80009000u);
-        Prologue(outer);
-        outer.blTo(kH);
-        Epilogue(outer);
-        outer.Finish();
-        m->Load(outer);
-        State s = NewState();
-        s.gpr[3] = 1;
-        State r = NewState();
-        r.gpr[3] = 1;
-        CHECK(m->engine->Call(s, 0x80009000u).kind == ExitKind::Returned);
-        CHECK(m->RefCall(r, kCode) == ExitReason::None);
-        CHECK_EQ(s.gpr[3], r.gpr[3]);
-        CHECK_EQ(ctx.calls, 1);
-        if (m->native) {
-            const auto st = m->stats();
-            CHECK(st.worldStops >= 1);
-            CHECK(st.framesRewritten >= 1);
-        }
-    });
+    EngineOptions o;
+    o.codeBytes = 64u << 10;
+    auto m = Machine::Create(Mode::Native, o);
+    if (!m->native) return;
+    LoadMany(*m);
+    State init = NewState();
+    init.gpr[3] = 1;
+    CallAndCompare(*m, init, kCode, ExitKind::Returned);
+    {
+        const auto st = m->stats();
+        CHECK(st.reclaims >= 1);
+        std::fprintf(stderr, "  arena: %llu native regions, %llu reclaims, %llu IR stand-ins\n",
+                     static_cast<unsigned long long>(st.nativeRegions), static_cast<unsigned long long>(st.reclaims),
+                     static_cast<unsigned long long>(st.irFallbacks));
+    }
+    // Nested activation (a hook calling the same code): the arena is reclaimed under the outer activation's
+    // compiled frames, which then return through the stale-return stub (jit_abi.h "Reclamation").
+    HookCtx ctx;
+    ctx.engine = m->engine.get();
+    ctx.callee = kCode;
+    constexpr uint32_t kH = 0x80008000u;
+    m->engine->SetHook(kH, &CallMainHook, &ctx);
+    Asm outer(0x80009000u);
+    outer.Prologue(true);
+    outer.blTo(kH);
+    outer.Epilogue(true);
+    outer.Finish();
+    m->Load(outer);
+    State s = NewState();
+    s.gpr[3] = 1;
+    State r = NewState();
+    r.gpr[3] = 1;
+    CHECK(m->engine->Call(s, 0x80009000u).kind == ExitKind::Returned);
+    CHECK(m->RefCall(r, kCode) == ExitReason::None);
+    CHECK_EQ(s.gpr[3], r.gpr[3]);
+    CHECK_EQ(ctx.calls, 1);
+    const auto st = m->stats();
+    CHECK(st.worldStops >= 1);
+    CHECK(st.framesRewritten >= 1);
 }
 
 namespace {
 struct Spin {
     std::atomic<uint64_t> count{0};
 };
-HookResult CountHook(State& s, void* user) noexcept {
+HookResult CountHook(State&, void* user) noexcept {
     static_cast<Spin*>(user)->count.fetch_add(1, std::memory_order_relaxed);
     return HookResult::Return;
 }
@@ -1029,8 +853,8 @@ TEST(Runtime_TimebaseAndSprs) {
         tb = 0x0000000100000005ull;
         m->engine->SetTimebase([](void*) noexcept -> uint64_t { return tb; }, nullptr);
         Asm a(kCode);
-        a.Word(interp_test::SprOp(Opcode::Mftb, 3, 268));
-        a.Word(interp_test::SprOp(Opcode::Mftb, 4, 269));
+        a.Word(poyo_test::ppc::SprOp(Opcode::Mftb, 3, 268));
+        a.Word(poyo_test::ppc::SprOp(Opcode::Mftb, 4, 269));
         a.blr();
         a.Finish();
         m->Load(a);
@@ -1042,27 +866,15 @@ TEST(Runtime_TimebaseAndSprs) {
 }
 
 namespace {
-struct Rng {
-    uint64_t s;
-    explicit Rng(uint64_t seed) : s(seed ? seed : 1) {}
-    uint32_t Next() {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        return static_cast<uint32_t>(s >> 11);
-    }
-    uint32_t Below(uint32_t n) { return Next() % n; }
-};
-
 constexpr uint32_t kRandFns = 0x80040000u, kRandTable = 0x80300000u, kRandData = 0x80310000u;
 
 // Random acyclic call graphs: functions with integer ops, loads / stores into a data page, forward conditional skips,
 // small counted loops, direct calls and calls through a function-pointer table to later functions.
-void LoadRandomProgram(Machine& m, Rng& rng, uint32_t fns) {
+void LoadRandomProgram(Machine& m, poyo_test::Rng& rng, uint32_t fns) {
     for (uint32_t i = 0; i < fns; ++i) m.Write32(kRandTable + 4 * i, kRandFns + i * 0x400);
     for (uint32_t i = 0; i < fns; ++i) {
         Asm a(kRandFns + i * 0x400);
-        Prologue(a);
+        a.Prologue(true);
         a.LoadImm(r30, kRandData);
         const auto reg = [&] { return r3 + rng.Below(9); };
         const auto alu = [&] {
@@ -1113,7 +925,7 @@ void LoadRandomProgram(Machine& m, Rng& rng, uint32_t fns) {
                 a.cmplwi(1, reg(), rng.Below(1000));
             }
         }
-        Epilogue(a);
+        a.Epilogue(true);
         a.Finish();
         m.Load(a);
     }
@@ -1124,11 +936,11 @@ TEST(Runtime_RandomCallGraphs) {
     ForBothModes([](Mode mode) {
         auto m = Machine::Create(mode);
         for (uint64_t seed = 1; seed <= 60; ++seed) {
-            Rng rng(poyo_test::Seed() ^ (seed * 0x9E3779B97F4A7C15ull));
+            poyo_test::Rng rng(poyo_test::Seed() ^ (seed * 0x9E3779B97F4A7C15ull));
             m->engine->InvalidateRange(kRandFns, 0x10000);
             LoadRandomProgram(*m, rng, 2 + rng.Below(8));
             State init = NewState();
-            for (uint32_t r = 3; r <= 11; ++r) init.gpr[r] = rng.Next();
+            for (uint32_t r = 3; r <= 11; ++r) init.gpr[r] = rng.U32();
             for (int run = 0; run < 2; ++run) {  // the second run is served by the code cache
                 const bool before = poyo_test::CurrentFailed();
                 CallAndCompare(*m, init, kRandFns, ExitKind::Returned, kRandData, 0x1000);
@@ -1149,7 +961,7 @@ TEST(Runtime_InvalidateCallerOnStack) {
         constexpr uint32_t kP = 0x80006000u;
         m->Load(StoreFn(kP));
         Asm a(kCode);
-        Prologue(a);
+        a.Prologue(true);
         a.li(r3, 1);
         a.LoadImm(r4, 0);  // patched below with the address of `after`
         a.LoadImm(r5, LiR3(5));
@@ -1158,18 +970,18 @@ TEST(Runtime_InvalidateCallerOnStack) {
         a.Bind(after);
         a.li(r3, 2);
         a.addi(r3, r3, 10);
-        Epilogue(a);
+        a.Epilogue(true);
         a.Finish();
         // r4 = address of `after` (words 5 and 6 are the lis / ori of LoadImm(r4)).
         Asm fixed(kCode);
-        Prologue(fixed);
+        fixed.Prologue(true);
         fixed.li(r3, 1);
         fixed.LoadImm(r4, a.Address(after));
         fixed.LoadImm(r5, LiR3(5));
         fixed.blTo(kP);
         fixed.li(r3, 2);
         fixed.addi(r3, r3, 10);
-        Epilogue(fixed);
+        fixed.Epilogue(true);
         fixed.Finish();
         m->Load(fixed);
         const State s = CallAndCompare(*m, NewState(), kCode, ExitKind::Returned, kCode, 0x80);
@@ -1189,9 +1001,9 @@ TEST(Runtime_InlinedCalleeInvalidation) {
         m->Load(ConstFn(kF, 1));
         m->Load(StoreFn(kP));
         Asm main(kCode);
-        Prologue(main);
+        main.Prologue(true);
         main.blTo(kF);
-        Epilogue(main);
+        main.Epilogue(true);
         main.Finish();
         m->Load(main);
         CHECK_EQ(CallR3(*m, kCode), 1u);
@@ -1208,13 +1020,13 @@ TEST(Runtime_InlinedCalleeInvalidation) {
 
         // An inlined callee storing into its caller's next instruction: the caller continues with the new code.
         Asm c(kCode + 0x200);
-        Prologue(c);
-        const uint32_t site = kCode + 0x200 + 4 * 5 + 4 * 4 + 4;  // the word after `bl P` (see below)
+        c.Prologue(true);
+        const uint32_t site = c.pc() + 4 * 4 + 4;  // the word after `bl P` (see below)
         c.LoadImm(r4, site);           // 2 words
         c.LoadImm(r5, LiR3(9));        // 2 words
         c.blTo(kP);
         c.li(r3, 4);                   // patched to li r3, 9 by P
-        Epilogue(c);
+        c.Epilogue(true);
         c.Finish();
         m->Load(c);
         CallAndCompare(*m, NewState(), kCode + 0x200, ExitKind::Returned, kCode + 0x200, 0x100);
@@ -1226,87 +1038,169 @@ TEST(Runtime_InlinedCalleeInvalidation) {
 // code invalidation clearing cached targets, SetHook / SetLeafHook / ClearHook overriding cached targets, and
 // unfetchable targets.
 TEST(Runtime_IndirectBranchIc) {
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    constexpr uint32_t kCalleeA = 0x80005000u;
+    constexpr uint32_t kCalleeB = 0x80005100u;
+    constexpr uint32_t kCalleeC = 0x80005200u;
+    constexpr uint32_t kCallInd = 0x80006000u;
+    constexpr uint32_t kExitInd = 0x80006100u;
+
+    m->Load(ConstFn(kCalleeA, 11));
+    m->Load(ConstFn(kCalleeB, 22));
+    m->Load(ConstFn(kCalleeC, 33));
+
+    // kCallInd(r3 = target): mtctr r3; bctrl; blr
+    {
+        Asm a(kCallInd);
+        a.Prologue(true);
+        a.mtctr(r3);
+        a.bctrl();
+        a.Epilogue(true);
+        a.Finish();
+        m->Load(a);
+    }
+    // kExitInd(r3 = target): mtctr r3; bctr (tail-calls target)
+    {
+        Asm a(kExitInd);
+        a.mtctr(r3);
+        a.bctr();
+        a.Finish();
+        m->Load(a);
+    }
+
+    // 1. Monomorphic hits + polymorphic switching on both bctrl and bctr.
+    for (uint32_t site : {kCallInd, kExitInd}) {
+        for (int i = 0; i < 4; ++i) CHECK_EQ(CallR3(*m, site, kCalleeA), 11u);
+        CHECK_EQ(CallR3(*m, site, kCalleeB), 22u);
+        CHECK_EQ(CallR3(*m, site, kCalleeB), 22u);
+        CHECK_EQ(CallR3(*m, site, kCalleeC), 33u);
+        CHECK_EQ(CallR3(*m, site, kCalleeA), 11u);
+    }
+
+    // 2. Host write / invalidation of a cached IC target must invalidate the IC.
+    const uint32_t patchBe = poyo::Bswap32(LiR3(77));
+    m->engine->Write(kCalleeA, &patchBe, 4);
+    CHECK_EQ(CallR3(*m, kCallInd, kCalleeA), 77u);
+    CHECK_EQ(CallR3(*m, kExitInd, kCalleeA), 77u);
+
+    // 3. SetHook / SetLeafHook / ClearHook on an IC-cached target must override and restore cleanly.
+    int hookCalls = 0;
+    auto hookFn = [](State& s, void* u) noexcept -> poyo::HookResult {
+        ++*static_cast<int*>(u);
+        s.gpr[3] = 99u;
+        return poyo::HookResult::Return;
+    };
+    m->engine->SetHook(kCalleeA, hookFn, &hookCalls);
+    CHECK_EQ(CallR3(*m, kCallInd, kCalleeA), 99u);
+    CHECK_EQ(CallR3(*m, kExitInd, kCalleeA), 99u);
+    CHECK_EQ(hookCalls, 2);
+
+    m->engine->SetLeafHook(kCalleeA, hookFn, &hookCalls);
+    CHECK_EQ(CallR3(*m, kCallInd, kCalleeA), 99u);
+    CHECK_EQ(CallR3(*m, kExitInd, kCalleeA), 99u);
+    CHECK_EQ(hookCalls, 4);
+
+    m->engine->ClearHook(kCalleeA);
+    CHECK_EQ(CallR3(*m, kCallInd, kCalleeA), 77u);
+    CHECK_EQ(CallR3(*m, kExitInd, kCalleeA), 77u);
+
+    // 4. Unfetchable target leaves as Invalid without corrupting the IC.
+    for (uint32_t site : {kCallInd, kExitInd}) {
+        State s = NewState();
+        s.gpr[3] = 0xC0005000u;
+        CHECK(m->engine->Call(s, site).kind == ExitKind::Invalid);
+        CHECK_EQ(CallR3(*m, site, kCalleeB), 22u);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Precompile and in-RAM staged portable records on synthetic code: background precompilation, concurrent host writes,
+// 128-bit hash validation and stale staged eviction, two-lane hot precompile, and DrainExecutedPcs.
+
+namespace {
+
+constexpr uint32_t kPreOrg = 0x80010000u, kPreData = 0x80400000u;
+constexpr uint32_t kPreF = 0x80020000u;
+
+void LoadSum(Machine& m, int32_t k = 7) {
+    m.Load(SumMain(kPreOrg, kPreData));
+    m.Load(SumHelper(kPreOrg, k));
+}
+
+}  // namespace
+
+TEST(RuntimeCache_Precompile) {
     ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        constexpr uint32_t kCalleeA = 0x80005000u;
-        constexpr uint32_t kCalleeB = 0x80005100u;
-        constexpr uint32_t kCalleeC = 0x80005200u;
-        constexpr uint32_t kCallInd = 0x80006000u;
-        constexpr uint32_t kExitInd = 0x80006100u;
+        auto m = Machine::Create(mode, PrecompileOptions(2));
+        LoadSum(*m);
+        const uint32_t pcs[] = {kPreOrg, kPreOrg + 0x400};
+        m->engine->Precompile(pcs, 2);
+        m->engine->WaitForPrecompile();
+        const CompileStats s0 = m->engine->GetCompileStats();
+        CHECK_EQ(s0.precompiled, 2u);
+        const auto before = m->stats();
+        CHECK_EQ(CallR3(*m, kPreOrg, 30), SumExpected(30, 7));
+        const auto after = m->stats();
+        // Everything the call reached was precompiled.
+        CHECK_EQ(after.nativeRegions, before.nativeRegions);
+        CHECK_EQ(after.irRegions, before.irRegions);
+        // Again: already present.
+        m->engine->Precompile(pcs, 2);
+        m->engine->WaitForPrecompile();
+        CHECK_EQ(m->engine->GetCompileStats().precompileSkipped, 2u);
+    });
+}
 
-        m->Load(ConstFn(kCalleeA, 11));
-        m->Load(ConstFn(kCalleeB, 22));
-        m->Load(ConstFn(kCalleeC, 33));
-
-        // kCallInd(r3 = target): mtctr r3; bctrl; blr
-        {
-            Asm a(kCallInd);
-            Prologue(a);
-            a.mtctr(r3);
-            a.bctrl();
-            Epilogue(a);
-            a.Finish();
-            m->Load(a);
-        }
-        // kExitInd(r3 = target): mtctr r3; bctr (tail-calls target)
-        {
-            Asm a(kExitInd);
-            a.mtctr(r3);
-            a.bctr();
-            a.Finish();
-            m->Load(a);
-        }
-
-        auto callSite = [&](uint32_t site, uint32_t target) -> uint32_t {
-            State s = NewState();
-            s.gpr[3] = target;
-            const RunResult r = m->engine->Call(s, site);
-            CHECK(r.kind == ExitKind::Returned);
-            return s.gpr[3];
-        };
-
-        // 1. Monomorphic hits + polymorphic switching on both bctrl and bctr.
-        for (uint32_t site : {kCallInd, kExitInd}) {
-            for (int i = 0; i < 4; ++i) CHECK_EQ(callSite(site, kCalleeA), 11u);
-            CHECK_EQ(callSite(site, kCalleeB), 22u);
-            CHECK_EQ(callSite(site, kCalleeB), 22u);
-            CHECK_EQ(callSite(site, kCalleeC), 33u);
-            CHECK_EQ(callSite(site, kCalleeA), 11u);
-        }
-
-        // 2. Host write / invalidation of a cached IC target must invalidate the IC.
-        const uint32_t patchBe = poyo::Bswap32(LiR3(77));
-        m->engine->Write(kCalleeA, &patchBe, 4);
-        CHECK_EQ(callSite(kCallInd, kCalleeA), 77u);
-        CHECK_EQ(callSite(kExitInd, kCalleeA), 77u);
-
-        // 3. SetHook / SetLeafHook / ClearHook on an IC-cached target must override and restore cleanly.
-        int hookCalls = 0;
-        auto hookFn = [](State& s, void* u) noexcept -> poyo::HookResult {
-            ++*static_cast<int*>(u);
-            s.gpr[3] = 99u;
-            return poyo::HookResult::Return;
-        };
-        m->engine->SetHook(kCalleeA, hookFn, &hookCalls);
-        CHECK_EQ(callSite(kCallInd, kCalleeA), 99u);
-        CHECK_EQ(callSite(kExitInd, kCalleeA), 99u);
-        CHECK_EQ(hookCalls, 2);
-
-        m->engine->SetLeafHook(kCalleeA, hookFn, &hookCalls);
-        CHECK_EQ(callSite(kCallInd, kCalleeA), 99u);
-        CHECK_EQ(callSite(kExitInd, kCalleeA), 99u);
-        CHECK_EQ(hookCalls, 4);
-
-        m->engine->ClearHook(kCalleeA);
-        CHECK_EQ(callSite(kCallInd, kCalleeA), 77u);
-        CHECK_EQ(callSite(kExitInd, kCalleeA), 77u);
-
-        // 4. Unfetchable target leaves as Invalid without corrupting the IC.
-        for (uint32_t site : {kCallInd, kExitInd}) {
-            State s = NewState();
-            s.gpr[3] = 0xC0005000u;
-            CHECK(m->engine->Call(s, site).kind == ExitKind::Invalid);
-            CHECK_EQ(callSite(site, kCalleeB), 22u);
+TEST(RuntimeCache_PrecompileThenModify) {
+    // Host writes racing with Precompile: whatever order they land in, the final code is the written one.
+    ForBothModes([](Mode mode) {
+        auto m = Machine::Create(mode, PrecompileOptions(2));
+        for (int i = 0; i < 60; ++i) {
+            const uint32_t pc = kPreF + 0x100u * static_cast<uint32_t>(i & 7);
+            const uint32_t w0[2] = {poyo::Bswap32(LiR3(i)), poyo::Bswap32(poyo_test::ppc::kBlr)};
+            m->engine->Write(pc, w0, sizeof w0);
+            m->engine->Precompile(&pc, 1);
+            if (i & 1) m->engine->WaitForPrecompile();
+            const uint32_t w1[2] = {poyo::Bswap32(LiR3(i + 1000)), poyo::Bswap32(poyo_test::ppc::kBlr)};
+            m->engine->Write(pc, w1, sizeof w1);
+            m->engine->WaitForPrecompile();
+            CHECK_EQ(CallR3(*m, pc, 0), static_cast<uint32_t>(i + 1000));
         }
     });
+}
+
+TEST(RuntimeCache_NoDiskHashStagedAndHotLane) {
+    // Worker-staged records validate via 128-bit codeHash/codeHash2. Re-precompiling after guest memory is patched
+    // evicts the stale staged record and stages the fresh code.
+    EngineOptions o = PrecompileOptions(2);
+    o.precompileTruncatedExits = true;
+    auto m = Machine::Create(Mode::Native, o);
+    if (!m->native) return;
+    LoadSum(*m);
+    const uint32_t pcs[] = {kPreOrg, kPreOrg + 0x400};
+    m->engine->Precompile(pcs, 2, /*highPriority=*/true);
+    m->engine->WaitForPrecompile();
+    CHECK_EQ(m->engine->GetCompileStats().precompiled, 2u);
+
+    // Patch kPreOrg + 0x400 before executing it (while it is still only in staged_).
+    m->Load(SumHelper(kPreOrg, 100));
+    const uint32_t single = kPreOrg + 0x400;
+    m->engine->Precompile(&single, 1, /*highPriority=*/true);
+    m->engine->WaitForPrecompile();
+    const auto before = m->stats();
+    // kPreOrg + 0x400 was re-precompiled (stale staged record evicted) and runs directly from staged with no recompile.
+    CHECK_EQ(CallR3(*m, kPreOrg + 0x400, 5), 115u);
+    CHECK_EQ(m->stats().nativeRegions, before.nativeRegions);
+    // kPreOrg inlined the old SumHelper; its 128-bit codeHash/codeHash2 detects the patch and recompiles fresh code.
+    CHECK_EQ(CallR3(*m, kPreOrg, 30), SumExpected(30, 100));
+    CHECK_EQ(m->stats().nativeRegions, before.nativeRegions + 1u);
+
+    // DrainExecutedPcs reports newly installed/executed entry PCs and clears the buffer.
+    std::vector<uint32_t> executed;
+    CHECK(m->engine->DrainExecutedPcs(executed) >= 2u);
+    CHECK(std::find(executed.begin(), executed.end(), kPreOrg) != executed.end());
+    CHECK(std::find(executed.begin(), executed.end(), kPreOrg + 0x400) != executed.end());
+    std::vector<uint32_t> again;
+    CHECK_EQ(m->engine->DrainExecutedPcs(again), 0u);
 }

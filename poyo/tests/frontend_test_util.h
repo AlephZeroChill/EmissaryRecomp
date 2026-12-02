@@ -3,6 +3,12 @@
 // plain and in allocated mode for an x86-64-like and an AArch64-like register file) and compares State and memory.
 #pragma once
 
+#include "case_gen.h"
+#include "harness.h"
+#include "ir_test_support.h"
+#include "ppc_enc.h"
+#include "state_test_util.h"
+
 #include "frontend/frontend.h"
 #include "ir/ir.h"
 #include "ir/regalloc.h"
@@ -18,54 +24,29 @@
 
 namespace fe_test {
 
-struct Rng {
-    uint64_t s;
-    explicit Rng(uint64_t seed) : s(seed ? seed : 1) {}
-    uint64_t Next() {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        return s;
-    }
-    uint32_t U32() { return static_cast<uint32_t>(Next() >> 16); }
-    uint32_t Below(uint32_t n) { return n ? static_cast<uint32_t>(Next() % n) : 0; }
-    bool Chance(uint32_t pct) { return Below(100) < pct; }
-};
+using Rng = poyo_test::Rng;
+inline void RandomState(poyo::State& s, Rng& rng) { poyo_test::FillRandomState(s, rng); }
+using poyo_test::SameState;
+using poyo_test_ir::A64Regs;
+using poyo_test_ir::kSpillBytes;
+using poyo_test_ir::SetTiedIntOps;
+using poyo_test_ir::X64Regs;
 
 // Env var as a count (or the default).
-uint64_t EnvCount(const char* name, uint64_t fallback);
+inline uint64_t EnvCount(const char* name, uint64_t fallback) { return poyo_test::EnvU64(name, fallback); }
 
-// Register files as the backends will describe them (spill area: jit_abi.h kSpillBytes).
-inline constexpr uint32_t kSpillBytes = 1136;
-void SetTiedIntOps(poyo::ir::TargetRegs& t);
-poyo::ir::TargetRegs X64Regs();
-poyo::ir::TargetRegs A64Regs();
-
-// --- encoders (fields OR-ed into isa::Encode)
+// --- encoders (forwarded from shared ppc_enc.h)
 namespace enc {
-using poyo::isa::Opcode;
-uint32_t D(Opcode op, uint32_t rd, uint32_t ra, int32_t simm);      // D-form (addi, lwz, stw, cmpi via Cmpi())
-uint32_t X(Opcode op, uint32_t rd, uint32_t ra, uint32_t rb, bool rc = false, bool oe = false);
-uint32_t Cmpi(uint32_t crf, uint32_t ra, int32_t simm);
-uint32_t Cmpli(uint32_t crf, uint32_t ra, uint32_t uimm);
-uint32_t Cmp(uint32_t crf, uint32_t ra, uint32_t rb, bool logical = false);
-uint32_t Rlwinm(uint32_t ra, uint32_t rs, uint32_t sh, uint32_t mb, uint32_t me, bool rc = false);
-uint32_t B(int32_t disp, bool lk = false, bool aa = false);
-uint32_t Bc(uint32_t bo, uint32_t bi, int32_t disp, bool lk = false);
-uint32_t Bclr(uint32_t bo, uint32_t bi, bool lk = false);
-uint32_t Bcctr(uint32_t bo, uint32_t bi, bool lk = false);
-uint32_t Mtspr(uint32_t spr, uint32_t rs);
-uint32_t Mfspr(uint32_t rd, uint32_t spr);
-uint32_t Mtcrf(uint32_t crm, uint32_t rs);
-uint32_t Mfcr(uint32_t rd);
-uint32_t CrOp(Opcode op, uint32_t bd, uint32_t ba, uint32_t bb);
-uint32_t Li(uint32_t rd, int32_t v);
-uint32_t Lis(uint32_t rd, uint32_t hi);
-uint32_t Ori(uint32_t ra, uint32_t rs, uint32_t uimm);
-inline constexpr uint32_t kBlr = 0x4E800020u;
+using namespace poyo_test::ppc;
+constexpr uint32_t D(Opcode op, uint32_t rd, uint32_t ra, int32_t simm) { return DForm(op, rd, ra, simm); }
+constexpr uint32_t X(Opcode op, uint32_t rd, uint32_t ra, uint32_t rb, bool rc = false, bool oe = false) {
+    return XForm(op, rd, ra, rb, rc, oe);
+}
+constexpr uint32_t Cmp(uint32_t crf, uint32_t ra, uint32_t rb, bool logical = false) {
+    return CmpReg(crf, ra, rb, logical);
+}
 inline constexpr uint32_t kBctr = 0x4E800420u;
 inline constexpr uint32_t kBctrl = 0x4E800421u;
-inline constexpr uint32_t kNop = 0x60000000u;
 }  // namespace enc
 
 struct MemBlock {
@@ -143,10 +124,10 @@ private:
     DiffStats stats_;
 };
 
-// Compares the architectural state (everything but scratch); describes the first difference.
-bool SameState(const poyo::State& a, const poyo::State& b, std::string* diff);
+// Converts a generated oracle::Case into a runnable Program.
+Program FromCase(const oracle::Case& c);
 
-// A random initial state (GPRs, CR, FPRs, XER...) with LR / CTR left to the caller.
-void RandomState(poyo::State& s, Rng& rng);
+// Builds a synthetic main.dol differential Program at `pc` with random stack/scratch inputs.
+Program MakeDolProgram(uint32_t pc, Rng& rng, uint64_t maxInstructions = 20000, const char* name = nullptr);
 
 }  // namespace fe_test

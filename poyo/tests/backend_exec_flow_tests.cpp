@@ -63,41 +63,46 @@ uint32_t MustCompile(Harness& h, const Function& f, const TargetRegs& t) {
     return off;
 }
 
+struct CallPair {
+    Harness h;
+    uint32_t caller = 0, callee = 0;
+    bool Setup(bool indirect = false, uint32_t newLr = 0) {
+        if (!h.ok()) return false;
+        h.stopOnUnknown = true;
+        caller = MustCompile(h, BuildCaller(kB, indirect), h.target());
+        callee = MustCompile(h, BuildCallee(newLr), h.target());
+        if (!caller || !callee) return false;
+        h.ClearRegions();
+        h.Register(kB, callee);
+        return true;
+    }
+};
+
 }  // namespace
 
 TEST(backend_call_between_regions) {
-    Harness h;
-    REQUIRE(h.ok());
-    h.stopOnUnknown = true;
+    CallPair p;
     for (int indirect = 0; indirect < 2; ++indirect) {
-        const uint32_t a = MustCompile(h, BuildCaller(kB, indirect), h.target());
-        const uint32_t b = MustCompile(h, BuildCallee(0), h.target());
-        REQUIRE(a && b);
-        h.ClearRegions();
-        h.Register(kB, b);
+        REQUIRE(p.Setup(indirect != 0));
         State s{};
         s.gpr[3] = 5;
         s.gpr[9] = kB;
-        h.lookupCount.clear();
-        const RunResult r = h.Enter(s, a);
+        p.h.lookupCount.clear();
+        const RunResult r = p.h.Enter(s, p.caller);
         CHECK_EQ(r.status, abi::kStatusStop);
         CHECK_EQ(s.pc, kExitPc);
         CHECK_EQ(s.gpr[3], 106u);
         CHECK_EQ(s.gpr[4], 212u);
-        CHECK_EQ(h.lookupCount[kB & 0x3FFFFFFCu], 1u);
+        CHECK_EQ(p.h.lookupCount[kB & 0x3FFFFFFCu], 1u);
     }
 }
 
 TEST(backend_return_mismatch) {
-    Harness h;
-    REQUIRE(h.ok());
-    h.stopOnUnknown = true;
-    const uint32_t a = MustCompile(h, BuildCaller(kB, false), h.target());
-    const uint32_t b = MustCompile(h, BuildCallee(0x80005000u), h.target());
-    h.Register(kB, b);
+    CallPair p;
+    REQUIRE(p.Setup(false, 0x80005000u));
     State s{};
     s.gpr[3] = 5;
-    const RunResult r = h.Enter(s, a);
+    const RunResult r = p.h.Enter(s, p.caller);
     CHECK_EQ(r.status, abi::kStatusStop);
     CHECK_EQ(s.pc, 0x80005000u);  // dispatched to LR, the stale frame dropped by the exit stub
     CHECK_EQ(s.gpr[3], 106u);
@@ -105,16 +110,12 @@ TEST(backend_return_mismatch) {
 }
 
 TEST(backend_depth_guard_reset) {
-    Harness h;
-    REQUIRE(h.ok());
-    h.stopOnUnknown = true;
-    const uint32_t a = MustCompile(h, BuildCaller(kB, false), h.target());
-    const uint32_t b = MustCompile(h, BuildCallee(0), h.target());
-    h.Register(kB, b);
+    CallPair p;
+    REQUIRE(p.Setup());
     State s{};
     s.gpr[3] = 5;
     s.scratch[abi::kSlotStackLimit] = ~uint64_t{0};  // every call resets the host stack
-    const RunResult r = h.Enter(s, a);
+    const RunResult r = p.h.Enter(s, p.caller);
     // The call became a jump; B's return mismatches the sentinel frame and dispatches to the return pc.
     CHECK_EQ(r.status, abi::kStatusStop);
     CHECK_EQ(s.pc, kA + 8);
@@ -189,17 +190,13 @@ TEST(backend_recursion_with_resets) {
 }
 
 TEST(backend_stale_continuation) {
-    Harness h;
-    REQUIRE(h.ok());
-    h.stopOnUnknown = true;
-    const uint32_t a = MustCompile(h, BuildCaller(kB, false), h.target());
-    const uint32_t b = MustCompile(h, BuildCallee(0), h.target());
-    h.Register(kB, b);
+    CallPair p;
+    REQUIRE(p.Setup());
     State s{};
     s.gpr[3] = 5;
-    h.validity() = 0;  // the caller was invalidated while on the stack
-    const RunResult r = h.Enter(s, a);
-    h.validity() = 1;
+    p.h.validity() = 0;  // the caller was invalidated while on the stack
+    const RunResult r = p.h.Enter(s, p.caller);
+    p.h.validity() = 1;
     CHECK_EQ(r.status, abi::kStatusStop);
     CHECK_EQ(s.pc, kA + 8);
     CHECK_EQ(s.gpr[3], 106u);

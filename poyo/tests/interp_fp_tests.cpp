@@ -233,9 +233,7 @@ TEST(interp_fp_record_forms) {
         c.Exec(AForm(k.op, 4, 1, 2, 3, true));
         const char* mn = isa::Mnemonic(k.op);
         CHECK_MSG(c.s.fpscr == k.r.fpscr, "%s. fpscr %08x != %08x", mn, c.s.fpscr, k.r.fpscr);
-        const uint32_t cr1 = ((k.r.fpscr >> 28) & 0x8u) | ((k.r.fpscr >> 28) & 0x4u) | ((k.r.fpscr >> 28) & 0x2u) |
-                             ((k.r.fpscr >> 28) & 0x1u);
-        CHECK_MSG(c.Cr(1) == cr1, "%s. CR1 %x", mn, c.Cr(1));
+        CHECK_MSG(c.Cr(1) == (k.r.fpscr >> 28), "%s. CR1 %x", mn, c.Cr(1));
         CHECK_EQ(c.Cr(0), 0x2u);
         if (k.r.write) {
             CHECK_MSG(c.s.fpr[4].ps0 == U(k.r.value), "%s. ps0", mn);

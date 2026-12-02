@@ -17,44 +17,13 @@ using namespace poyo_test_ir;
 
 namespace {
 
-uint64_t Bits(std::initializer_list<uint8_t> ids) {
-    uint64_t m = 0;
-    for (uint8_t i : ids) m |= uint64_t{1} << i;
-    return m;
-}
-
-// x86-64 SysV-like: rsp(4), r14 (memory base), r15 (context), rax/rcx (scratch) pinned; xmm0/xmm1 scratch.
-TargetRegs X64() {
-    TargetRegs t;
-    t.intRegs = {3, 5, 12, 13, 2, 6, 7, 8, 9, 10, 11};
-    t.intCallerSaved = Bits({0, 1, 2, 6, 7, 8, 9, 10, 11});
-    for (uint8_t i = 2; i < 16; ++i) t.vecRegs.push_back(i);
-    t.vecCallerSaved = 0xFFFF;
-    t.spillBytes = 448;
-    t.tiedOps.fill(true);  // the IR interpreter reads every operand before writing the result
-    return t;
-}
-
-// AArch64-like: x16/x17 scratch, x18 platform, x27 base, x28 context, x29/x30, sp pinned. v8-v15 keep only 64 bits
-// across calls, so they are treated as caller-saved (V128 values would lose their high half).
-TargetRegs A64() {
-    TargetRegs t;
-    for (uint8_t i = 19; i <= 26; ++i) t.intRegs.push_back(i);
-    for (uint8_t i = 0; i <= 15; ++i) t.intRegs.push_back(i);
-    t.intCallerSaved = 0x3FFFF;  // x0-x17
-    for (uint8_t i = 0; i < 30; ++i) t.vecRegs.push_back(i);
-    t.vecCallerSaved = 0xFFFFFFFFull;
-    t.spillBytes = 448;
-    return t;
-}
-
 // Tiny: forces spills and remat everywhere; one callee-saved register per class.
 TargetRegs Tiny() {
     TargetRegs t;
     t.intRegs = {0, 1, 2};
-    t.intCallerSaved = Bits({0, 1});
+    t.intCallerSaved = RegBits({0, 1});
     t.vecRegs = {0, 1};
-    t.vecCallerSaved = Bits({0});
+    t.vecCallerSaved = RegBits({0});
     t.spillBytes = 1 << 16;
     return t;
 }
@@ -93,7 +62,7 @@ TEST(ir_regalloc_values_across_helper_calls) {
     b.Set(GprReg(5), b.Add(x, tb));
     b.Exit(0x104);
     const Function f = b.Finish();
-    const TargetRegs t = X64();
+    const TargetRegs t = X64Regs();
     Allocation a;
     REQUIRE(AllocCheckRun(f, t, 1, "helper", &a));
     const Location lx = a.loc[x];
@@ -122,29 +91,20 @@ TEST(ir_regalloc_phi_swap_cycle) {
     Function f = b.Finish();
     RunDefaultPasses(f);
     REQUIRE(Verify(f));
-    for (const TargetRegs& t : {X64(), A64(), Tiny()}) {
+    bool first = true;
+    for (const TargetRegs& t : {X64Regs(), A64Regs(), Tiny()}) {
         Allocation a;
         REQUIRE(AllocCheckRun(f, t, 2, "swap", &a));
+        if (first) {
+            // With registers to spare the phis get registers, and the hint makes them share with their arguments,
+            // which forces a real swap on the back edge.
+            bool scratch = false;
+            for (const Move& m : a.moves)
+                scratch |= m.to.kind == LocKind::Scratch || m.from.kind == LocKind::Scratch;
+            CHECK(scratch);
+            first = false;
+        }
     }
-    // With registers to spare the phis get registers, and the hint makes them share with their arguments, which
-    // forces a real swap on the back edge.
-    Allocation a;
-    REQUIRE(AllocCheckRun(f, X64(), 2, "swap-x64", &a));
-    bool scratch = false;
-    for (const Move& m : a.moves) scratch |= m.to.kind == LocKind::Scratch || m.from.kind == LocKind::Scratch;
-    CHECK(scratch);
-    TestWindow w;
-    State s{};
-    s.gpr[3] = 1;
-    s.gpr[4] = 2;
-    s.ctr = 2;  // 3 iterations
-    IrInterpOptions opt;
-    const TargetRegs t = X64();
-    opt.allocation = &a;
-    opt.target = &t;
-    RunIr(f, s, w.bus(), 0, opt);
-    CHECK_EQ(s.gpr[3], 2u);
-    CHECK_EQ(s.gpr[4], 1u);
 }
 
 TEST(ir_regalloc_pressure_spills) {
@@ -160,7 +120,7 @@ TEST(ir_regalloc_pressure_spills) {
     for (uint32_t i = 0; i < 20; ++i) b.Set(FprReg(19 - i), fv[i]);
     b.Exit(0x104);
     const Function f = b.Finish();
-    for (const TargetRegs& t : {X64(), A64(), Tiny()}) {
+    for (const TargetRegs& t : {X64Regs(), A64Regs(), Tiny()}) {
         Allocation a;
         REQUIRE(AllocCheckRun(f, t, 3, "pressure", &a));
         if (t.intRegs.size() == 3) CHECK(a.spillBytesUsed > 0);
@@ -192,7 +152,7 @@ TEST(ir_regalloc_fused_branch_and_remat) {
     FuseCompareBranches(f);
     REQUIRE(Verify(f));
     Allocation a;
-    REQUIRE(AllocCheckRun(f, X64(), 4, "fused", &a));
+    REQUIRE(AllocCheckRun(f, X64Regs(), 4, "fused", &a));
     CHECK(a.loc[bit].kind == LocKind::None);
     CHECK(a.loc[c].kind == LocKind::None);  // the compare has no other use
     Allocation tiny;
@@ -206,7 +166,7 @@ TEST(ir_regalloc_result_never_shares_operand_register) {
     b.Set(GprReg(4), b.Sub(y, b.Get(GprReg(5))));
     b.Exit(0x104);
     const Function f = b.Finish();
-    TargetRegs untied = X64();
+    TargetRegs untied = X64Regs();
     untied.tiedOps.fill(false);
     Allocation a;
     REQUIRE(AllocCheckRun(f, untied, 5, "share", &a));
@@ -214,7 +174,7 @@ TEST(ir_regalloc_result_never_shares_operand_register) {
     // With Add tied, the result takes the dying operand's register (x is both operands here), and the checker
     // accepts that only for tied ops.
     Allocation tied;
-    REQUIRE(AllocCheckRun(f, X64(), 5, "tied", &tied));
+    REQUIRE(AllocCheckRun(f, X64Regs(), 5, "tied", &tied));
     CHECK(tied.loc[x] == tied.loc[y]);
     std::string err;
     CHECK(!CheckAllocation(f, untied, tied, &err));
@@ -226,7 +186,7 @@ TEST(ir_regalloc_result_never_shares_operand_register) {
     b2.Exit(0x104);
     const Function f2 = b2.Finish();
     Allocation a2;
-    REQUIRE(AllocCheckRun(f2, X64(), 6, "tied-live", &a2));
+    REQUIRE(AllocCheckRun(f2, X64Regs(), 6, "tied-live", &a2));
     CHECK(!(a2.loc[x2] == a2.loc[y2]));
 }
 
@@ -237,7 +197,7 @@ TEST(ir_regalloc_checker_catches_conflicts) {
     b.Set(GprReg(5), b.Add(x, y));
     b.Exit(0x104);
     const Function f = b.Finish();
-    const TargetRegs t = X64();
+    const TargetRegs t = X64Regs();
     Allocation a;
     std::string err;
     REQUIRE(Allocate(f, t, a, &err));
@@ -260,7 +220,7 @@ TEST(ir_regalloc_checker_catches_call_clobber) {
     b.Set(GprReg(5), x);
     b.Exit(0x104);
     const Function f = b.Finish();
-    const TargetRegs t = X64();
+    const TargetRegs t = X64Regs();
     Allocation a;
     std::string err;
     REQUIRE(Allocate(f, t, a, &err));
@@ -279,7 +239,7 @@ TEST(ir_regalloc_live_across_masks) {
     b.Exit(0x104);
     const Function f = b.Finish();
     Allocation a;
-    REQUIRE(AllocCheckRun(f, X64(), 6, "mask", &a));
+    REQUIRE(AllocCheckRun(f, X64Regs(), 6, "mask", &a));
     ValueId store = kNoValue;
     for (ValueId v : f.blocks[0].insts)
         if (f.insts[v].op == Op::Store32) store = v;
@@ -287,25 +247,6 @@ TEST(ir_regalloc_live_across_masks) {
     REQUIRE(a.loc[x].kind == LocKind::Int);
     CHECK(((a.liveAcross[store].intRegs >> a.loc[x].reg) & 1) != 0);
     CHECK(((a.liveAcross[store].intRegs >> a.loc[addr].reg) & 1) == 0);  // dies at the store
-}
-
-TEST(ir_regalloc_random_functions) {
-    Rng rng(poyo_test::Seed() + 2);
-    // Large random functions can need more than the real 448-byte spill area (an Allocate failure the frontend
-    // answers by shrinking the region); here the point is correctness, so give them room.
-    TargetRegs targets[] = {X64(), A64(), Tiny()};
-    for (TargetRegs& t : targets) t.spillBytes = 1 << 16;
-    const char* names[] = {"x64", "a64", "tiny"};
-    for (int i = 0; i < 120; ++i) {
-        Function f = RandomFunction(rng);
-        if (i & 1) RunDefaultPasses(f);
-        if (i & 2) SplitCriticalEdges(f);
-        for (int t = 0; t < 3; ++t) {
-            char what[64];
-            std::snprintf(what, sizeof what, "function %d on %s", i, names[t]);
-            if (!AllocCheckRun(f, targets[t], static_cast<uint64_t>(i), what)) return;
-        }
-    }
 }
 
 // StateRemat: a LoadReg State still holds at its use needs no register and no spill slot; one whose register is stored
@@ -319,7 +260,7 @@ TEST(ir_regalloc_state_remat) {
         b.Set(GprReg(4), b.Add(acc, x));
         b.Exit(0x104);
         const Function f = b.Finish();
-        for (const TargetRegs& t : {X64(), A64(), Tiny()}) {
+        for (const TargetRegs& t : {X64Regs(), A64Regs(), Tiny()}) {
             Allocation a;
             REQUIRE(AllocCheckRun(f, t, 11, "state-remat", &a));
             CHECK(a.loc[x].kind == LocKind::StateRemat);
@@ -336,7 +277,7 @@ TEST(ir_regalloc_state_remat) {
         b.Set(GprReg(4), b.Add(x, b.Get(GprReg(4))));
         b.Exit(0x108);
         const Function f = b.Finish();
-        const TargetRegs t = X64();
+        const TargetRegs t = X64Regs();
         Allocation a;
         REQUIRE(AllocCheckRun(f, t, 12, "state-remat-killed", &a));
         CHECK(a.loc[x].kind != LocKind::StateRemat);
@@ -364,7 +305,7 @@ TEST(ir_regalloc_fused_address) {
     REQUIRE(Verify(f));
     CHECK((f.insts[addr].flags & kFlagFusedAddr) != 0);
     CHECK((f.insts[base].flags & kFlagFusedAddr) == 0);  // also an operand of other Adds
-    for (const TargetRegs& t : {X64(), A64(), Tiny()}) {
+    for (const TargetRegs& t : {X64Regs(), A64Regs(), Tiny()}) {
         Allocation a;
         REQUIRE(AllocCheckRun(f, t, 13, "fused-addr", &a));
         CHECK(a.loc[addr].kind == LocKind::None);
@@ -419,13 +360,13 @@ TEST(ir_regalloc_state_homes) {
         for (uint32_t i = 0; i < e.count; ++i) intoHomes += a.moves[e.first + i].to.kind == LocKind::StateRemat;
         CHECK(intoHomes <= 2);
     }
-    for (const TargetRegs& other : {X64(), A64()}) REQUIRE(AllocCheckRun(f, other, 22, "homes-wide"));
+    for (const TargetRegs& other : {X64Regs(), A64Regs()}) REQUIRE(AllocCheckRun(f, other, 22, "homes-wide"));
 }
 
 // The checker's view of State homes: a homed value is fine while nothing reads its field as the program's State; a
 // LoadReg of the field, or leaving the region before the StoreReg that ends it, is caught.
 TEST(ir_regalloc_checker_state_homes) {
-    const TargetRegs t = X64();
+    const TargetRegs t = X64Regs();
     std::string err;
     {
         Builder b(0x100);

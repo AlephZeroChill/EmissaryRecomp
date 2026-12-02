@@ -185,11 +185,9 @@ TEST(ir_verify_bad_fusion_marker) {
     std::string err;
     CHECK_MSG(Verify(f, &err), "%s", err.c_str());
     CHECK((f.insts[f.blocks[0].insts.back()].flags & kFlagFusedCmp) != 0);
-    // A fused CrBit that the Branch no longer uses.
-    const ValueId bit = FindOp(f, Op::CrBit);
+    // A fused CrBit whose Branch no longer carries the fusion flag.
     f.insts[f.blocks[0].insts.back()].flags &= static_cast<uint8_t>(~kFlagFusedCmp);
     CHECK(Fails(f, "fused CrBit"));
-    (void)bit;
 }
 
 TEST(ir_verify_entry_rules) {

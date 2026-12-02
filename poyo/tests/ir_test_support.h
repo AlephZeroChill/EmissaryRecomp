@@ -1,41 +1,112 @@
-// Shared helpers for the IR tests: a deterministic RNG, random guest states, state comparison, a random well-formed
-// Function generator (through the Builder) and drivers that run functions with fake Interp / callee semantics.
+// Shared helpers for the IR tests: RNG / state utilities, register-file definitions, IR inspection helpers, a random
+// well-formed Function generator (through the Builder) and drivers that run functions with fake Interp / callee
+// semantics.
 #pragma once
+
+#include "harness.h"
+#include "state_test_util.h"
 
 #include "ir/builder.h"
 #include "ir/ir.h"
 #include "ir/ir_interp.h"
+#include "ir/print.h"
+#include "ir/regalloc.h"
+#include "ir/verify.h"
 #include "mem/test_window.h"
 #include "poyo/state.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace poyo_test_ir {
 
-struct Rng {
-    uint64_t s;
-    explicit Rng(uint64_t seed) : s(seed ? seed : 1) {}
-    uint64_t Next() {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        return s;
-    }
-    uint32_t Below(uint32_t n) { return static_cast<uint32_t>(Next() % n); }
-    bool Chance(uint32_t percent) { return Below(100) < percent; }
-};
+using Rng = poyo_test::Rng;
+using poyo_test::SameState;
 
 // Guest memory the generated functions use: [kMemBase, kMemBase + kMemSize).
 inline constexpr uint32_t kMemBase = 0x80010000u;
 inline constexpr uint32_t kMemSize = 0x1000u;
 
+// Register files matching the host backends (spill area: jit_abi.h kSpillBytes).
+inline constexpr uint32_t kSpillBytes = 1136;
+
+inline uint64_t RegBits(std::initializer_list<uint8_t> ids) {
+    uint64_t m = 0;
+    for (uint8_t i : ids) m |= uint64_t{1} << i;
+    return m;
+}
+
+inline void SetTiedIntOps(poyo::ir::TargetRegs& t) {
+    using poyo::ir::Op;
+    for (Op op : {Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor, Op::Mul, Op::Nand, Op::Nor, Op::Eqv, Op::Shl, Op::Shr,
+                  Op::Sar, Op::ShlI, Op::ShrI, Op::SarI, Op::RotlI, Op::Rotl, Op::Neg, Op::Not, Op::Extsb, Op::Extsh,
+                  Op::Cntlz, Op::MulHS, Op::MulHU})
+        t.tiedOps[static_cast<size_t>(op)] = true;
+}
+
+// x86-64 SysV-like: rsp, rbx (context), r15 (memory base), rax / rcx (scratch) pinned; xmm0 / xmm1 scratch.
+inline poyo::ir::TargetRegs X64Regs() {
+    poyo::ir::TargetRegs t;
+    t.intRegs = {5, 12, 13, 14, 2, 6, 7, 8, 9, 10, 11};
+    t.intCallerSaved = RegBits({0, 1, 2, 6, 7, 8, 9, 10, 11});
+    for (uint8_t i = 2; i < 16; ++i) t.vecRegs.push_back(i);
+    t.vecCallerSaved = 0xFFFF;
+    t.spillBytes = kSpillBytes;
+    SetTiedIntOps(t);
+    return t;
+}
+
+// AArch64-like: x16 / x17 scratch, x18 platform, x25-x28 pinned, x29 / x30 / sp. v8-v15 keep only 64 bits across
+// calls: caller-saved for V128 values.
+inline poyo::ir::TargetRegs A64Regs() {
+    poyo::ir::TargetRegs t;
+    for (uint8_t i = 19; i <= 24; ++i) t.intRegs.push_back(i);
+    for (uint8_t i = 0; i <= 15; ++i) t.intRegs.push_back(i);
+    t.intCallerSaved = 0x3FFFF;
+    for (uint8_t i = 0; i < 30; ++i) t.vecRegs.push_back(i);
+    t.vecCallerSaved = 0xFFFFFFFFull;
+    t.spillBytes = kSpillBytes;
+    SetTiedIntOps(t);
+    return t;
+}
+
+inline uint32_t CountOp(const poyo::ir::Function& f, poyo::ir::BlockId b, poyo::ir::Op op, int64_t imm = -1) {
+    uint32_t n = 0;
+    for (poyo::ir::ValueId v : f.blocks[b].insts)
+        if (f.insts[v].op == op && (imm < 0 || f.insts[v].imm == static_cast<uint64_t>(imm))) ++n;
+    return n;
+}
+
+inline uint32_t CountOp(const poyo::ir::Function& f, poyo::ir::Op op, int64_t imm = -1) {
+    uint32_t n = 0;
+    for (poyo::ir::BlockId b = 0; b < f.blocks.size(); ++b) n += CountOp(f, b, op, imm);
+    return n;
+}
+
+inline uint32_t CountOpGuarded(const poyo::ir::Function& f, poyo::ir::Op op, bool guarded) {
+    uint32_t n = 0;
+    for (const poyo::ir::Block& b : f.blocks)
+        for (poyo::ir::ValueId v : b.insts)
+            n += (f.insts[v].op == op && ((f.insts[v].flags & poyo::ir::kFlagGuarded) != 0) == guarded);
+    return n;
+}
+
+inline bool VerifyOk(const poyo::ir::Function& f, const char* what = nullptr) {
+    std::string err;
+    if (poyo::ir::Verify(f, &err)) return true;
+    if (what)
+        std::fprintf(stderr, "%s: verify: %s\n%s", what, err.c_str(), poyo::ir::Print(f).c_str());
+    else
+        std::fprintf(stderr, "verify: %s\n%s", err.c_str(), poyo::ir::Print(f).c_str());
+    return false;
+}
+
 void RandomState(poyo::State& s, Rng& rng);
 void RandomMemory(poyo::TestWindow& w, Rng& rng);
-// Compares the architectural parts of two states (not scratch); describes the first difference.
-bool SameState(const poyo::State& a, const poyo::State& b, std::string* diff);
 bool SameMemory(poyo::TestWindow& a, poyo::TestWindow& b, std::string* diff);
 
 // A fake Op::Interp: a deterministic function of State and the word (changes r5, r6, cr1, ctr... so barrier flushing

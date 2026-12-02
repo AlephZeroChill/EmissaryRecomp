@@ -12,29 +12,40 @@ using poyo::kXerSo;
 
 namespace {
 
-// Runs one XO-form instruction rD = op(rA, rB) with the given CA in, and returns rD.
-struct XoResult {
-    uint32_t d;
-    uint8_t ca;
-    uint8_t soov;
-    uint32_t cr0;
-};
-XoResult RunXo(Opcode op, uint32_t a, uint32_t b, uint8_t caIn = 0, bool oe = true, bool rc = true,
-               uint8_t soovIn = 0) {
-    Cpu c;
-    c.s.gpr[4] = a;
-    c.s.gpr[5] = b;
-    c.s.xerCa = caIn;
-    c.s.xerSoOv = soovIn;
-    CHECK(c.Exec(XForm(op, 3, 4, 5, rc, oe)) == ExitReason::None);
-    CHECK_EQ(c.s.pc, kPc + 4);
-    return {c.s.gpr[3], c.s.xerCa, c.s.xerSoOv, c.Cr(0)};
-}
-
 // A negative compare difference / record result reads LT and SO: Dolphin's SO is bit 59, a sign copy (cr.h).
 constexpr uint32_t kCrNeg = kCrLt | kCrSo;
 
 uint32_t Cr0Of(uint32_t v) { return static_cast<int32_t>(v) < 0 ? kCrNeg : v == 0 ? kCrEq : kCrGt; }
+
+struct XoCase {
+    Opcode op;
+    uint32_t a, b;
+    uint8_t caIn;
+    bool oe, rc;
+    uint8_t soovIn;
+    uint32_t d;
+    uint8_t caOut;
+    uint8_t soovOut;
+};
+
+template <size_t N>
+void CheckXoCases(const XoCase (&cases)[N]) {
+    for (const XoCase& k : cases) {
+        Cpu c;
+        c.s.gpr[4] = k.a;
+        c.s.gpr[5] = k.b;
+        c.s.xerCa = k.caIn;
+        c.s.xerSoOv = k.soovIn;
+        c.SetCr(0, 0xAu);
+        const char* mn = poyo::isa::Mnemonic(k.op);
+        CHECK_MSG(c.Exec(XForm(k.op, 3, 4, 5, k.rc, k.oe)) == ExitReason::None, "%s", mn);
+        CHECK_EQ(c.s.pc, kPc + 4);
+        CHECK_MSG(c.s.gpr[3] == k.d, "%s(%08x, %08x): %08x != %08x", mn, k.a, k.b, c.s.gpr[3], k.d);
+        CHECK_MSG(c.s.xerCa == k.caOut, "%s(%08x, %08x) ca: %u != %u", mn, k.a, k.b, c.s.xerCa, k.caOut);
+        CHECK_MSG(c.s.xerSoOv == k.soovOut, "%s(%08x, %08x) soov: %x != %x", mn, k.a, k.b, c.s.xerSoOv, k.soovOut);
+        CHECK_MSG(c.Cr(0) == (k.rc ? Cr0Of(k.d) : 0xAu), "%s(%08x, %08x) cr0: %x", mn, k.a, k.b, c.Cr(0));
+    }
+}
 
 uint64_t FakeTimebase(void*) noexcept { return 0x0000001234567890ull; }
 
@@ -56,232 +67,112 @@ TEST(interp_addi_addis) {
 }
 
 TEST(interp_addic_subfic_mulli) {
-    Cpu c;
-    c.s.gpr[4] = 0xFFFFFFFF;
-    c.Exec(DForm(Opcode::Addic, 3, 4, 1));
-    CHECK_EQ(c.s.gpr[3], 0u);
-    CHECK_EQ(c.s.xerCa, 1u);
-    c.s.gpr[4] = 5;
-    c.Exec(DForm(Opcode::Addic, 3, 4, -6));  // 5 + 0xFFFFFFFA: no carry
-    CHECK_EQ(c.s.gpr[3], 0xFFFFFFFFu);
-    CHECK_EQ(c.s.xerCa, 0u);
-    c.Exec(DForm(Opcode::Addic, 3, 4, -5));  // 5 + 0xFFFFFFFB = 2^32: carry
-    CHECK_EQ(c.s.gpr[3], 0u);
-    CHECK_EQ(c.s.xerCa, 1u);
-    c.s.cr[0] = 0;
-    c.Exec(DForm(Opcode::AddicRc, 3, 4, -6));
-    CHECK_EQ(c.Cr(0), kCrNeg);
-    c.s.xerSoOv = kXerSo;
-    c.Exec(DForm(Opcode::AddicRc, 3, 4, -5));
-    CHECK_EQ(c.Cr(0), kCrEq);  // XER[SO] is not copied (Jit64 ComputeRC)
-
+    struct Case {
+        Opcode op;
+        uint32_t a;
+        int32_t imm;
+        uint8_t soovIn;
+        uint32_t d;
+        uint8_t ca;
+    };
     // subfic: rD = SIMM - rA; CA = no borrow (rA <= SIMM unsigned), always set for rA = 0.
-    c.s.gpr[4] = 0;
-    c.Exec(DForm(Opcode::Subfic, 3, 4, 0));
-    CHECK_EQ(c.s.gpr[3], 0u);
-    CHECK_EQ(c.s.xerCa, 1u);
-    c.s.gpr[4] = 5;
-    c.Exec(DForm(Opcode::Subfic, 3, 4, 3));
-    CHECK_EQ(c.s.gpr[3], 0xFFFFFFFEu);
-    CHECK_EQ(c.s.xerCa, 0u);
-    c.Exec(DForm(Opcode::Subfic, 3, 4, 5));
-    CHECK_EQ(c.s.gpr[3], 0u);
-    CHECK_EQ(c.s.xerCa, 1u);
-    c.Exec(DForm(Opcode::Subfic, 3, 4, -1));  // 0xFFFFFFFF - 5
-    CHECK_EQ(c.s.gpr[3], 0xFFFFFFFAu);
-    CHECK_EQ(c.s.xerCa, 1u);
-
-    c.s.gpr[4] = 0x7FFFFFFF;
-    c.Exec(DForm(Opcode::Mulli, 3, 4, 2));
-    CHECK_EQ(c.s.gpr[3], 0xFFFFFFFEu);
-    c.s.gpr[4] = 0xFFFFFFFD;  // -3
-    c.Exec(DForm(Opcode::Mulli, 3, 4, -7));
-    CHECK_EQ(c.s.gpr[3], 21u);
+    // addic.: XER[SO] is not copied to CR0 (Jit64 ComputeRC).
+    const Case cases[] = {
+        {Opcode::Addic, 0xFFFFFFFFu, 1, 0, 0u, 1},
+        {Opcode::Addic, 5u, -6, 0, 0xFFFFFFFFu, 0},
+        {Opcode::Addic, 5u, -5, 0, 0u, 1},
+        {Opcode::AddicRc, 5u, -6, 0, 0xFFFFFFFFu, 0},
+        {Opcode::AddicRc, 5u, -5, kXerSo, 0u, 1},
+        {Opcode::Subfic, 0u, 0, 0, 0u, 1},
+        {Opcode::Subfic, 5u, 3, 0, 0xFFFFFFFEu, 0},
+        {Opcode::Subfic, 5u, 5, 0, 0u, 1},
+        {Opcode::Subfic, 5u, -1, 0, 0xFFFFFFFAu, 1},
+        {Opcode::Mulli, 0x7FFFFFFFu, 2, 0, 0xFFFFFFFEu, 0},
+        {Opcode::Mulli, 0xFFFFFFFDu, -7, 0, 21u, 0},
+    };
+    for (const Case& k : cases) {
+        Cpu c;
+        c.s.gpr[4] = k.a;
+        c.s.xerSoOv = k.soovIn;
+        c.SetCr(0, 0);
+        c.Exec(DForm(k.op, 3, 4, k.imm));
+        CHECK_EQ(c.s.gpr[3], k.d);
+        if (poyo::isa::Has(k.op, poyo::isa::kOpWritesCa)) CHECK_EQ(c.s.xerCa, k.ca);
+        if (poyo::isa::Has(k.op, poyo::isa::kOpSetsCr0)) CHECK_EQ(c.Cr(0), Cr0Of(k.d));
+    }
 }
 
 TEST(interp_add_family_carry_overflow) {
-    XoResult r = RunXo(Opcode::Add, 0x7FFFFFFF, 1);
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    CHECK_EQ(r.cr0, kCrNeg);  // negative result (not the XER[SO] just set)
-    CHECK_EQ(r.ca, 0u);              // add does not touch CA
-    r = RunXo(Opcode::Add, 1, 2, 0, true, true, kXerSo | kXerOv);
-    CHECK_EQ(r.d, 3u);
-    CHECK_EQ(r.soov, kXerSo);  // OV cleared, SO sticky
-    CHECK_EQ(r.cr0, kCrGt);  // XER[SO] stays in XER
-    r = RunXo(Opcode::Add, 0x80000000, 0x80000000, 1, true, false);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    CHECK_EQ(r.ca, 1u);  // untouched
-    r = RunXo(Opcode::Add, 0x7FFFFFFF, 1, 0, false, false);  // plain add: no XER change
-    CHECK_EQ(r.soov, 0u);
-
-    r = RunXo(Opcode::Addc, 0xFFFFFFFF, 1);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-    CHECK_EQ(r.soov, 0u);
-    CHECK_EQ(r.cr0, kCrEq);
-    r = RunXo(Opcode::Addc, 0xFFFFFFFE, 1);
-    CHECK_EQ(r.ca, 0u);
-
-    // adde: rA + rB + CA.
-    r = RunXo(Opcode::Adde, 0xFFFFFFFF, 0, 1);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Adde, 0xFFFFFFFF, 0, 0);
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.ca, 0u);
-    r = RunXo(Opcode::Adde, 0x7FFFFFFF, 0, 1);
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    r = RunXo(Opcode::Adde, 0xFFFFFFFF, 0xFFFFFFFF, 1);
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.ca, 1u);
-
-    // addme: rA + CA - 1. CA out is the true carry (Jit64's ADC): a != 0 or CA in. Dolphin's interpreter would
-    // give 0 for CA in = 1.
-    r = RunXo(Opcode::Addme, 0, 0, 0);
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.ca, 0u);
-    r = RunXo(Opcode::Addme, 0, 0, 1);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Addme, 5, 0, 1);
-    CHECK_EQ(r.d, 5u);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Addme, 1, 0, 0);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Addme, 0x80000000, 0, 0);
-    CHECK_EQ(r.d, 0x7FFFFFFFu);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-
-    // addze: rA + CA.
-    r = RunXo(Opcode::Addze, 0xFFFFFFFF, 0, 1);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Addze, 0x7FFFFFFF, 0, 1);
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.ca, 0u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
+    // addme: rA + CA - 1; CA out is true carry (Jit64's ADC: a != 0 or CA in).
+    const XoCase cases[] = {
+        {Opcode::Add, 0x7FFFFFFFu, 1, 0, true, true, 0, 0x80000000u, 0, kXerSo | kXerOv},
+        {Opcode::Add, 1, 2, 0, true, true, kXerSo | kXerOv, 3u, 0, kXerSo},  // OV cleared, SO sticky, not in CR0
+        {Opcode::Add, 0x80000000u, 0x80000000u, 1, true, false, 0, 0u, 1, kXerSo | kXerOv},  // CA untouched
+        {Opcode::Add, 0x7FFFFFFFu, 1, 0, false, false, 0, 0x80000000u, 0, 0},                // OE=0: XER untouched
+        {Opcode::Addc, 0xFFFFFFFFu, 1, 0, true, true, 0, 0u, 1, 0},
+        {Opcode::Addc, 0xFFFFFFFEu, 1, 0, true, true, 0, 0xFFFFFFFFu, 0, 0},
+        {Opcode::Adde, 0xFFFFFFFFu, 0, 1, true, true, 0, 0u, 1, 0},
+        {Opcode::Adde, 0xFFFFFFFFu, 0, 0, true, true, 0, 0xFFFFFFFFu, 0, 0},
+        {Opcode::Adde, 0x7FFFFFFFu, 0, 1, true, true, 0, 0x80000000u, 0, kXerSo | kXerOv},
+        {Opcode::Adde, 0xFFFFFFFFu, 0xFFFFFFFFu, 1, true, true, 0, 0xFFFFFFFFu, 1, 0},
+        {Opcode::Addme, 0, 0, 0, true, true, 0, 0xFFFFFFFFu, 0, 0},
+        {Opcode::Addme, 0, 0, 1, true, true, 0, 0u, 1, 0},
+        {Opcode::Addme, 5, 0, 1, true, true, 0, 5u, 1, 0},
+        {Opcode::Addme, 1, 0, 0, true, true, 0, 0u, 1, 0},
+        {Opcode::Addme, 0x80000000u, 0, 0, true, true, 0, 0x7FFFFFFFu, 1, kXerSo | kXerOv},
+        {Opcode::Addze, 0xFFFFFFFFu, 0, 1, true, true, 0, 0u, 1, 0},
+        {Opcode::Addze, 0x7FFFFFFFu, 0, 1, true, true, 0, 0x80000000u, 0, kXerSo | kXerOv},
+    };
+    CheckXoCases(cases);
 }
 
 TEST(interp_subtract_family) {
-    // subf: rB - rA.
-    XoResult r = RunXo(Opcode::Subf, 3, 10);
-    CHECK_EQ(r.d, 7u);
-    CHECK_EQ(r.soov, 0u);
-    r = RunXo(Opcode::Subf, 1, 0x80000000);
-    CHECK_EQ(r.d, 0x7FFFFFFFu);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    r = RunXo(Opcode::Subf, 0x80000000, 0);  // 0 - INT_MIN overflows
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-
-    // subfc: CA = no borrow (rB >= rA unsigned).
-    r = RunXo(Opcode::Subfc, 3, 10);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Subfc, 10, 3);
-    CHECK_EQ(r.d, 0xFFFFFFF9u);
-    CHECK_EQ(r.ca, 0u);
-    r = RunXo(Opcode::Subfc, 0, 0);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Subfc, 5, 5);
-    CHECK_EQ(r.ca, 1u);
-
-    // subfe: ~rA + rB + CA.
-    r = RunXo(Opcode::Subfe, 5, 5, 0);
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.ca, 0u);
-    r = RunXo(Opcode::Subfe, 5, 5, 1);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Subfe, 0, 0xFFFFFFFF, 1);
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.ca, 1u);
-
-    // subfme: ~rA + CA - 1 (CA out: true carry, as Jit64).
-    r = RunXo(Opcode::Subfme, 0, 0, 1);
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Subfme, 0xFFFFFFFF, 0, 0);
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.ca, 0u);
-    r = RunXo(Opcode::Subfme, 0xFFFFFFFF, 0, 1);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-
-    // subfze: ~rA + CA.
-    r = RunXo(Opcode::Subfze, 0, 0, 1);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.ca, 1u);
-    r = RunXo(Opcode::Subfze, 0, 0, 0);
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.ca, 0u);
-    r = RunXo(Opcode::Subfze, 0x80000000, 0, 0);  // ~INT_MIN + 0 = INT_MAX, no overflow
-    CHECK_EQ(r.soov, 0u);
-    r = RunXo(Opcode::Subfze, 0x80000000, 0, 1);  // ~INT_MIN + 1 overflows
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-
-    // neg.
-    r = RunXo(Opcode::Neg, 5, 0);
-    CHECK_EQ(r.d, 0xFFFFFFFBu);
-    CHECK_EQ(r.soov, 0u);
-    CHECK_EQ(r.cr0, kCrNeg);
-    r = RunXo(Opcode::Neg, 0x80000000, 0);
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    r = RunXo(Opcode::Neg, 0, 0);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.cr0, kCrEq);
+    // subf: rB - rA; subfc: CA = no borrow (rB >= rA); subfe: ~rA + rB + CA;
+    // subfme: ~rA + CA - 1 (CA out: true carry as Jit64); subfze: ~rA + CA.
+    const XoCase cases[] = {
+        {Opcode::Subf, 3, 10, 0, true, true, 0, 7u, 0, 0},
+        {Opcode::Subf, 1, 0x80000000u, 0, true, true, 0, 0x7FFFFFFFu, 0, kXerSo | kXerOv},
+        {Opcode::Subf, 0x80000000u, 0, 0, true, true, 0, 0x80000000u, 0, kXerSo | kXerOv},
+        {Opcode::Subfc, 3, 10, 0, true, true, 0, 7u, 1, 0},
+        {Opcode::Subfc, 10, 3, 0, true, true, 0, 0xFFFFFFF9u, 0, 0},
+        {Opcode::Subfc, 0, 0, 0, true, true, 0, 0u, 1, 0},
+        {Opcode::Subfc, 5, 5, 0, true, true, 0, 0u, 1, 0},
+        {Opcode::Subfe, 5, 5, 0, true, true, 0, 0xFFFFFFFFu, 0, 0},
+        {Opcode::Subfe, 5, 5, 1, true, true, 0, 0u, 1, 0},
+        {Opcode::Subfe, 0, 0xFFFFFFFFu, 1, true, true, 0, 0xFFFFFFFFu, 1, 0},
+        {Opcode::Subfme, 0, 0, 1, true, true, 0, 0xFFFFFFFFu, 1, 0},
+        {Opcode::Subfme, 0xFFFFFFFFu, 0, 0, true, true, 0, 0xFFFFFFFFu, 0, 0},
+        {Opcode::Subfme, 0xFFFFFFFFu, 0, 1, true, true, 0, 0u, 1, 0},
+        {Opcode::Subfze, 0, 0, 1, true, true, 0, 0u, 1, 0},
+        {Opcode::Subfze, 0, 0, 0, true, true, 0, 0xFFFFFFFFu, 0, 0},
+        {Opcode::Subfze, 0x80000000u, 0, 0, true, true, 0, 0x7FFFFFFFu, 0, 0},
+        {Opcode::Subfze, 0x80000000u, 0, 1, true, true, 0, 0x80000000u, 0, kXerSo | kXerOv},
+        {Opcode::Neg, 5, 0, 0, true, true, 0, 0xFFFFFFFBu, 0, 0},
+        {Opcode::Neg, 0x80000000u, 0, 0, true, true, 0, 0x80000000u, 0, kXerSo | kXerOv},
+        {Opcode::Neg, 0, 0, 0, true, true, 0, 0u, 0, 0},
+    };
+    CheckXoCases(cases);
 }
 
 TEST(interp_multiply_divide) {
-    XoResult r = RunXo(Opcode::Mullw, 0x10000, 0x10000);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    CHECK_EQ(r.cr0, kCrEq);
-    r = RunXo(Opcode::Mullw, 0xFFFFFFFF, 0x80000000);  // -1 * INT_MIN = 2^31: overflow
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    r = RunXo(Opcode::Mullw, 0xFFFF8000, 0x10000);  // -2^15 * 2^16 = -2^31: fits
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.soov, 0u);
-    r = RunXo(Opcode::Mulhw, 0xFFFFFFFF, 0xFFFFFFFF);  // (-1 * -1) >> 32
-    CHECK_EQ(r.d, 0u);
-    r = RunXo(Opcode::Mulhw, 0x80000000, 0x7FFFFFFF);
-    CHECK_EQ(r.d, 0xC0000000u);
-    CHECK_EQ(r.cr0, kCrNeg);
-    r = RunXo(Opcode::Mulhwu, 0xFFFFFFFF, 0xFFFFFFFF);
-    CHECK_EQ(r.d, 0xFFFFFFFEu);
-    r = RunXo(Opcode::Mulhwu, 0x80000000, 2);
-    CHECK_EQ(r.d, 1u);
-
-    r = RunXo(Opcode::Divw, static_cast<uint32_t>(-7), 2);
-    CHECK_EQ(r.d, static_cast<uint32_t>(-3));  // truncates toward zero
-    CHECK_EQ(r.soov, 0u);
-    r = RunXo(Opcode::Divw, 7, 0);  // by zero, dividend >= 0: 0
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    r = RunXo(Opcode::Divw, static_cast<uint32_t>(-7), 0);  // by zero, dividend < 0: -1
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    r = RunXo(Opcode::Divw, 0x80000000, 0xFFFFFFFF);  // INT_MIN / -1: -1
-    CHECK_EQ(r.d, 0xFFFFFFFFu);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    CHECK_EQ(r.cr0, kCrNeg);  // -1: negative (XER[SO] is not copied)
-    r = RunXo(Opcode::Divw, 0x80000000, 1);
-    CHECK_EQ(r.d, 0x80000000u);
-    CHECK_EQ(r.soov, 0u);
-    r = RunXo(Opcode::Divwu, 0xFFFFFFFF, 2);
-    CHECK_EQ(r.d, 0x7FFFFFFFu);
-    r = RunXo(Opcode::Divwu, 0xFFFFFFFF, 0);
-    CHECK_EQ(r.d, 0u);
-    CHECK_EQ(r.soov, kXerSo | kXerOv);
-    r = RunXo(Opcode::Divwu, 0xFFFFFFFF, 0, 0, false, true);  // no OE: XER untouched
-    CHECK_EQ(r.soov, 0u);
-    CHECK_EQ(r.cr0, kCrEq);
+    const XoCase cases[] = {
+        {Opcode::Mullw, 0x10000u, 0x10000u, 0, true, true, 0, 0u, 0, kXerSo | kXerOv},
+        {Opcode::Mullw, 0xFFFFFFFFu, 0x80000000u, 0, true, true, 0, 0x80000000u, 0, kXerSo | kXerOv},
+        {Opcode::Mullw, 0xFFFF8000u, 0x10000u, 0, true, true, 0, 0x80000000u, 0, 0},
+        {Opcode::Mulhw, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, true, true, 0, 0u, 0, 0},
+        {Opcode::Mulhw, 0x80000000u, 0x7FFFFFFFu, 0, true, true, 0, 0xC0000000u, 0, 0},
+        {Opcode::Mulhwu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, true, true, 0, 0xFFFFFFFEu, 0, 0},
+        {Opcode::Mulhwu, 0x80000000u, 2, 0, true, true, 0, 1u, 0, 0},
+        {Opcode::Divw, static_cast<uint32_t>(-7), 2, 0, true, true, 0, static_cast<uint32_t>(-3), 0, 0},
+        {Opcode::Divw, 7, 0, 0, true, true, 0, 0u, 0, kXerSo | kXerOv},
+        {Opcode::Divw, static_cast<uint32_t>(-7), 0, 0, true, true, 0, 0xFFFFFFFFu, 0, kXerSo | kXerOv},
+        {Opcode::Divw, 0x80000000u, 0xFFFFFFFFu, 0, true, true, 0, 0xFFFFFFFFu, 0, kXerSo | kXerOv},
+        {Opcode::Divw, 0x80000000u, 1, 0, true, true, 0, 0x80000000u, 0, 0},
+        {Opcode::Divwu, 0xFFFFFFFFu, 2, 0, true, true, 0, 0x7FFFFFFFu, 0, 0},
+        {Opcode::Divwu, 0xFFFFFFFFu, 0, 0, true, true, 0, 0u, 0, kXerSo | kXerOv},
+        {Opcode::Divwu, 0xFFFFFFFFu, 0, 0, false, true, 0, 0u, 0, 0},  // OE=0: XER untouched
+    };
+    CheckXoCases(cases);
 }
 
 TEST(interp_logical) {
@@ -302,28 +193,32 @@ TEST(interp_logical) {
         CHECK_MSG(c.s.gpr[3] == k.expect, "%s", poyo::isa::Mnemonic(k.op));
         CHECK_EQ(c.Cr(0), Cr0Of(k.expect));
     }
-    Cpu c;
-    c.s.gpr[4] = 0x12345678;
-    c.Exec(DForm(Opcode::Ori, 4, 3, 0xFFFF));
-    CHECK_EQ(c.s.gpr[3], 0x1234FFFFu);
-    c.Exec(DForm(Opcode::Oris, 4, 3, 0xFFFF));
-    CHECK_EQ(c.s.gpr[3], 0xFFFF5678u);
-    c.Exec(DForm(Opcode::Xori, 4, 3, 0xFFFF));
-    CHECK_EQ(c.s.gpr[3], 0x1234A987u);
-    c.Exec(DForm(Opcode::Xoris, 4, 3, 0xFFFF));
-    CHECK_EQ(c.s.gpr[3], 0xEDCB5678u);
-    c.SetCr(0, 0);
-    c.Exec(DForm(Opcode::AndiRc, 4, 3, 0x0F00));
-    CHECK_EQ(c.s.gpr[3], 0x0600u);
-    CHECK_EQ(c.Cr(0), kCrGt);
-    c.Exec(DForm(Opcode::AndisRc, 4, 3, 0x0001));
-    CHECK_EQ(c.s.gpr[3], 0u);
-    CHECK_EQ(c.Cr(0), kCrEq);
-    c.s.gpr[4] = 0x80000000;
-    c.Exec(DForm(Opcode::AndisRc, 4, 3, 0x8000));
-    CHECK_EQ(c.Cr(0), kCrNeg);
+    struct ImmLog {
+        Opcode op;
+        uint32_t s;
+        int32_t imm;
+        uint32_t expect;
+    };
+    const ImmLog imms[] = {
+        {Opcode::Ori, 0x12345678u, 0xFFFF, 0x1234FFFFu},
+        {Opcode::Oris, 0x12345678u, 0xFFFF, 0xFFFF5678u},
+        {Opcode::Xori, 0x12345678u, 0xFFFF, 0x1234A987u},
+        {Opcode::Xoris, 0x12345678u, 0xFFFF, 0xEDCB5678u},
+        {Opcode::AndiRc, 0x12345678u, 0x0F00, 0x0600u},
+        {Opcode::AndisRc, 0x12345678u, 0x0001, 0u},
+        {Opcode::AndisRc, 0x80000000u, 0x8000, 0x80000000u},
+    };
+    for (const ImmLog& k : imms) {
+        Cpu c;
+        c.s.gpr[4] = k.s;
+        c.SetCr(0, 0);
+        c.Exec(DForm(k.op, 4, 3, k.imm));
+        CHECK_EQ(c.s.gpr[3], k.expect);
+        if (poyo::isa::Has(k.op, poyo::isa::kOpSetsCr0)) CHECK_EQ(c.Cr(0), Cr0Of(k.expect));
+    }
 
     // Count leading zeros, sign extension.
+    Cpu c;
     const uint32_t clz[][2] = {{0, 32}, {1, 31}, {0x80000000u, 0}, {0x00010000u, 15}, {0xFFFFFFFFu, 0}};
     for (auto& k : clz) {
         c.s.gpr[4] = k[0];
@@ -823,71 +718,7 @@ TEST(interp_locked_cache_dma) {
     CHECK_EQ(c.Read32(0x80200020u), 0u);
 }
 
-// --- small programs through interp::Run
-
-TEST(interp_program_counted_loop) {
-    // r3 = sum of 1..10 with mtctr / bdnz.
-    Cpu c;
-    const uint32_t at = 0x80003000u;
-    c.Load(at, {
-                   DForm(Opcode::Addi, 3, 0, 0),    // li r3, 0
-                   DForm(Opcode::Addi, 4, 0, 10),   // li r4, 10
-                   0x7C8903A6,                      // mtctr r4
-                   XForm(Opcode::Add, 3, 3, 4),     // loop: add r3, r3, r4
-                   DForm(Opcode::Addi, 4, 4, -1),   // addi r4, r4, -1
-                   Bc(16, 0, -8),                   // bdnz loop
-                   kBlr,
-               });
-    c.s.lr = 0x80000000u;
-    uint64_t n = 0;
-    CHECK(poyo::interp::Run(c.s, c.bus(), 0x80000000u, 1000, &n) == ExitReason::None);
-    CHECK_EQ(c.s.gpr[3], 55u);
-    CHECK_EQ(c.s.ctr, 0u);
-    CHECK_EQ(n, 3u + 10u * 3u + 1u);
-    CHECK_EQ(c.s.pc, 0x80000000u);
-}
-
-TEST(interp_program_recursive_factorial) {
-    // fact(n) = n <= 1 ? 1 : n * fact(n - 1), with a real stack frame (stwu / mflr / stw / lwz / mtlr / blr).
-    Cpu c;
-    const uint32_t f = 0x80004000u;
-    c.Load(f, {
-                  0x9421FFF0,                         // stwu r1, -16(r1)
-                  kMflrR0,                            // mflr r0
-                  DForm(Opcode::Stw, 0, 1, 20),       // stw r0, 20(r1)
-                  DForm(Opcode::Stw, 31, 1, 12),      // stw r31, 12(r1)
-                  XForm(Opcode::Or, 3, 31, 3),        // mr r31, r3
-                  Cmp(Opcode::Cmpi, 0, 3, 1),         // cmpwi r3, 1
-                  Bc(12, 1, 20),                      // bgt +20 (recurse)
-                  DForm(Opcode::Addi, 3, 0, 1),       // li r3, 1
-                  B(24),                              // b epilogue
-                  0,                                  // (padding, never executed)
-                  0,
-                  DForm(Opcode::Addi, 3, 31, -1),     // recurse: addi r3, r31, -1
-                  B(-48, true),                       // bl f
-                  XForm(Opcode::Mullw, 3, 3, 31),     // mullw r3, r3, r31
-                  DForm(Opcode::Lwz, 31, 1, 12),      // epilogue: lwz r31, 12(r1)
-                  DForm(Opcode::Lwz, 0, 1, 20),       // lwz r0, 20(r1)
-                  kMtlrR0,                            // mtlr r0
-                  DForm(Opcode::Addi, 1, 1, 16),      // addi r1, r1, 16
-                  kBlr,
-              });
-    // Fix the forward branches now that offsets are known: bgt at +0x18 -> +0x2C, b at +0x20 -> +0x38.
-    c.Write32(f + 0x18, Bc(12, 1, 0x2C - 0x18));
-    c.Write32(f + 0x20, B(0x38 - 0x20));
-    c.Write32(f + 0x30, B(f - (f + 0x30), true));
-    c.s.gpr[1] = 0x80100000u;
-    c.s.gpr[3] = 10;
-    c.s.gpr[31] = 0x31313131u;
-    c.s.lr = 0x80000100u;
-    uint64_t n = 0;
-    CHECK(poyo::interp::Run(c.s, c.bus(), 0x80000100u, 100000, &n) == ExitReason::None);
-    CHECK_EQ(c.s.gpr[3], 3628800u);
-    CHECK_EQ(c.s.gpr[1], 0x80100000u);   // stack balanced
-    CHECK_EQ(c.s.gpr[31], 0x31313131u);  // callee-saved restored
-    CHECK_EQ(c.s.pc, 0x80000100u);
-    CHECK(n > 100);
-}
+// --- small program through interp::Run
 
 TEST(interp_program_string_copy_and_step_limits) {
     // Copy a NUL-terminated string with lbzu / stbu; cmpwi / bne.

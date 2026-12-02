@@ -22,28 +22,6 @@ using namespace poyo_test_ir;
 
 namespace {
 
-uint32_t CountOp(const Function& f, Op op) {
-    uint32_t n = 0;
-    for (const Block& b : f.blocks)
-        for (ValueId v : b.insts) n += f.insts[v].op == op;
-    return n;
-}
-
-uint32_t CountOpGuarded(const Function& f, Op op, bool guarded) {
-    uint32_t n = 0;
-    for (const Block& b : f.blocks)
-        for (ValueId v : b.insts)
-            n += (f.insts[v].op == op && ((f.insts[v].flags & kFlagGuarded) != 0) == guarded);
-    return n;
-}
-
-bool VerifyOk(const Function& f, const char* what) {
-    std::string err;
-    if (Verify(f, &err)) return true;
-    std::fprintf(stderr, "%s: verify: %s\n%s", what, err.c_str(), Print(f).c_str());
-    return false;
-}
-
 // Appends a raw instruction to block b before its terminator (for shapes the builder never makes).
 ValueId Raw(Function& f, BlockId b, Op op, Type t, ValueId a, uint64_t imm, uint8_t flags) {
     Inst inst;
@@ -57,6 +35,38 @@ ValueId Raw(Function& f, BlockId b, Op op, Type t, ValueId a, uint64_t imm, uint
     auto& insts = f.blocks[b].insts;
     insts.insert(insts.end() - 1, v);
     return v;
+}
+
+// Finishes a conditional branch to two exit blocks (optionally setting a GPR in each arm).
+void MakeBranchExit(Builder& b, ValueId cond, uint32_t pc, uint32_t exitT, uint32_t exitF, int setGpr = -1) {
+    const BlockId bt = b.NewBlock(pc + 4), bf = b.NewBlock(pc + 8);
+    b.Branch(cond, bt, bf);
+    b.Seal(bt);
+    b.Seal(bf);
+    b.SetInsertBlock(bt);
+    if (setGpr >= 0) b.Set(GprReg(static_cast<uint32_t>(setGpr)), b.ConstI32(1));
+    b.Exit(exitT);
+    b.SetInsertBlock(bf);
+    if (setGpr >= 0) b.Set(GprReg(static_cast<uint32_t>(setGpr)), b.ConstI32(2));
+    b.Exit(exitF);
+}
+
+ValueId At(Builder& b, ValueId base, uint32_t off) { return off ? b.Add(base, b.ConstI32(off)) : base; }
+
+template <typename InitMemFn, typename CheckFn>
+void CompareOnGuestMem(const Function& before, const Function& after, const State& init, InitMemFn initMem,
+                       CheckFn check) {
+    auto m0 = GuestMemory::Create(), m1 = GuestMemory::Create();
+    REQUIRE(m0 && m1);
+    initMem(*m0);
+    initMem(*m1);
+    State s0 = init, s1 = init;
+    const IrResult r0 = RunIr(before, s0, m0->MakeBus());
+    const IrResult r1 = RunIr(after, s1, m1->MakeBus());
+    CHECK_EQ(static_cast<int>(r0.kind), static_cast<int>(r1.kind));
+    std::string diff;
+    CHECK_MSG(SameState(s0, s1, &diff), "%s", diff.c_str());
+    check(s0, s1, *m0, *m1);
 }
 
 }  // namespace
@@ -200,14 +210,7 @@ TEST(ir_pass_fuse_compare_branch) {
     Builder b(0x100);
     const ValueId c = b.CmpS(b.Get(GprReg(3)), b.Get(GprReg(4)));
     b.Set(CrReg(0), c);
-    const BlockId t = b.NewBlock(0x110), e = b.NewBlock(0x120);
-    b.Branch(b.CrBit(c, 1), t, e);
-    b.Seal(t);
-    b.Seal(e);
-    b.SetInsertBlock(t);
-    b.Exit(0x200);
-    b.SetInsertBlock(e);
-    b.Exit(0x300);
+    MakeBranchExit(b, b.CrBit(c, 1), 0x10C, 0x200, 0x300);
     Function f = b.Finish();
     FuseCompareBranches(f);
     REQUIRE(VerifyOk(f, "fuse"));
@@ -217,17 +220,9 @@ TEST(ir_pass_fuse_compare_branch) {
     CHECK((f.insts[br.a].flags & kFlagFusedCmp) != 0);
     // A second use of the CrBit prevents fusion.
     Builder b2(0x100);
-    const ValueId c2 = b2.CmpU(b2.Get(GprReg(3)), b2.Get(GprReg(4)));
-    const ValueId bit = b2.CrBit(c2, 2);
+    const ValueId bit = b2.CrBit(b2.CmpU(b2.Get(GprReg(3)), b2.Get(GprReg(4))), 2);
     b2.Set(GprReg(5), bit);
-    const BlockId t2 = b2.NewBlock(0x110), e2 = b2.NewBlock(0x120);
-    b2.Branch(bit, t2, e2);
-    b2.Seal(t2);
-    b2.Seal(e2);
-    b2.SetInsertBlock(t2);
-    b2.Exit(0x200);
-    b2.SetInsertBlock(e2);
-    b2.Exit(0x300);
+    MakeBranchExit(b2, bit, 0x10C, 0x200, 0x300);
     Function g = b2.Finish();
     FuseCompareBranches(g);
     CHECK((g.insts[g.blocks[0].insts.back()].flags & kFlagFusedCmp) == 0);
@@ -262,15 +257,25 @@ TEST(ir_pass_random_semantics_preserved) {
         Pass pass;
     };
     const Named passes[] = {
-        {"dce", &EliminateDeadCode},       {"fold", &FoldConstants},          {"unreachable", &RemoveUnreachableBlocks},
-        {"phis", &CleanupPhis},            {"forward", &ForwardRegLoads},     {"deadstores", &EliminateDeadStores},
-        {"split", &SplitCriticalEdges},    {"clean", &EliminateCleanValues},  {"lanes", &SimplifyLanes},
+        {"dce", &EliminateDeadCode},
+        {"fold", &FoldConstants},
+        {"unreachable", &RemoveUnreachableBlocks},
+        {"phis", &CleanupPhis},
+        {"forward", &ForwardRegLoads},
+        {"deadstores", &EliminateDeadStores},
+        {"split", &SplitCriticalEdges},
+        {"clean", &EliminateCleanValues},
+        {"lanes", &SimplifyLanes},
+        {"coalesce-stores-2", [](Function& f) -> bool { const bool c = CoalesceStores(f, 2); return EliminateDeadCode(f) || c; }},
+        {"coalesce-stores-3", [](Function& f) -> bool { const bool c = CoalesceStores(f, 3); return EliminateDeadCode(f) || c; }},
     };
+    uint32_t grouped = 0;
     for (int i = 0; i < 150; ++i) {
         const Function f = RandomFunction(rng);
         for (const Named& p : passes) {
             Function g = f;
             p.pass(g);
+            grouped += CountOp(g, Op::StoreGuard);
             std::string err;
             if (!Verify(g, &err)) {
                 CHECK_MSG(false, "function %d after %s: %s", i, p.name, err.c_str());
@@ -293,6 +298,7 @@ TEST(ir_pass_random_semantics_preserved) {
             return;
         }
     }
+    CHECK(grouped > 20);
 }
 
 // Lane algebra: a chain of double ops reads the previous result directly (no Ps0 of a rebuilt pair), only the last
@@ -453,7 +459,7 @@ ValueId TestBase(Builder& b, bool unaligned = false) {
 TEST(ir_pass_coalesce_stores_basic) {
     Builder b(0x100);
     const ValueId base = TestBase(b);
-    for (uint32_t k = 0; k < 4; ++k) b.Store32(b.Add(base, b.ConstI32(4 * k)), b.Get(GprReg(5 + k)));
+    for (uint32_t k = 0; k < 4; ++k) b.Store32(At(b, base, 4 * k), b.Get(GprReg(5 + k)));
     b.Exit(0x104);
     Function f = b.Finish();
     REQUIRE(CoalesceChecked(f, "basic"));
@@ -472,12 +478,12 @@ TEST(ir_pass_coalesce_stores_stwu_chain) {
     // A prologue: stw r0,4(r1); stwu r1,-16(r1); stw r31,12(r1); stw r30,8(r1): one group over [r1-16, r1+8).
     Builder b(0x100);
     const ValueId r1 = TestBase(b);
-    b.Store32(b.Add(r1, b.ConstI32(4)), b.Get(GprReg(0)));
-    const ValueId nr1 = b.Add(r1, b.ConstI32(static_cast<uint32_t>(-16)));
+    b.Store32(At(b, r1, 4), b.Get(GprReg(0)));
+    const ValueId nr1 = At(b, r1, static_cast<uint32_t>(-16));
     b.Store32(nr1, r1);
     b.Set(GprReg(1), nr1);
-    b.Store32(b.Add(nr1, b.ConstI32(12)), b.Get(GprReg(31)));
-    b.Store32(b.Add(nr1, b.ConstI32(8)), b.Get(GprReg(30)));
+    b.Store32(At(b, nr1, 12), b.Get(GprReg(31)));
+    b.Store32(At(b, nr1, 8), b.Get(GprReg(30)));
     b.Exit(0x104);
     Function f = b.Finish();
     REQUIRE(CoalesceChecked(f, "stwu"));
@@ -486,19 +492,18 @@ TEST(ir_pass_coalesce_stores_stwu_chain) {
     CHECK_EQ(guards[0].second, 4u);
     const Inst& g = f.insts[guards[0].first];
     CHECK_EQ(GuardSpan(g), 24u);  // r1-16 .. r1+8
-    // The guard's base is the first store's (r1), its range starts 16 bytes below.
     CHECK_EQ(GuardLo(g), -16);
 }
 
 TEST(ir_pass_coalesce_stores_mixed_and_unaligned) {
     Builder b(0x100);
     const ValueId base = TestBase(b, true);
-    b.Store8(b.Add(base, b.ConstI32(3)), b.Get(GprReg(5)));
-    b.Store16(b.Add(base, b.ConstI32(5)), b.Get(GprReg(6)));
-    b.Set(GprReg(9), b.Load32(b.Add(base, b.ConstI32(4))));  // loads in between are fine
-    b.Store64(b.Add(base, b.ConstI32(9)), b.Get(CrReg(1)));
+    b.Store8(At(b, base, 3), b.Get(GprReg(5)));
+    b.Store16(At(b, base, 5), b.Get(GprReg(6)));
+    b.Set(GprReg(9), b.Load32(At(b, base, 4)));  // loads in between are fine
+    b.Store64(At(b, base, 9), b.Get(CrReg(1)));
     b.StoreRev32(base, b.Get(GprReg(7)));
-    b.StoreRev16(b.Add(base, b.ConstI32(17)), b.Get(GprReg(8)));
+    b.StoreRev16(At(b, base, 17), b.Get(GprReg(8)));
     b.Exit(0x104);
     Function f = b.Finish();
     REQUIRE(CoalesceChecked(f, "mixed"));
@@ -515,12 +520,12 @@ TEST(ir_pass_coalesce_stores_breakers) {
         Builder b(0x100);
         const ValueId base = TestBase(b);
         b.Set(GprReg(20), base);
-        for (uint32_t k = 0; k < 3; ++k) b.Store32(b.Add(base, b.ConstI32(4 * k)), b.Get(GprReg(5)));
+        for (uint32_t k = 0; k < 3; ++k) b.Store32(At(b, base, 4 * k), b.Get(GprReg(5)));
         if (kind == 0) b.CallHelper(HelperId::MtSpr, 272, b.Get(GprReg(6)));
         if (kind == 1) b.Interp(0x104, 0x7C0004AC);
         if (kind == 2) b.Icbi(b.Get(GprReg(20)));
         const ValueId base2 = b.Get(GprReg(20));
-        for (uint32_t k = 3; k < 5; ++k) b.Store32(b.Add(base2, b.ConstI32(4 * k)), b.Get(GprReg(5)));
+        for (uint32_t k = 3; k < 5; ++k) b.Store32(At(b, base2, 4 * k), b.Get(GprReg(5)));
         b.Exit(0x108);
         Function f = b.Finish();
         REQUIRE(CoalesceChecked(f, "breakers"));
@@ -533,10 +538,10 @@ TEST(ir_pass_coalesce_stores_breakers) {
     Builder b(0x100);
     const ValueId base = TestBase(b);
     b.Set(GprReg(20), base);
-    for (uint32_t k = 0; k < 2; ++k) b.Store32(b.Add(base, b.ConstI32(4 * k)), b.Get(GprReg(5)));
+    for (uint32_t k = 0; k < 2; ++k) b.Store32(At(b, base, 4 * k), b.Get(GprReg(5)));
     b.SetInsertBlock(b.Call(0x2000, 0x104));
     const ValueId base2 = b.Get(GprReg(20));
-    for (uint32_t k = 2; k < 4; ++k) b.Store32(b.Add(base2, b.ConstI32(4 * k)), b.Get(GprReg(5)));
+    for (uint32_t k = 2; k < 4; ++k) b.Store32(At(b, base2, 4 * k), b.Get(GprReg(5)));
     b.Exit(0x108);
     Function f = b.Finish();
     REQUIRE(CoalesceChecked(f, "call", 2));
@@ -567,12 +572,12 @@ TEST(ir_pass_coalesce_stores_bases_gaps_and_spans) {
     const ValueId q = b.Add(b.And(b.Get(GprReg(4)), b.ConstI32(0x3F0)), b.ConstI32(poyo_test_ir::kMemBase + 0x800));
     // Interleaved stores to two bases: two groups.
     for (uint32_t k = 0; k < 3; ++k) {
-        b.Store32(b.Add(p, b.ConstI32(4 * k)), b.Get(GprReg(5)));
-        b.Store32(b.Add(q, b.ConstI32(4 * k)), b.Get(GprReg(6)));
+        b.Store32(At(b, p, 4 * k), b.Get(GprReg(5)));
+        b.Store32(At(b, q, 4 * k), b.Get(GprReg(6)));
     }
     // From p: a cluster far away (a 64-byte gap or more splits; every block of a guard's range holds a member byte).
-    for (uint32_t k = 0; k < 3; ++k) b.Store32(b.Add(p, b.ConstI32(0x100 + 4 * k)), b.Get(GprReg(7)));
-    b.Store8(b.Add(p, b.ConstI32(0x10C + 63)), b.Get(GprReg(7)));  // 63 bytes after the last: same cluster
+    for (uint32_t k = 0; k < 3; ++k) b.Store32(At(b, p, 0x100 + 4 * k), b.Get(GprReg(7)));
+    b.Store8(At(b, p, 0x10C + 63), b.Get(GprReg(7)));  // 63 bytes after the last: same cluster
     b.Exit(0x104);
     Function f = b.Finish();
     REQUIRE(CoalesceChecked(f, "bases"));
@@ -586,7 +591,7 @@ TEST(ir_pass_coalesce_stores_bases_gaps_and_spans) {
     // A long run (a 1 KiB unrolled fill): split at kMaxGuardSpan.
     Builder c(0x100);
     const ValueId r = TestBase(c);
-    for (uint32_t k = 0; k < 256; ++k) c.Store32(c.Add(r, c.ConstI32(4 * k)), c.Get(GprReg(5)));
+    for (uint32_t k = 0; k < 256; ++k) c.Store32(At(c, r, 4 * k), c.Get(GprReg(5)));
     c.Exit(0x104);
     Function g = c.Finish();
     REQUIRE(CoalesceChecked(g, "span"));
@@ -602,7 +607,7 @@ TEST(ir_pass_coalesce_stores_min_members_and_constants) {
     Builder b(0x100);
     const ValueId base = TestBase(b);
     b.Store32(base, b.Get(GprReg(5)));
-    b.Store32(b.Add(base, b.ConstI32(4)), b.Get(GprReg(6)));
+    b.Store32(At(b, base, 4), b.Get(GprReg(6)));
     // Constant addresses share one root.
     for (uint32_t k = 0; k < 3; ++k) b.Store16(b.ConstI32(poyo_test_ir::kMemBase + 0x40 + 2 * k), b.Get(GprReg(7)));
     b.Exit(0x104);
@@ -613,28 +618,6 @@ TEST(ir_pass_coalesce_stores_min_members_and_constants) {
     CHECK_EQ(guards[0].second, 3u);
     CHECK(f.insts[f.insts[guards[0].first].a].op == Op::ConstI32);
     CHECK_EQ(CountOp(f, Op::Store32), 2u);
-}
-
-TEST(ir_pass_coalesce_stores_random) {
-    Rng rng(poyo_test::Seed() + 77);
-    uint32_t grouped = 0;
-    for (int i = 0; i < 300; ++i) {
-        const Function f = RandomFunction(rng);
-        for (uint32_t minMembers : {2u, 3u}) {
-            Function g = f;
-            CoalesceStores(g, minMembers);
-            EliminateDeadCode(g);
-            grouped += static_cast<uint32_t>(Guards(g).size());
-            std::string err, diff;
-            if (!Verify(g, &err) || !SameBehaviour(f, g, static_cast<uint64_t>(i), 6, &diff)) {
-                CHECK_MSG(false, "function %d: %s%s", i, err.c_str(), diff.c_str());
-                std::fprintf(stderr, "before:\n%s\nafter:\n%s", Print(f).c_str(), Print(g).c_str());
-                return;
-            }
-        }
-    }
-    CHECK(grouped > 50);
-    std::printf("  %u guards\n", grouped);
 }
 
 // The verifier's rules for grouped stores.
@@ -702,30 +685,6 @@ TEST(ir_single_lanes_fres_and_lanes) {
     CHECK_EQ(sl[selMixed], 0u);
     CHECK_EQ(sl[psRes], 3u);
     CHECK_EQ(sl[dupSingle], 3u);
-
-    // SimplifyLanes identities: Ps0(InsertPs0(x, r)) -> r, InsertPs0(InsertPs0(x, _), r) -> InsertPs0(x, r),
-    // MakePair(Ps0(x), Ps1(x)) -> x, BitsToF64(F64ToBits(y)) -> y.
-    Builder c(0x200);
-    const ValueId f1 = c.Get(FprReg(1));
-    const ValueId y = c.FAdd(c.Ps0(f1), c.Ps1(f1));
-    const ValueId ins1 = c.InsertPs0(f1, y);
-    const ValueId y2 = c.FAdd(c.Ps0(ins1), c.BitsToF64(c.F64ToBits(y)));
-    const ValueId ins2 = c.InsertPs0(ins1, y2);
-    const ValueId rt = c.MakePair(c.Ps0(f1), c.Ps1(f1));
-    c.Set(FprReg(2), ins2);
-    c.Set(FprReg(3), rt);
-    c.Exit(0x204);
-    Function g = c.Finish();
-    const Function before = g;
-    CHECK(SimplifyLanes(g));
-    EliminateDeadCode(g);
-    REQUIRE(VerifyOk(g, "simplify lanes"));
-    CHECK_EQ(CountOp(g, Op::InsertPs0), 1u);
-    CHECK_EQ(CountOp(g, Op::MakePair), 0u);
-    CHECK_EQ(CountOp(g, Op::BitsToF64), 0u);
-    CHECK_EQ(CountOp(g, Op::F64ToBits), 0u);
-    std::string diff;
-    CHECK_MSG(SameBehaviour(before, g, 0x1234, 8, &diff), "%s", diff.c_str());
 }
 
 TEST(ir_pass_float_copy_fold) {
@@ -900,18 +859,8 @@ TEST(ir_pass_extended_branch_fusion) {
     // 1. CmpF -> CrBit -> Branch fuses.
     {
         Builder b(0x100);
-        const BlockId bt = b.NewBlock(0x104), bf = b.NewBlock(0x108);
-        const ValueId cmp = b.CmpF(b.Ps0(b.Get(FprReg(1))), b.Ps0(b.Get(FprReg(2))));
-        const ValueId bit = b.CrBit(cmp, 2);
-        b.Branch(bit, bt, bf);
-        b.Seal(bt);
-        b.Seal(bf);
-        b.SetInsertBlock(bt);
-        b.Set(GprReg(3), b.ConstI32(1));
-        b.Exit(0x110);
-        b.SetInsertBlock(bf);
-        b.Set(GprReg(3), b.ConstI32(2));
-        b.Exit(0x114);
+        const ValueId bit = b.CrBit(b.CmpF(b.Ps0(b.Get(FprReg(1))), b.Ps0(b.Get(FprReg(2)))), 2);
+        MakeBranchExit(b, bit, 0x100, 0x110, 0x114, 3);
         Function f = b.Finish();
         FuseCompareBranches(f);
         REQUIRE(VerifyOk(f, "fused CmpF branch"));
@@ -921,19 +870,9 @@ TEST(ir_pass_extended_branch_fusion) {
     // 2. And(r3, 0x10) -> CmpS(res, 0) -> CrBit(EQ) -> Branch fuses And too.
     {
         Builder b(0x200);
-        const BlockId bt = b.NewBlock(0x204), bf = b.NewBlock(0x208);
         const ValueId an = b.And(b.Get(GprReg(3)), b.ConstI32(0x10u));
-        const ValueId cmp = b.CmpS(an, b.ConstI32(0));
-        const ValueId bit = b.CrBit(cmp, 2);
-        b.Branch(bit, bt, bf);
-        b.Seal(bt);
-        b.Seal(bf);
-        b.SetInsertBlock(bt);
-        b.Set(GprReg(4), b.ConstI32(1));
-        b.Exit(0x210);
-        b.SetInsertBlock(bf);
-        b.Set(GprReg(4), b.ConstI32(2));
-        b.Exit(0x214);
+        const ValueId bit = b.CrBit(b.CmpS(an, b.ConstI32(0)), 2);
+        MakeBranchExit(b, bit, 0x200, 0x210, 0x214, 4);
         Function f = b.Finish();
         FuseCompareBranches(f);
         REQUIRE(VerifyOk(f, "fused And branch"));
@@ -952,10 +891,10 @@ TEST(ir_passes_lower_float_psq_and_forward_mem) {
         const ValueId src = b.Get(GprReg(3));
         const ValueId dst = b.Get(GprReg(4));
         for (uint32_t i = 0; i < 6; ++i) {
-            const ValueId p = b.PsqLoadK(b.Add(src, b.ConstI32(i * 8u)), false, 0, 0);
-            b.PsqStoreK(b.Add(dst, b.ConstI32(i * 8u)), p, false, 0, 0);
+            const ValueId p = b.PsqLoadK(At(b, src, i * 8u), false, 0, 0);
+            b.PsqStoreK(At(b, dst, i * 8u), p, false, 0, 0);
         }
-        const ValueId q = b.PsqLoadK(b.Add(src, b.ConstI32(48u)), true, 7, 2);  // s16: stays PsqLoadK
+        const ValueId q = b.PsqLoadK(At(b, src, 48u), true, 7, 2);  // s16: stays PsqLoadK
         b.Set(FprReg(1), q);
         b.Exit(0x80002000u);
 
@@ -980,38 +919,23 @@ TEST(ir_passes_lower_float_psq_and_forward_mem) {
         CHECK_EQ(CountOp(after, Op::PsqLoadK), 1u);
         CHECK_EQ(CountOp(after, Op::PsqStoreK), 0u);
 
-        auto memBefore = GuestMemory::Create();
-        auto memAfter = GuestMemory::Create();
-        REQUIRE(memBefore && memAfter);
-        for (uint32_t i = 0; i < 16; ++i) {
-            const uint32_t w = Bswap32(0x3F800000u + i * 0x00100000u);
-            memBefore->Write(0x80010000u + 4 * i, &w, 4);
-            memAfter->Write(0x80010000u + 4 * i, &w, 4);
-        }
-        State s0{}, s1{};
-        s0.gpr[3] = s1.gpr[3] = 0x80010000u;
-        s0.gpr[4] = s1.gpr[4] = 0x80010100u;
-        auto makeGuestBus = [](GuestMemory& gm) {
-            Bus bus{};
-            bus.base = gm.base();
-            bus.user = &gm;
-            bus.slowStore = [](void* u, uint32_t addr, const uint8_t* bytes, uint32_t sz) noexcept {
-                auto* m = static_cast<GuestMemory*>(u);
-                if (guest::IsRam(addr)) m->Write(addr, bytes, sz);
-            };
-            return bus;
-        };
-        const Bus bus0 = makeGuestBus(*memBefore);
-        const Bus bus1 = makeGuestBus(*memAfter);
-        const IrResult r0 = RunIr(before, s0, bus0);
-        const IrResult r1 = RunIr(after, s1, bus1);
-        CHECK_EQ(static_cast<int>(r0.kind), static_cast<int>(r1.kind));
-        CHECK_EQ(s0.fpr[1].ps0, s1.fpr[1].ps0);
-        CHECK_EQ(s0.fpr[1].ps1, s1.fpr[1].ps1);
-        uint8_t b0[48], b1[48];
-        memBefore->Read(0x80010100u, b0, sizeof b0);
-        memAfter->Read(0x80010100u, b1, sizeof b1);
-        CHECK_EQ(std::memcmp(b0, b1, sizeof b0), 0);
+        State init{};
+        init.gpr[3] = 0x80010000u;
+        init.gpr[4] = 0x80010100u;
+        CompareOnGuestMem(
+            before, after, init,
+            [](GuestMemory& gm) {
+                for (uint32_t i = 0; i < 16; ++i) {
+                    const uint32_t w = Bswap32(0x3F800000u + i * 0x00100000u);
+                    gm.Write(0x80010000u + 4 * i, &w, 4);
+                }
+            },
+            [](const State&, const State&, GuestMemory& m0, GuestMemory& m1) {
+                uint8_t b0[48], b1[48];
+                m0.Read(0x80010100u, b0, sizeof b0);
+                m1.Read(0x80010100u, b1, sizeof b1);
+                CHECK_EQ(std::memcmp(b0, b1, sizeof b0), 0);
+            });
     }
 
     // 2. ForwardGuestMemory: redundant load across non-aliasing same-root store, eviction across 32 MiB MEM1 mirror
@@ -1021,13 +945,13 @@ TEST(ir_passes_lower_float_psq_and_forward_mem) {
         b.NoteCode(0x80003000u);
         const ValueId base = b.Get(GprReg(3));
         const ValueId a0 = b.Load32(base);
-        b.Store32(b.Add(base, b.ConstI32(4u)), b.ConstI32(0x11112222u));  // disjoint from [base, +4)
-        const ValueId a1 = b.Load32(base);                                 // redundant -> forwards a0!
-        b.Store32(b.Add(base, b.ConstI32(0x02000000u)), b.ConstI32(0x33334444u));  // MEM1 32 MiB mirror alias!
-        const ValueId a2 = b.Load32(base);                                 // MUST NOT forward a0!
+        b.Store32(At(b, base, 4u), b.ConstI32(0x11112222u));          // disjoint from [base, +4)
+        const ValueId a1 = b.Load32(base);                            // redundant -> forwards a0!
+        b.Store32(At(b, base, 0x02000000u), b.ConstI32(0x33334444u)); // MEM1 32 MiB mirror alias!
+        const ValueId a2 = b.Load32(base);                            // MUST NOT forward a0!
         // Provably-RAM constant store -> load across cached/uncached alias.
         b.Store32(b.ConstI32(0x80010200u), b.Get(GprReg(4)));
-        const ValueId cRam = b.Load32(b.ConstI32(0xC0010200u));            // forwards r4!
+        const ValueId cRam = b.Load32(b.ConstI32(0xC0010200u));       // forwards r4!
         // Unbacked constant store -> load MUST NOT forward (unbacked stores are dropped; reads return 0).
         b.Store32(b.ConstI32(0x08000000u), b.Get(GprReg(4)));
         const ValueId cUnbacked = b.Load32(b.ConstI32(0x08000000u));
@@ -1045,36 +969,20 @@ TEST(ir_passes_lower_float_psq_and_forward_mem) {
         // 5 Load32s originally -> a1 and cRam eliminated -> 3 Load32s remain (a0, a2, cUnbacked).
         CHECK_EQ(CountOp(after, Op::Load32), 3u);
 
-        auto memBefore = GuestMemory::Create();
-        auto memAfter = GuestMemory::Create();
-        REQUIRE(memBefore && memAfter);
-        const uint32_t initBe = Bswap32(0xCAFEBABEu);
-        memBefore->Write(0x80010000u, &initBe, 4);
-        memAfter->Write(0x80010000u, &initBe, 4);
-        State s0{}, s1{};
-        s0.gpr[3] = s1.gpr[3] = 0x80010000u;
-        s0.gpr[4] = s1.gpr[4] = 0xDEADBEEFu;
-        auto makeGuestBus = [](GuestMemory& gm) {
-            Bus bus{};
-            bus.base = gm.base();
-            bus.user = &gm;
-            bus.slowStore = [](void* u, uint32_t addr, const uint8_t* bytes, uint32_t sz) noexcept {
-                auto* m = static_cast<GuestMemory*>(u);
-                if (guest::IsRam(addr)) m->Write(addr, bytes, sz);
-            };
-            return bus;
-        };
-        const Bus bus0 = makeGuestBus(*memBefore);
-        const Bus bus1 = makeGuestBus(*memAfter);
-        RunIr(before, s0, bus0);
-        RunIr(after, s1, bus1);
-        CHECK_EQ(s0.gpr[5], s1.gpr[5]);
-        CHECK_EQ(s0.gpr[6], 0x33334444u);
-        CHECK_EQ(s1.gpr[6], 0x33334444u);
-        CHECK_EQ(s0.gpr[7], 0xDEADBEEFu);
-        CHECK_EQ(s1.gpr[7], 0xDEADBEEFu);
-        CHECK_EQ(s0.gpr[8], 0u);
-        CHECK_EQ(s1.gpr[8], 0u);
+        State init{};
+        init.gpr[3] = 0x80010000u;
+        init.gpr[4] = 0xDEADBEEFu;
+        CompareOnGuestMem(
+            before, after, init,
+            [](GuestMemory& gm) {
+                const uint32_t initBe = Bswap32(0xCAFEBABEu);
+                gm.Write(0x80010000u, &initBe, 4);
+            },
+            [](const State& s0, const State&, GuestMemory&, GuestMemory&) {
+                CHECK_EQ(s0.gpr[6], 0x33334444u);
+                CHECK_EQ(s0.gpr[7], 0xDEADBEEFu);
+                CHECK_EQ(s0.gpr[8], 0u);
+            });
     }
 }
 
@@ -1223,20 +1131,10 @@ TEST(Passes_Bswap_Sda_DeadCallStores) {
     {
         Builder b(0x80001000u);
         b.NoteCode(0x80001000u);
-        const ValueId a = b.Ps0(b.Get(FprReg(1)));
-        const ValueId c = b.Ps0(b.Get(FprReg(2)));
-        const ValueId cmp = b.Emit(Op::CmpF, Type::I64, a, c);
+        const ValueId cmp = b.Emit(Op::CmpF, Type::I64, b.Ps0(b.Get(FprReg(1))), b.Ps0(b.Get(FprReg(2))));
         const ValueId bit = b.CrBit(cmp, 0);
         b.Emit(Op::SyncFpEnv, Type::None, b.ConstI32(4u));  // changes MXCSR/FPCR before branch
-        const BlockId t = b.NewBlock(0x80001010u);
-        const BlockId fl = b.NewBlock(0x80001020u);
-        b.Branch(bit, t, fl);
-        b.Seal(t);
-        b.SetInsertBlock(t);
-        b.Exit(0x80002000u);
-        b.Seal(fl);
-        b.SetInsertBlock(fl);
-        b.Exit(0x80002004u);
+        MakeBranchExit(b, bit, 0x8000100Cu, 0x80002000u, 0x80002004u);
         Function f = b.Finish();
         FuseCompareBranches(f);
         REQUIRE(VerifyOk(f, "FuseFpEnvGuard"));

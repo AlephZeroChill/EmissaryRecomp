@@ -4,9 +4,7 @@
 #include "ir/verify.h"
 #include "isa/cr.h"
 
-#include <cinttypes>
 #include <cstdio>
-#include <cstring>
 
 namespace poyo_test_ir {
 
@@ -21,74 +19,26 @@ uint32_t Interesting32(Rng& rng) {
     switch (rng.Below(4)) {
         case 0: return kVals[rng.Below(sizeof kVals / sizeof kVals[0])];
         case 1: return rng.Below(64);
-        default: return static_cast<uint32_t>(rng.Next());
+        default: return rng.U32();
     }
 }
 
 }  // namespace
 
 void RandomState(State& s, Rng& rng) {
-    std::memset(&s, 0, sizeof s);
-    for (uint32_t& g : s.gpr) g = Interesting32(rng);
-    for (int64_t& c : s.cr) c = rng.Chance(50) ? isa::CrvFromNibble(rng.Below(16))
-                                               : static_cast<int64_t>(static_cast<int32_t>(Interesting32(rng)));
+    poyo_test::FillRandomState(s, rng, /*rawFpr=*/true);
+    for (int64_t& c : s.cr)
+        if (rng.Chance(50)) c = static_cast<int64_t>(static_cast<int32_t>(Interesting32(rng)));
     s.lr = 0x80004000u + 4 * rng.Below(64);
     s.ctr = Interesting32(rng);
     s.pc = 0x80003000u;
-    s.xerCa = static_cast<uint8_t>(rng.Below(2));
-    s.xerSoOv = static_cast<uint8_t>(rng.Below(4));
-    s.xerByteCount = static_cast<uint8_t>(rng.Below(128));
-    s.fpscr = 0;
     s.msr = Interesting32(rng);
-    for (uint32_t& g : s.gqr) g = static_cast<uint32_t>(rng.Next());
-    for (Fpr& f : s.fpr) {
-        f.ps0 = rng.Next();
-        f.ps1 = rng.Next();
-    }
-    for (uint32_t n = 270; n < 280; ++n) s.spr[n] = static_cast<uint32_t>(rng.Next());
+    for (uint32_t& g : s.gqr) g = rng.U32();
+    for (uint32_t n = 270; n < 280; ++n) s.spr[n] = rng.U32();
 }
 
 void RandomMemory(TestWindow& w, Rng& rng) {
     for (uint32_t off = 0; off < kMemSize; off += 4) w.Poke32(kMemBase + off, Interesting32(rng));
-}
-
-bool SameState(const State& a, const State& b, std::string* diff) {
-    char buf[32];
-    auto fail = [&](const char* what, uint64_t x, uint64_t y) {
-        if (diff) {
-            char out[160];
-            std::snprintf(out, sizeof out, "%s: 0x%" PRIx64 " vs 0x%" PRIx64, what, x, y);
-            *diff = out;
-        }
-        return false;
-    };
-    for (int i = 0; i < 32; ++i) {
-        if (a.gpr[i] != b.gpr[i]) {
-            std::snprintf(buf, sizeof buf, "r%d", i);
-            return fail(buf, a.gpr[i], b.gpr[i]);
-        }
-        if (a.fpr[i].ps0 != b.fpr[i].ps0 || a.fpr[i].ps1 != b.fpr[i].ps1) {
-            std::snprintf(buf, sizeof buf, "f%d", i);
-            return fail(buf, a.fpr[i].ps0 ^ b.fpr[i].ps0, a.fpr[i].ps1 ^ b.fpr[i].ps1);
-        }
-    }
-    for (int i = 0; i < 8; ++i) {
-        if (a.cr[i] != b.cr[i]) {
-            std::snprintf(buf, sizeof buf, "cr%d", i);
-            return fail(buf, static_cast<uint64_t>(a.cr[i]), static_cast<uint64_t>(b.cr[i]));
-        }
-        if (a.gqr[i] != b.gqr[i]) return fail("gqr", a.gqr[i], b.gqr[i]);
-    }
-    if (a.lr != b.lr) return fail("lr", a.lr, b.lr);
-    if (a.ctr != b.ctr) return fail("ctr", a.ctr, b.ctr);
-    if (a.pc != b.pc) return fail("pc", a.pc, b.pc);
-    if (a.xerCa != b.xerCa) return fail("xer.ca", a.xerCa, b.xerCa);
-    if (a.xerSoOv != b.xerSoOv) return fail("xer.soov", a.xerSoOv, b.xerSoOv);
-    if (a.xerByteCount != b.xerByteCount) return fail("xer.bc", a.xerByteCount, b.xerByteCount);
-    if (a.fpscr != b.fpscr) return fail("fpscr", a.fpscr, b.fpscr);
-    if (a.msr != b.msr) return fail("msr", a.msr, b.msr);
-    if (std::memcmp(a.spr, b.spr, sizeof a.spr) != 0) return fail("spr", 0, 0);
-    return true;
 }
 
 bool SameMemory(TestWindow& a, TestWindow& b, std::string* diff) {

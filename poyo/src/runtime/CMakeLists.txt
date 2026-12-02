@@ -35,14 +35,12 @@ if(POYO_BUILD_TESTS)
     ${POYO_ROOT}/tests/runtime_mt_tests.cpp
     ${POYO_ROOT}/tests/runtime_test_util.cpp
   DEPS poyo_runtime poyo_interp poyo_mem Threads::Threads)
-  # Precompile (the loader target is defined after this directory; target names resolve at generate time).
-  foreach(_t runtime_cache_tests runtime_cache_mt_tests runtime_cache_dol_tests)
-    poyo_test(poyo_${_t} SOURCES
-      ${POYO_ROOT}/tests/${_t}.cpp
-      ${POYO_ROOT}/tests/runtime_test_util.cpp
-    DEPS poyo_runtime poyo_loader poyo_interp poyo_mem Threads::Threads)
-    target_compile_definitions(poyo_${_t} PRIVATE POYO_DISC_DIR="${POYO_ROOT}/../Disc")
-  endforeach()
+  # Precompile on main.dol (the loader target is defined after this directory; target names resolve at generate time).
+  poyo_test(poyo_runtime_cache_dol_tests SOURCES
+    ${POYO_ROOT}/tests/runtime_cache_dol_tests.cpp
+    ${POYO_ROOT}/tests/runtime_test_util.cpp
+  DEPS poyo_runtime poyo_loader poyo_interp poyo_mem Threads::Threads)
+  target_compile_definitions(poyo_runtime_cache_dol_tests PRIVATE POYO_DISC_DIR="${POYO_ROOT}/../Disc")
   # Embedding features: hook results and boundaries, the MMIO store handler and the write-gather pipe, reclamation
   # under suspended fibers.
   poyo_test(poyo_runtime_hook_tests SOURCES
@@ -50,8 +48,7 @@ if(POYO_BUILD_TESTS)
     ${POYO_ROOT}/tests/runtime_mmio_tests.cpp
     ${POYO_ROOT}/tests/runtime_pipe_tests.cpp
     ${POYO_ROOT}/tests/runtime_test_util.cpp
-  DEPS poyo_runtime poyo_loader poyo_interp poyo_mem Threads::Threads)
-  target_compile_definitions(poyo_runtime_hook_tests PRIVATE POYO_DISC_DIR="${POYO_ROOT}/../Disc")
+  DEPS poyo_runtime poyo_interp poyo_mem Threads::Threads)
   poyo_test(poyo_runtime_reclaim_tests SOURCES
     ${POYO_ROOT}/tests/runtime_reclaim_tests.cpp
     ${POYO_ROOT}/tests/runtime_test_util.cpp

@@ -28,6 +28,6 @@ if(POYO_BUILD_TESTS)
   poyo_test(poyo_frontend_dol_tests SOURCES
     ${POYO_ROOT}/tests/frontend_dol_tests.cpp
     ${POYO_FE_TEST_SUPPORT}
-  DEPS poyo_frontend)
+  DEPS poyo_frontend poyo_loader)
   target_compile_definitions(poyo_frontend_dol_tests PRIVATE POYO_DISC_DIR="${POYO_ROOT}/../Disc")
 endif()

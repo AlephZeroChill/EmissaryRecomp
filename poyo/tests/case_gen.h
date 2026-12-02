@@ -1,22 +1,60 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Poyo oracle case generator: random and directed PowerPC 750CL instruction sequences per
-// instruction family, as oracle::Case values (oracle_protocol.h). Dependency-free C++20; usable from
-// the oracle and from Poyo tests. Deterministic: the same (family, count, seed) gives the same cases
-// on every host.
+// Poyo test case generator: random and directed PowerPC 750CL instruction sequences per instruction family.
+// Deterministic: the same (family, count, seed) gives the same cases on every host.
 #pragma once
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-#include "oracle_protocol.h"
+namespace oracle {
 
-namespace oracle::gen {
+inline constexpr uint32_t kDefaultStart = 0x80003000;
+inline constexpr uint32_t kDataBase = 0x80100000;
+inline constexpr uint32_t kDefaultMsr = 0x00002032;
+
+struct RegState {
+    uint32_t gpr[32];
+    uint32_t cr;
+    uint32_t lr;
+    uint32_t ctr;
+    uint32_t xer;
+    uint32_t fpscr;
+    uint32_t msr;
+    uint32_t gqr[8];
+    uint64_t fpr[32][2];  // [i][0] = ps0 bits, [i][1] = ps1 bits
+};
+
+struct MemInit {
+    uint32_t address = 0;
+    std::vector<uint8_t> bytes;
+};
+
+struct MemRange {
+    uint32_t address = 0;
+    uint32_t length = 0;
+};
+
+struct Case {
+    uint32_t id = 0;
+    std::string name;
+    uint32_t start = kDefaultStart;
+    uint32_t maxInstructions = 0;
+    RegState init{};
+    std::vector<uint32_t> code;
+    std::vector<MemInit> memInit;
+    std::vector<MemRange> memRead;
+
+    uint32_t EndPc() const { return start + 4u * static_cast<uint32_t>(code.size()); }
+    uint32_t MaxInstructions() const { return maxInstructions != 0 ? maxInstructions : 100000u; }
+};
+
+namespace gen {
 
 enum class Family : uint32_t {
     IntArith,     // add/sub/neg/mul/div with carries, overflow (OE) and record forms, logical, extsb/h, cntlzw
-    IntSpecial,   // directed: every XO / logical op over a table of special integer pairs
+    IntSpecial,   // directed: XO / logical ops over special integer pairs
     Rotate,       // rlwinm / rlwnm / rlwimi / slw / srw / sraw / srawi (+ record)
     CompareCr,    // cmp / cmpl / cmpi / cmpli, CR logic, mcrf, mcrxr, mfcr, mtcrf, mtxer/mfxer
     Branch,       // b / bl / bc (all BO forms, CTR), bclr / bcctr (+ LK), loops with bdnz
@@ -24,7 +62,7 @@ enum class Family : uint32_t {
     FpLoadStore,  // lfs / lfd / stfs / stfd (+u, x), stfiwx with special values
     FpDouble,     // fadd fsub fmul fdiv fmadd fmsub fnmadd fnmsub fneg fabs fnabs fmr (+ record)
     FpSingle,     // fadds ... fnmadds, frsp
-    FpSpecial,    // directed: double / single / paired arithmetic over pairs of special values
+    FpSpecial,    // directed: double / single / paired arithmetic over special values
     FpRounding,   // directed: tie and near-tie values through frsp / single ops under all RN, NI on/off
     FpEstimate,   // fres, frsqrte, ps_res, ps_rsqrte
     FpConvert,    // fctiw, fctiwz (+ stfiwx), frsp
@@ -37,25 +75,15 @@ enum class Family : uint32_t {
 };
 
 const char* FamilyName(Family f);
-bool FamilyFromName(const std::string& name, Family& out);
 std::vector<Family> AllFamilies();
-// Directed families enumerate their table; `count` caps them (0 = whole table).
-bool IsDirected(Family f);
 
 struct GenOptions {
     uint64_t seed = 1;
-    uint32_t count = 200;    // cases per family (directed: cap, 0 = all)
-    uint32_t firstId = 0;    // ids are firstId, firstId + 1, ...
+    uint32_t count = 200;
     uint32_t start = kDefaultStart;
 };
 
 std::vector<Case> Generate(Family f, const GenOptions& opts);
-// Every family, `opts.count` cases each (directed ones: their whole table when count is 0).
-std::vector<Case> GenerateAll(const GenOptions& opts);
 
-// A small table of special double bit patterns (zeros, denormals, inf, QNaN / SNaN payloads, single
-// boundaries, ties) used by the FP families; exposed for tests.
-const std::vector<uint64_t>& SpecialDoubles();
-const std::vector<uint32_t>& SpecialInts();
-
-}  // namespace oracle::gen
+}  // namespace gen
+}  // namespace oracle

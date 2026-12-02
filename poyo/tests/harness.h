@@ -6,6 +6,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace poyo_test {
@@ -20,6 +21,25 @@ void Register(Case* c);
 void Fail(const char* file, int line, const char* expr, const char* detail);
 bool CurrentFailed();
 uint64_t Seed();  // POYO_TEST_SEED or a fixed default: random tests are reproducible
+
+inline uint64_t EnvU64(const char* name, uint64_t fallback) {
+    const char* s = std::getenv(name);
+    return s && *s ? std::strtoull(s, nullptr, 0) : fallback;
+}
+
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed ? seed : 0x9E3779B97F4A7C15ull) {}
+    uint64_t Next() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return s;
+    }
+    uint32_t U32() { return static_cast<uint32_t>(Next() >> 32); }
+    uint32_t Below(uint32_t n) { return U32() % n; }
+    bool Chance(uint32_t pct) { return Below(100) < pct; }
+};
 
 struct Registrar {
     explicit Registrar(Case* c) { Register(c); }

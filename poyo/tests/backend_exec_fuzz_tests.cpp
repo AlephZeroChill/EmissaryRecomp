@@ -13,7 +13,6 @@
 #include "mem/layout.h"
 
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 
 using namespace poyo;
@@ -25,14 +24,12 @@ namespace {
 
 int Count() {
 #if POYO_HOST_X64
-    constexpr int kDefault = 4000;
+    constexpr uint64_t kDefault = 4000;
 #else
-    constexpr int kDefault = 1000;
+    constexpr uint64_t kDefault = 1000;
 #endif
-    const char* e = std::getenv("POYO_BACKEND_FUZZ_COUNT");
-    if (!e) e = std::getenv("POYO_X64_FUZZ_COUNT");
-    const int v = e ? std::atoi(e) : kDefault;
-    return v > 0 ? v : kDefault;
+    const uint64_t v = poyo_test::EnvU64("POYO_BACKEND_FUZZ_COUNT", poyo_test::EnvU64("POYO_X64_FUZZ_COUNT", kDefault));
+    return static_cast<int>(v ? v : kDefault);
 }
 
 // Swaps the targets of some branches (condition replaced by Select(cond, 0, 1)) so loop back edges become taken

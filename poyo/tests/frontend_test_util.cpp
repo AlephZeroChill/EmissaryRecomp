@@ -1,5 +1,10 @@
 #include "frontend_test_util.h"
 
+#ifndef POYO_DISC_DIR
+#define POYO_DISC_DIR ""
+#endif
+#include "dol_test_util.h"
+
 #include "interp/interp.h"
 #include "ir/ir_interp.h"
 #include "ir/passes.h"
@@ -9,9 +14,7 @@
 #include "isa/fpenv.h"
 
 #include <algorithm>
-#include <cinttypes>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 #if !defined(_WIN32)
@@ -23,168 +26,69 @@ namespace fe_test {
 using namespace poyo;
 using namespace poyo::ir;
 
-uint64_t EnvCount(const char* name, uint64_t fallback) {
-    const char* s = std::getenv(name);
-    return s && *s ? std::strtoull(s, nullptr, 0) : fallback;
-}
-
-namespace {
-uint64_t Bits(std::initializer_list<uint8_t> ids) {
-    uint64_t m = 0;
-    for (uint8_t i : ids) m |= uint64_t{1} << i;
-    return m;
-}
-}  // namespace
-
-// The integer ops both backends let reuse a dying first operand's register (regalloc.h tiedOps).
-void SetTiedIntOps(TargetRegs& t) {
-    for (Op op : {Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor, Op::Mul, Op::Nand, Op::Nor, Op::Eqv, Op::Shl, Op::Shr,
-                  Op::Sar, Op::ShlI, Op::ShrI, Op::SarI, Op::RotlI, Op::Rotl, Op::Neg, Op::Not, Op::Extsb, Op::Extsh,
-                  Op::Cntlz, Op::MulHS, Op::MulHU})
-        t.tiedOps[static_cast<size_t>(op)] = true;
-}
-
-// x86-64 SysV-like: rsp, rbx (context), r15 (memory base), rax / rcx (scratch) pinned; xmm0 / xmm1 scratch.
-TargetRegs X64Regs() {
-    TargetRegs t;
-    t.intRegs = {5, 12, 13, 14, 2, 6, 7, 8, 9, 10, 11};
-    t.intCallerSaved = Bits({0, 1, 2, 6, 7, 8, 9, 10, 11});
-    for (uint8_t i = 2; i < 16; ++i) t.vecRegs.push_back(i);
-    t.vecCallerSaved = 0xFFFF;
-    t.spillBytes = kSpillBytes;
-    SetTiedIntOps(t);
-    return t;
-}
-
-// AArch64-like: x16 / x17 scratch, x18 platform, x25-x28 pinned, x29 / x30 / sp. v8-v15 keep only 64 bits across
-// calls: caller-saved for V128 values.
-TargetRegs A64Regs() {
-    TargetRegs t;
-    for (uint8_t i = 19; i <= 24; ++i) t.intRegs.push_back(i);
-    for (uint8_t i = 0; i <= 15; ++i) t.intRegs.push_back(i);
-    t.intCallerSaved = 0x3FFFF;
-    for (uint8_t i = 0; i < 30; ++i) t.vecRegs.push_back(i);
-    t.vecCallerSaved = 0xFFFFFFFFull;
-    t.spillBytes = kSpillBytes;
-    SetTiedIntOps(t);
-    return t;
-}
-
-namespace enc {
-using isa::Encode;
-uint32_t D(Opcode op, uint32_t rd, uint32_t ra, int32_t simm) {
-    return Encode(op) | (rd << 21) | (ra << 16) | (static_cast<uint32_t>(simm) & 0xFFFFu);
-}
-uint32_t X(Opcode op, uint32_t rd, uint32_t ra, uint32_t rb, bool rc, bool oe) {
-    return Encode(op) | (rd << 21) | (ra << 16) | (rb << 11) | (oe ? 0x400u : 0u) | (rc ? 1u : 0u);
-}
-uint32_t Cmpi(uint32_t crf, uint32_t ra, int32_t simm) {
-    return Encode(Opcode::Cmpi) | (crf << 23) | (ra << 16) | (static_cast<uint32_t>(simm) & 0xFFFFu);
-}
-uint32_t Cmpli(uint32_t crf, uint32_t ra, uint32_t uimm) {
-    return Encode(Opcode::Cmpli) | (crf << 23) | (ra << 16) | (uimm & 0xFFFFu);
-}
-uint32_t Cmp(uint32_t crf, uint32_t ra, uint32_t rb, bool logical) {
-    return Encode(logical ? Opcode::Cmpl : Opcode::Cmp) | (crf << 23) | (ra << 16) | (rb << 11);
-}
-uint32_t Rlwinm(uint32_t ra, uint32_t rs, uint32_t sh, uint32_t mb, uint32_t me, bool rc) {
-    return Encode(Opcode::Rlwinm) | (rs << 21) | (ra << 16) | (sh << 11) | (mb << 6) | (me << 1) | (rc ? 1u : 0u);
-}
-uint32_t B(int32_t disp, bool lk, bool aa) {
-    return Encode(Opcode::B) | (static_cast<uint32_t>(disp) & 0x03FFFFFCu) | (aa ? 2u : 0u) | (lk ? 1u : 0u);
-}
-uint32_t Bc(uint32_t bo, uint32_t bi, int32_t disp, bool lk) {
-    return Encode(Opcode::Bc) | (bo << 21) | (bi << 16) | (static_cast<uint32_t>(disp) & 0xFFFCu) | (lk ? 1u : 0u);
-}
-uint32_t Bclr(uint32_t bo, uint32_t bi, bool lk) { return Encode(Opcode::Bclr) | (bo << 21) | (bi << 16) | lk; }
-uint32_t Bcctr(uint32_t bo, uint32_t bi, bool lk) { return Encode(Opcode::Bcctr) | (bo << 21) | (bi << 16) | lk; }
-uint32_t Mtspr(uint32_t spr, uint32_t rs) { return Encode(Opcode::Mtspr) | (rs << 21) | isa::SprField(spr); }
-uint32_t Mfspr(uint32_t rd, uint32_t spr) { return Encode(Opcode::Mfspr) | (rd << 21) | isa::SprField(spr); }
-uint32_t Mtcrf(uint32_t crm, uint32_t rs) { return Encode(Opcode::Mtcrf) | (rs << 21) | ((crm & 0xFFu) << 12); }
-uint32_t Mfcr(uint32_t rd) { return Encode(Opcode::Mfcr) | (rd << 21); }
-uint32_t CrOp(Opcode op, uint32_t bd, uint32_t ba, uint32_t bb) {
-    return Encode(op) | (bd << 21) | (ba << 16) | (bb << 11);
-}
-uint32_t Li(uint32_t rd, int32_t v) { return D(Opcode::Addi, rd, 0, v); }
-uint32_t Lis(uint32_t rd, uint32_t hi) { return D(Opcode::Addis, rd, 0, static_cast<int32_t>(hi & 0xFFFFu)); }
-uint32_t Ori(uint32_t ra, uint32_t rs, uint32_t uimm) { return D(Opcode::Ori, rs, ra, static_cast<int32_t>(uimm)); }
-}  // namespace enc
-
-bool SameState(const State& a, const State& b, std::string* diff) {
-    char buf[200];
-    auto fail = [&](const char* what, uint64_t x, uint64_t y) {
-        std::snprintf(buf, sizeof buf, "%s: ref 0x%" PRIx64 " vs compiled 0x%" PRIx64, what, x, y);
-        if (diff) *diff = buf;
-        return false;
-    };
-    char name[32];
-    for (int i = 0; i < 32; ++i) {
-        std::snprintf(name, sizeof name, "r%d", i);
-        if (a.gpr[i] != b.gpr[i]) return fail(name, a.gpr[i], b.gpr[i]);
-    }
-    for (int i = 0; i < 32; ++i) {
-        std::snprintf(name, sizeof name, "f%d.ps0", i);
-        if (a.fpr[i].ps0 != b.fpr[i].ps0) return fail(name, a.fpr[i].ps0, b.fpr[i].ps0);
-        std::snprintf(name, sizeof name, "f%d.ps1", i);
-        if (a.fpr[i].ps1 != b.fpr[i].ps1) return fail(name, a.fpr[i].ps1, b.fpr[i].ps1);
-    }
-    for (int i = 0; i < 8; ++i) {
-        std::snprintf(name, sizeof name, "cr%d", i);
-        if (a.cr[i] != b.cr[i]) return fail(name, static_cast<uint64_t>(a.cr[i]), static_cast<uint64_t>(b.cr[i]));
-        std::snprintf(name, sizeof name, "gqr%d", i);
-        if (a.gqr[i] != b.gqr[i]) return fail(name, a.gqr[i], b.gqr[i]);
-    }
-    if (a.lr != b.lr) return fail("lr", a.lr, b.lr);
-    if (a.ctr != b.ctr) return fail("ctr", a.ctr, b.ctr);
-    if (a.pc != b.pc) return fail("pc", a.pc, b.pc);
-    if (a.xerCa != b.xerCa) return fail("xer.ca", a.xerCa, b.xerCa);
-    if (a.xerSoOv != b.xerSoOv) return fail("xer.soov", a.xerSoOv, b.xerSoOv);
-    if (a.xerByteCount != b.xerByteCount) return fail("xer.bc", a.xerByteCount, b.xerByteCount);
-    if (a.xerCmpByte != b.xerCmpByte) return fail("xer.cmp", a.xerCmpByte, b.xerCmpByte);
-    if (a.fpscr != b.fpscr) return fail("fpscr", a.fpscr, b.fpscr);
-    if (a.msr != b.msr) return fail("msr", a.msr, b.msr);
-    if (a.reserve != b.reserve) return fail("reserve", a.reserve, b.reserve);
-    if (a.reserveAddress != b.reserveAddress) return fail("reserveAddress", a.reserveAddress, b.reserveAddress);
-    if (a.srr0 != b.srr0) return fail("srr0", a.srr0, b.srr0);
-    if (a.srr1 != b.srr1) return fail("srr1", a.srr1, b.srr1);
-    for (int i = 0; i < 1024; ++i) {
-        std::snprintf(name, sizeof name, "spr%d", i);
-        if (a.spr[i] != b.spr[i]) return fail(name, a.spr[i], b.spr[i]);
-    }
-    for (int i = 0; i < 16; ++i) {
-        std::snprintf(name, sizeof name, "sr%d", i);
-        if (a.sr[i] != b.sr[i]) return fail(name, a.sr[i], b.sr[i]);
-    }
-    return true;
-}
-
-void RandomState(State& s, Rng& rng) {
-    static const uint32_t kVals[] = {0, 1, 2, 3, 31, 32, 33, 63, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu,
-                                     0xFFFFFFFEu, 0x8000u, 0xFFFF8000u, 0x80u, 0xFFu, 0xFFFFu};
-    auto val = [&]() -> uint32_t {
-        switch (rng.Below(4)) {
-            case 0: return kVals[rng.Below(sizeof kVals / sizeof kVals[0])];
-            case 1: return rng.Below(64);
-            default: return rng.U32();
-        }
-    };
+Program FromCase(const oracle::Case& c) {
+    Program p;
+    p.name = c.name;
+    p.entry = c.start;
+    p.end = c.EndPc();
+    p.maxInstructions = c.MaxInstructions();
+    for (size_t i = 0; i < c.code.size(); ++i) p.words.push_back({c.start + 4 * static_cast<uint32_t>(i), c.code[i]});
+    for (const oracle::MemInit& m : c.memInit) p.mem.push_back({m.address, m.bytes});
+    for (const oracle::MemRange& r : c.memRead) p.compare.push_back({r.address, r.length});
+    State& s = p.init;
     std::memset(&s, 0, sizeof s);
-    for (uint32_t& g : s.gpr) g = val();
-    for (int64_t& c : s.cr) c = isa::CrvFromNibble(rng.Below(16));
-    s.xerCa = static_cast<uint8_t>(rng.Below(2));
-    s.xerSoOv = static_cast<uint8_t>(rng.Below(4));
-    s.xerByteCount = static_cast<uint8_t>(rng.Below(128));
-    s.msr = 0x00002032u;
-    for (uint32_t& g : s.gqr) g = rng.U32() & 0x3F073F07u;
-    for (Fpr& f : s.fpr) {
-        // Mostly ordinary doubles (sign, exponent near 1.0), sometimes raw bits.
-        const auto d = [&]() -> uint64_t {
-            if (rng.Chance(20)) return rng.Next();
-            return (rng.Next() & 0x800FFFFFFFFFFFFFull) | (uint64_t{1023 - 8 + rng.Below(16)} << 52);
-        };
-        f.ps0 = d();
-        f.ps1 = d();
+    const oracle::RegState& in = c.init;
+    for (int i = 0; i < 32; ++i) s.gpr[i] = in.gpr[i];
+    isa::CrvUnpack(in.cr, s.cr);
+    s.lr = in.lr;
+    s.ctr = in.ctr;
+    SetXer(s, in.xer);
+    s.fpscr = in.fpscr;
+    s.msr = in.msr;
+    for (int i = 0; i < 8; ++i) s.gqr[i] = in.gqr[i];
+    for (int i = 0; i < 32; ++i) {
+        s.fpr[i].ps0 = in.fpr[i][0];
+        s.fpr[i].ps1 = in.fpr[i][1];
     }
+    // Wii BS2 values.
+    s.spr[spr::kHid0] = 0x0011c664;
+    s.spr[spr::kHid2] = 0xe0000000;
+    s.spr[spr::kHid4] = 0x83900000;
+    s.spr[spr::kPvr] = 0x00087102;
+    return p;
+}
+
+Program MakeDolProgram(uint32_t pc, Rng& rng, uint64_t maxInstructions, const char* name) {
+    constexpr uint32_t kScratch = 0x81000000u, kScratchSize = 0x20000u, kStack = 0x81200000u, kEndPc = 0x817FFFF0u;
+    Program p;
+    if (name) {
+        p.name = name;
+    } else {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "main.dol@%08x", pc);
+        p.name = buf;
+    }
+    p.entry = pc;
+    p.end = kEndPc;
+    p.dataWindows = false;
+    p.maxInstructions = maxInstructions;
+    RandomState(p.init, rng);
+    // Pointers into the scratch area or small integers: random 32-bit values would make some functions access
+    // the last bytes of the guest window, where a multi-byte access runs into the guard page.
+    for (uint32_t r = 0; r < 32; ++r)
+        p.init.gpr[r] = rng.Chance(50) ? kScratch + 4 * rng.Below(kScratchSize / 8) : rng.Below(0x100);
+    p.init.gpr[1] = kStack;
+    p.init.lr = kEndPc;
+    p.init.ctr = rng.Below(16);
+    MemBlock scratch{kScratch, std::vector<uint8_t>(kScratchSize)};
+    for (uint32_t k = 0; k < kScratchSize; k += 4) {  // small integers and pointers back into the scratch area
+        const uint32_t v = rng.Chance(30) ? kScratch + 4 * rng.Below(kScratchSize / 8) : rng.Below(64);
+        for (int j = 0; j < 4; ++j) scratch.bytes[k + j] = static_cast<uint8_t>(v >> (24 - 8 * j));
+    }
+    p.mem.push_back(std::move(scratch));
+    p.compare.push_back({kStack - 0x4000, 0x4100});
+    p.compare.push_back({kScratch, kScratchSize});
+    return p;
 }
 
 Differ::Differ() {
@@ -250,18 +154,7 @@ void Differ::SlowStore(void* user, uint32_t address, const uint8_t* bytes, uint3
 }
 
 void Differ::RestoreImage(GuestMemory& m) {
-    if (pristine_.empty()) return;
-    uint8_t* dirty = m.DirtyMap();
-    static const uint8_t kZero[64] = {};
-    for (const layout::Bank& bank : {layout::kMem1, layout::kMem2}) {
-        for (uint32_t off = 0; off < bank.size; off += 64) {
-            uint8_t& d = dirty[(bank.windowOffset + off) >> layout::kDirtyShift];
-            if (!d) continue;
-            const uint32_t guest = 0x80000000u + bank.windowOffset + off;
-            m.Write(guest, bank.windowOffset == 0 ? pristine_.data() + off : kZero, 64);
-            d = 0;
-        }
-    }
+    if (!pristine_.empty()) poyo_test::RestoreDolImage(m, pristine_);
 }
 
 void Differ::Setup(GuestMemory& m, const Program& p) {
@@ -294,7 +187,6 @@ const Differ::Compiled* Differ::Compile(const Program& p, uint32_t pc, std::stri
         return nullptr;
     }
     RunDefaultPasses(c->f);
-    FuseCompareBranches(c->f);
     if (!Verify(c->f, &e)) {
         *err = "Verify after passes: " + e + "\n" + Print(c->f);
         return nullptr;

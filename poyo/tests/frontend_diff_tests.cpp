@@ -6,8 +6,6 @@
 #include "frontend_test_util.h"
 
 #include "case_gen.h"
-#include "isa/cr.h"
-#include "oracle_protocol.h"
 
 #include <cstdio>
 #include <string>
@@ -17,38 +15,6 @@ using namespace fe_test;
 using isa::Opcode;
 
 namespace {
-
-Program FromCase(const oracle::Case& c) {
-    Program p;
-    p.name = c.name;
-    p.entry = c.start;
-    p.end = c.EndPc();
-    p.maxInstructions = c.MaxInstructions();
-    for (size_t i = 0; i < c.code.size(); ++i) p.words.push_back({c.start + 4 * static_cast<uint32_t>(i), c.code[i]});
-    for (const oracle::MemInit& m : c.memInit) p.mem.push_back({m.address, m.bytes});
-    for (const oracle::MemRange& r : c.memRead) p.compare.push_back({r.address, r.length});
-    State& s = p.init;
-    std::memset(&s, 0, sizeof s);
-    const oracle::RegState& in = c.init;
-    for (int i = 0; i < 32; ++i) s.gpr[i] = in.gpr[i];
-    isa::CrvUnpack(in.cr, s.cr);
-    s.lr = in.lr;
-    s.ctr = in.ctr;
-    SetXer(s, in.xer);
-    s.fpscr = in.fpscr;
-    s.msr = in.msr;
-    for (int i = 0; i < 8; ++i) s.gqr[i] = in.gqr[i];
-    for (int i = 0; i < 32; ++i) {
-        s.fpr[i].ps0 = in.fpr[i][0];
-        s.fpr[i].ps1 = in.fpr[i][1];
-    }
-    // Wii BS2 values (oracle_dolphin.cpp SetupWiiBs2).
-    s.spr[spr::kHid0] = 0x0011c664;
-    s.spr[spr::kHid2] = 0xe0000000;
-    s.spr[spr::kHid4] = 0x83900000;
-    s.spr[spr::kPvr] = 0x00087102;
-    return p;
-}
 
 void RunFamilies(uint64_t seed, uint32_t count, bool smallCaps) {
     Differ d;
@@ -129,15 +95,7 @@ Program Directed(const char* name, const std::vector<uint32_t>& code, Rng& rng) 
     return p;
 }
 
-uint32_t E(Opcode op) { return isa::Encode(op); }
-uint32_t F3(Opcode op, uint32_t d, uint32_t a, uint32_t b) { return isa::Encode(op) | (d << 21) | (a << 16) | (b << 11); }
-
-uint32_t PsqD(Opcode op, uint32_t fd, uint32_t ra, uint32_t w, uint32_t i, int32_t d) {
-    return isa::Encode(op) | (fd << 21) | (ra << 16) | (w << 15) | (i << 12) | (static_cast<uint32_t>(d) & 0xFFFu);
-}
-uint32_t PsqX(Opcode op, uint32_t fd, uint32_t ra, uint32_t rb, uint32_t w, uint32_t i) {
-    return isa::Encode(op) | (fd << 21) | (ra << 16) | (rb << 11) | (w << 10) | (i << 7);
-}
+uint32_t F3(Opcode op, uint32_t d, uint32_t a, uint32_t b) { return E(op) | (d << 21) | (a << 16) | (b << 11); }
 
 }  // namespace
 
@@ -186,10 +144,10 @@ TEST(frontend_diff_directed) {
         {"byte reversed", {X(Opcode::Lwbrx, 3, 4, 5), X(Opcode::Lhbrx, 7, 4, 5), X(Opcode::Stwbrx, 7, 6, 5),
                            X(Opcode::Sthbrx, 3, 6, 0)}},
         {"eciwx ecowx", {X(Opcode::Eciwx, 3, 4, 5), X(Opcode::Ecowx, 7, 6, 5)}},
-        {"psq rA=0", {PsqD(Opcode::PsqL, 1, 0, 0, 2, 0x100), PsqD(Opcode::PsqSt, 2, 0, 1, 3, 0x200),
+        {"psq rA=0", {PsqD(Opcode::PsqL, 1, 0, 0x100, 0, 2), PsqD(Opcode::PsqSt, 2, 0, 0x200, 1, 3),
                       PsqX(Opcode::PsqLx, 3, 0, 4, 0, 1), PsqX(Opcode::PsqStx, 4, 0, 6, 1, 5)}},
-        {"psq forms", {PsqD(Opcode::PsqL, 1, 4, 0, 2, 8), PsqD(Opcode::PsqLu, 2, 4, 1, 3, 16),
-                       PsqD(Opcode::PsqSt, 1, 6, 0, 4, -8), PsqD(Opcode::PsqStu, 2, 6, 1, 5, 24),
+        {"psq forms", {PsqD(Opcode::PsqL, 1, 4, 8, 0, 2), PsqD(Opcode::PsqLu, 2, 4, 16, 1, 3),
+                       PsqD(Opcode::PsqSt, 1, 6, -8, 0, 4), PsqD(Opcode::PsqStu, 2, 6, 24, 1, 5),
                        PsqX(Opcode::PsqLx, 3, 4, 5, 0, 6), PsqX(Opcode::PsqLux, 5, 4, 5, 1, 7),
                        PsqX(Opcode::PsqStx, 3, 6, 5, 0, 0), PsqX(Opcode::PsqStux, 5, 6, 5, 1, 1)}},
         {"rlwinm. quirk", {Rlwinm(3, 7, 0, 31, 0, true), Rlwinm(8, 7, 4, 28, 3, true), Rlwinm(9, 7, 8, 24, 7, true),

@@ -54,7 +54,7 @@ TEST(FtzIsAfterRounding) {
     const double a = Dbl(0x3FF0000000000001ull), c = Dbl(0x3FEFFFFFFFFFFFFEull);  // a*c = 1 - 2^-104
     const double am = a * m;
     {
-        Env env(kRnNearest | kNi);
+        FpEnvScope env(kRnNearest | kNi);
         CHECK_EQ(B(FMul(am, c)), 0x0010000000000000ull);  // unbounded rounding reaches 2^-1022: kept
         CHECK_EQ(B(FMul(Dbl(0x3FEFFFFFFFFFFFFFull), m)), 0x0ull);  // 2^-1022 - 2^-1075 is representable unbounded
         CHECK_EQ(B(FMadd(am, c, 0.0)), 0x0010000000000000ull);
@@ -73,18 +73,18 @@ TEST(FtzIsAfterRounding) {
         CHECK_EQ(B(FSel(Dbl(0x8000000000000001ull), 1.0, 2.0)), B(2.0));
     }
     {
-        Env env(kRnDown | kNi);
+        FpEnvScope env(kRnDown | kNi);
         CHECK_EQ(B(FMul(am, c)), 0x0ull);
         CHECK_EQ(B(FMadd(am, c, 0.0)), 0x0ull);
         CHECK_EQ(B(FMsub(am, c, -0.0)), 0x0ull);
         CHECK_EQ(B(FRsp(Dbl(0x380FFFFFF0000000ull))), 0x0ull);
     }
     {
-        Env env(kRnDown);
+        FpEnvScope env(kRnDown);
         CHECK_EQ(B(FMul(am, c)), 0x000FFFFFFFFFFFFFull);
     }
     {
-        Env env(kRnNearest);
+        FpEnvScope env(kRnNearest);
         CHECK_EQ(B(FMul(Dbl(0x3FEFFFFFFFFFFFFFull), m)), 0x0010000000000000ull);  // tie to even at the denormal grid
         CHECK_EQ(B(FDiv(Dbl(0x3FEFFFFFFFFFFFFFull), 0x1p1022)), 0x0010000000000000ull);
         CHECK_EQ(B(FMadd(Dbl(0x3FEFFFFFFFFFFFFFull), m, 0.0)), 0x0010000000000000ull);
@@ -97,7 +97,7 @@ TEST(FtzIsAfterRounding) {
 // --- NaN policy
 
 TEST(NanPolicy) {
-    Env env(kRnNearest);
+    FpEnvScope env(kRnNearest);
     const double qa = Dbl(0x7FF8000000000AAAull), qb = Dbl(0xFFF8000000000BBBull);
     const double sa = Dbl(0x7FF0000000000AAAull), sb = Dbl(0xFFF0000000000BBBull);
     CHECK_EQ(B(FAdd(qa, qb)), 0x7FF8000000000AAAull);
@@ -154,7 +154,7 @@ TEST(ArithRoundingModes) {
         {kRnDown, 0x3FD5555555555555ull, 0x3FD5555540000000ull, 0x3FF0000000000000ull},
     };
     for (const Case& k : kCases) {
-        Env env(k.rn);
+        FpEnvScope env(k.rn);
         CHECK_EQ(B(FDiv(1.0, 3.0)), k.div);
         CHECK_EQ(B(FDivS(1.0, 3.0)), k.divs);
         CHECK_EQ(B(FAddS(1.0, 0x1p-30)), k.adds);
@@ -166,17 +166,17 @@ TEST(ArithRoundingModes) {
     }
     // Overflow per mode, double and single.
     {
-        Env env(kRnZero);
+        FpEnvScope env(kRnZero);
         CHECK_EQ(B(FMul(1e300, 1e300)), 0x7FEFFFFFFFFFFFFFull);
         CHECK_EQ(B(FMulS(1e30, 1e30)), 0x47EFFFFFE0000000ull);
     }
     {
-        Env env(kRnDown);
+        FpEnvScope env(kRnDown);
         CHECK_EQ(B(FMul(-1e300, 1e300)), kInfN);
         CHECK_EQ(B(FAddS(Dbl(0x47EFFFFFE0000000ull), 1e30)), 0x47EFFFFFE0000000ull);
     }
     {
-        Env env(kRnUp);
+        FpEnvScope env(kRnUp);
         CHECK_EQ(B(FAddS(Dbl(0x47EFFFFFE0000000ull), 1e30)), kInfP);
         // nmadd negates before rounding to single: -(1 + 2^-30) rounds up to -1.0, not -(1 + 2^-23).
         CHECK_EQ(B(FNmaddS(1.0, 1.0, 0x1p-30)), 0xBFF0000000000000ull);
@@ -184,7 +184,7 @@ TEST(ArithRoundingModes) {
     }
     // Sign of an exact zero: -0 rounding down.
     {
-        Env env(kRnDown);
+        FpEnvScope env(kRnDown);
         CHECK_EQ(B(FSub(1.0, 1.0)), 0x8000000000000000ull);
         CHECK_EQ(B(FMadd(2.0, 3.0, -6.0)), 0x8000000000000000ull);
     }
@@ -192,7 +192,7 @@ TEST(ArithRoundingModes) {
 
 // fmuls rounds frC to 25 significant bits (half away from zero on the bits) before multiplying.
 TEST(Force25BitFrc) {
-    Env env(kRnNearest);
+    FpEnvScope env(kRnNearest);
     CHECK_EQ(B(Force25Bit(Dbl(0x3FF0000008000000ull))), 0x3FF0000010000000ull);  // round bit set: up
     CHECK_EQ(B(Force25Bit(Dbl(0x3FF0000007FFFFFFull))), 0x3FF0000000000000ull);  // below half: down
     CHECK_EQ(B(Force25Bit(Dbl(0xBFF0000018000000ull))), 0xBFF0000020000000ull);
@@ -228,7 +228,7 @@ uint32_t ExactMaddSingle(double a, double c, double b) {
 }  // namespace
 
 TEST(MaddEvenTie) {
-    Env env(kRnNearest);
+    FpEnvScope env(kRnNearest);
     // Interpreter_FPUtils.h's Mario Strikers Charged example: 0xbf55bf17, where rounding the double fma gives ...18.
     const double a = S(0x42480000), c = S(0xbc88cc38), b = S(0x1b1c72a0);
     CHECK_EQ(B(FMaddS(a, c, b)), B(S(0xbf55bf17)));
@@ -286,7 +286,7 @@ TEST(EstimateTables) {
     CHECK_EQ(B(FRsqrte(Dbl(0xFFF0000000000001ull))), 0xFFF8000000000001ull);
     CHECK_EQ(B(FRsqrte(Dbl(0x0000000000000001ull))), 0x617FFE8000000000ull);  // denormal normalized: 2^-1074 -> 2^536
     // Paired: rounded to single afterwards (frsqrte's 26-bit significand does not fit a single).
-    Env env(kRnNearest);
+    FpEnvScope env(kRnNearest);
     CHECK_EQ(B(PsRsqrte({2.0, 2.0}).ps0), B(fpi::ToSingle(FRsqrte(2.0))));
     CHECK_EQ(B(PsRes({Dbl(0x7FF0000000000001ull), 1.0}).ps0), 0x7FF8000000000000ull);
     // Jit64's routines set FPSCR bits even with FPRF off.
@@ -310,7 +310,7 @@ TEST(ConvertToInteger) {
     auto lo = [](double r) { return static_cast<int32_t>(B(r)); };
     auto hi = [](double r) { return static_cast<uint32_t>(B(r) >> 32); };
     {
-        Env env(kRnNearest);
+        FpEnvScope env(kRnNearest);
         CHECK_EQ(lo(FCtiw(2.5)), 2);
         CHECK_EQ(lo(FCtiw(3.5)), 4);
         CHECK_EQ(lo(FCtiw(-2.5)), -2);
@@ -329,19 +329,19 @@ TEST(ConvertToInteger) {
         CHECK_EQ(lo(FCtiwz(Dbl(0xFFF0000000000001ull))), INT32_MIN);
     }
     {
-        Env env(kRnZero);
+        FpEnvScope env(kRnZero);
         CHECK_EQ(lo(FCtiw(2.7)), 2);
         CHECK_EQ(lo(FCtiw(-2.7)), -2);
     }
     {
-        Env env(kRnUp);
+        FpEnvScope env(kRnUp);
         CHECK_EQ(lo(FCtiw(2.1)), 3);
         CHECK_EQ(lo(FCtiw(Dbl(0x0000000000000001ull))), 1);
         CHECK_EQ(lo(FCtiw(-0.5)), 0);
         CHECK_EQ(lo(FCtiwz(2.9)), 2);
     }
     {
-        Env env(kRnDown);
+        FpEnvScope env(kRnDown);
         CHECK_EQ(lo(FCtiw(-2.1)), -3);
         CHECK_EQ(lo(FCtiw(-2147483648.5)), INT32_MIN);
         CHECK_EQ(lo(FCtiw(4503599627370497.0)), INT32_MAX);
@@ -407,7 +407,7 @@ TEST(LoadStoreConversions) {
 // --- paired specifics
 
 TEST(PairedLanes) {
-    Env env(kRnNearest);
+    FpEnvScope env(kRnNearest);
     const double inexact = 1.0 + 0x1p-30;
     const Pair s0 = PsSum0({1.0, 99.0}, {7.0, inexact}, {5.0, 2.0});
     CHECK_EQ(B(s0.ps0), B(3.0));  // a0 + b1
@@ -468,109 +468,64 @@ TEST(QuantizedLoads) {
 
 TEST(QuantizedStores) {
     const double nan = Dbl(0x7FF8000000000000ull);
-    uint8_t m[8];
-    auto st = [&](Pair v, uint32_t type, uint32_t scale, bool w) {
-        std::memset(m, 0xCC, sizeof m);
-        return PsqStoreValue(m, v, type, scale, w);
+    struct Case {
+        uint32_t fpscr;
+        bool interp;
+        Pair v;
+        uint32_t type, scale;
+        bool w;
+        uint32_t len;
+        uint8_t expect[8];
     };
-    Env env(kRnNearest);
-    CHECK_EQ(st({300.0, -5.0}, 4, 0, false), 2u);
-    CHECK_EQ(m[0], 255);
-    CHECK_EQ(m[1], 0);
-    CHECK_EQ(m[2], 0xCC);
-    st({nan, 1.7}, 4, 0, false);  // paired: a NaN saturates high
-    CHECK_EQ(m[0], 255);
-    CHECK_EQ(m[1], 1);
-    CHECK_EQ(st({nan, 0.0}, 4, 0, true), 1u);  // single: a NaN clamps low
-    CHECK_EQ(m[0], 0);
-    CHECK_EQ(m[1], 0xCC);
-    st({nan, nan}, 6, 0, false);
-    CHECK_EQ(m[0], 127);
-    st({nan, nan}, 6, 0, true);
-    CHECK_EQ(m[0], 0x80);
-    st({nan, -1e9}, 5, 0, false);
-    CHECK_EQ(m[0], 0xFF);
-    CHECK_EQ(m[1], 0xFF);
-    CHECK_EQ(m[2], 0);
-    CHECK_EQ(m[3], 0);
-    st({nan, 0.0}, 5, 0, true);
-    CHECK_EQ(m[0], 0);
-    CHECK_EQ(m[1], 0);
-    st({nan, 40000.0}, 7, 0, false);
-    CHECK_EQ(m[0], 0x7F);
-    CHECK_EQ(m[1], 0xFF);
-    CHECK_EQ(m[2], 0x7F);
-    CHECK_EQ(m[3], 0xFF);
-    st({nan, 0.0}, 7, 0, true);
-    CHECK_EQ(m[0], 0x80);
-    CHECK_EQ(m[1], 0x00);
-    st({-40000.0, -1.9}, 7, 0, false);
-    CHECK_EQ(m[0], 0x80);
-    CHECK_EQ(m[1], 0x00);
-    CHECK_EQ(m[2], 0xFF);  // -1 (truncation toward zero)
-    CHECK_EQ(m[3], 0xFF);
-    st({1.75, 3.0}, 4, 1, false);  // x2: 3.5 -> 3, 6
-    CHECK_EQ(m[0], 3);
-    CHECK_EQ(m[1], 6);
-    st({3.0, 5.0}, 4, 63, false);  // scale -1: x0.5 -> 1.5 -> 1, 2.5 -> 2
-    CHECK_EQ(m[0], 1);
-    CHECK_EQ(m[1], 2);
-    st({Dbl(kInfN), Dbl(kInfP)}, 6, 0, true);
-    CHECK_EQ(m[0], 0x80);
-    st({0x1p-40, 0.0}, 4, 32, false);  // scale -32
-    CHECK_EQ(m[0], 0);
-    st({0x1p20, 0.0}, 7, 12, true);  // 2^32 before saturation
-    CHECK_EQ(m[0], 0x7F);
-    CHECK_EQ(m[1], 0xFF);
-    // Float: CVTSD2SS rounds (in the current mode), a NaN quieted and cut.
-    CHECK_EQ(st({1.0 + 0x1p-30, Dbl(0xFFF0000000000001ull)}, 0, 0, false), 8u);
-    CHECK_EQ(m[0], 0x3F);
-    CHECK_EQ(m[3], 0x00);
-    CHECK_EQ(m[4], 0xFF);
-    CHECK_EQ(m[5], 0xC0);
-    CHECK_EQ(m[7], 0x00);
-    CHECK_EQ(st({1.0, 2.0}, 2, 0, false), 0u);
-    {
-        Env up(kRnUp);
-        st({1.0 + 0x1p-30, 0.0}, 0, 0, true);
-        CHECK_EQ(m[3], 0x01);
-        CHECK_EQ(m[4], 0xCC);
+    const Case cases[] = {
+        {kRnNearest, false, {300.0, -5.0}, 4, 0, false, 2, {255, 0}},
+        {kRnNearest, false, {nan, 1.7}, 4, 0, false, 2, {255, 1}},  // paired: NaN saturates high
+        {kRnNearest, false, {nan, 0.0}, 4, 0, true, 1, {0}},        // single: NaN clamps low
+        {kRnNearest, false, {nan, nan}, 6, 0, false, 2, {127, 127}},
+        {kRnNearest, false, {nan, nan}, 6, 0, true, 1, {0x80}},
+        {kRnNearest, false, {nan, -1e9}, 5, 0, false, 4, {0xFF, 0xFF, 0, 0}},
+        {kRnNearest, false, {nan, 0.0}, 5, 0, true, 2, {0, 0}},
+        {kRnNearest, false, {nan, 40000.0}, 7, 0, false, 4, {0x7F, 0xFF, 0x7F, 0xFF}},
+        {kRnNearest, false, {nan, 0.0}, 7, 0, true, 2, {0x80, 0x00}},
+        {kRnNearest, false, {-40000.0, -1.9}, 7, 0, false, 4, {0x80, 0x00, 0xFF, 0xFF}},  // -1 trunc toward zero
+        {kRnNearest, false, {1.75, 3.0}, 4, 1, false, 2, {3, 6}},                         // x2: 3.5 -> 3, 6
+        {kRnNearest, false, {3.0, 5.0}, 4, 63, false, 2, {1, 2}},                         // scale -1: x0.5
+        {kRnNearest, false, {Dbl(kInfN), Dbl(kInfP)}, 6, 0, true, 1, {0x80}},
+        {kRnNearest, false, {0x1p-40, 0.0}, 4, 32, false, 2, {0, 0}},
+        {kRnNearest, false, {0x1p20, 0.0}, 7, 12, true, 2, {0x7F, 0xFF}},  // 2^32 before saturation
+        // Float: CVTSD2SS rounds in current mode, NaN quieted and cut; invalid type 2 writes 0 bytes.
+        {kRnNearest, false, {1.0 + 0x1p-30, Dbl(0xFFF0000000000001ull)}, 0, 0, false, 8,
+         {0x3F, 0x80, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x00}},
+        {kRnNearest, false, {1.0, 2.0}, 2, 0, false, 0, {}},
+        {kRnUp, false, {1.0 + 0x1p-30, 0.0}, 0, 0, true, 4, {0x3F, 0x80, 0x00, 0x01}},
+        // Rounding the register to single decides an integer store: 2.9999999999 -> 3 nearest, 2 toward zero.
+        {kRnNearest, false, {2.9999999999, 0.0}, 4, 0, true, 1, {3}},
+        {kRnZero, false, {2.9999999999, 0.0}, 4, 0, true, 1, {2}},
+        // Single denormal stored as float: FTZ under NI, preserved otherwise.
+        {kRnNearest | kNi, false, {0x1p-130, 0.0}, 0, 0, true, 4, {0, 0, 0, 0}},
+        {kRnNearest, false, {0x1p-130, 0.0}, 0, 0, true, 4, {0x00, 0x08, 0x00, 0x00}},
+        // Interpreter variant (rA = 0): truncating float conversion, exp <= 896 flushed, NaN -> 0 for integers.
+        {kRnNearest, true, {1.0 + 0x1p-22 + 0x1p-30, 0x1p-130}, 0, 0, false, 8,
+         {0x3F, 0x80, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00}},
+        {kRnNearest, true, {nan, 300.0}, 6, 0, false, 2, {0, 127}},
+        {kRnNearest, true, {-3.7, 0.0}, 5, 0, true, 2, {0, 0}},
+    };
+    for (const Case& k : cases) {
+        FpEnvScope env(k.fpscr);
+        uint8_t m[8];
+        std::memset(m, 0xCC, sizeof m);
+        const uint32_t n = k.interp ? PsqStoreValueInterp(m, k.v, k.type, k.scale, k.w)
+                                    : PsqStoreValue(m, k.v, k.type, k.scale, k.w);
+        CHECK_EQ(n, k.len);
+        for (uint32_t i = 0; i < k.len; ++i) CHECK_EQ(m[i], k.expect[i]);
+        for (uint32_t i = k.len; i < 8; ++i) CHECK_EQ(m[i], 0xCCu);
     }
-    {
-        // The rounding of the register to single decides an integer store: 2.9999999999 -> 3.0f nearest, 2.99999f
-        // toward zero.
-        st({2.9999999999, 0.0}, 4, 0, true);
-        CHECK_EQ(m[0], 3);
-        Env rz(kRnZero);
-        st({2.9999999999, 0.0}, 4, 0, true);
-        CHECK_EQ(m[0], 2);
-    }
-    {
-        Env ni(kRnNearest | kNi);  // a single denormal stored as float: FTZ
-        st({0x1p-130, 0.0}, 0, 0, true);
-        CHECK_EQ(m[0], 0);
-        CHECK_EQ(m[3], 0);
-    }
-    st({0x1p-130, 0.0}, 0, 0, true);
-    CHECK_EQ(m[1], 0x08);  // 0x00080000
-    // The Interpreter's variant (rA = 0): truncating float conversion, NaN -> 0 for integers.
-    std::memset(m, 0xCC, sizeof m);
-    PsqStoreValueInterp(m, {1.0 + 0x1p-22 + 0x1p-30, 0x1p-130}, 0, 0, false);
-    CHECK_EQ(m[3], 0x02);  // truncated
-    CHECK_EQ(m[4], 0x00);  // flushed (exponent <= 896)
-    CHECK_EQ(m[5], 0x00);
-    PsqStoreValueInterp(m, {nan, 300.0}, 6, 0, false);
-    CHECK_EQ(m[0], 0);
-    CHECK_EQ(m[1], 127);
-    PsqStoreValueInterp(m, {-3.7, 0.0}, 5, 0, true);
-    CHECK_EQ(m[0], 0);
-    CHECK_EQ(m[1], 0);
 }
 
 // --- Rc forms (Interpreter)
 
 TEST(RecordForms) {
-    Env env(kRnNearest);
+    FpEnvScope env(kRnNearest);
     FpRc r = FAddRc(1.0, 1.0, 0);
     CHECK_EQ(B(r.value), B(2.0));
     CHECK(r.write);
@@ -619,7 +574,7 @@ TEST(RecordForms) {
     CHECK(!r.write);
     // The Interpreter's NI flush is before rounding: 2^-126 (1 - 2^-25) -> 0 (Jit64's frsp gives FLT_MIN).
     {
-        Env ni(kRnNearest | kNi);
+        FpEnvScope ni(kRnNearest | kNi);
         r = FRspRc(Dbl(0x380FFFFFF0000000ull), kNi);
         CHECK_EQ(B(r.value), 0x0ull);
         CHECK_EQ(B(FRsp(Dbl(0x380FFFFFF0000000ull))), 0x3810000000000000ull);
@@ -645,7 +600,7 @@ TEST(RecordForms) {
     r = FCtiwRc(3e9, kVE);
     CHECK(!r.write);
     {
-        Env up(kRnUp);
+        FpEnvScope up(kRnUp);
         r = FCtiwRc(2.1, kRnUp);
         CHECK_EQ(B(r.value), 0xFFF8000000000003ull);
     }
@@ -677,7 +632,7 @@ TEST(RecordForms) {
 TEST(RecordFormsAgreeWithJit) {
     Rng r(poyo_test::Seed() ^ 0x8C);
     for (uint32_t rn = 0; rn < 4; ++rn) {
-        Env env(rn);
+        FpEnvScope env(rn);
         for (int i = 0; i < 20000; ++i) {
             const double a = AnyDouble(r), b = AnyDouble(r), c = AnyDouble(r);
             const double cn = (Bits(c) & fpi::kExp) ? c : 1.5;  // Force25Bit differs on denormals

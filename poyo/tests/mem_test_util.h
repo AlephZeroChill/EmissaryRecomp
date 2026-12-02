@@ -2,6 +2,8 @@
 // elsewhere unsupported).
 #pragma once
 
+#include "harness.h"
+
 #include <cstdint>
 
 #if !defined(_WIN32)
@@ -16,17 +18,7 @@
 
 namespace mem_test {
 
-struct Rng {
-    uint64_t s;
-    explicit Rng(uint64_t seed) : s(seed ? seed : 1) {}
-    uint64_t Next() {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        return s;
-    }
-    uint32_t Below(uint32_t n) { return static_cast<uint32_t>(Next() % n); }
-};
+using Rng = poyo_test::Rng;
 
 enum class Probe { Ok, Faulted, Unsupported };
 

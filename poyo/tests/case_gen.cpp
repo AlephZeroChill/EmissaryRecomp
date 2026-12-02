@@ -1,59 +1,39 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Poyo oracle case generator. See case_gen.h.
+// Poyo test case generator. See case_gen.h.
 //
-// Determinism: only integer arithmetic (own PRNG, own bit-level construction of doubles), so a
-// (family, count, seed) triple names the same cases on every host and compiler.
+// Determinism: only integer arithmetic (poyo_test::Rng, bit-level construction of doubles), so a
+// (family, count, seed) triple produces the same cases on every host and compiler.
 
 #include "case_gen.h"
 
-#include <cstdarg>
-#include <cstdio>
-#include <cstring>
+#include "harness.h"
+#include "ppc_enc.h"
+
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace oracle::gen {
 namespace {
 
-// ---- PRNG (splitmix64 seeding + xoshiro256**) ----------------------------------------------------
+namespace isa = poyo::isa;
+namespace ppc = poyo_test::ppc;
+using isa::Has;
+using isa::Opcode;
 
-struct Rng {
-    uint64_t s[4];
-    explicit Rng(uint64_t seed) {
-        for (auto& x : s) {
-            seed += 0x9E3779B97F4A7C15ull;
-            uint64_t z = seed;
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-            x = z ^ (z >> 31);
-        }
-    }
-    static uint64_t Rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
-    uint64_t Next() {
-        const uint64_t r = Rotl(s[1] * 5, 7) * 9;
-        const uint64_t t = s[1] << 17;
-        s[2] ^= s[0];
-        s[3] ^= s[1];
-        s[1] ^= s[2];
-        s[0] ^= s[3];
-        s[2] ^= t;
-        s[3] = Rotl(s[3], 45);
-        return r;
-    }
-    uint32_t U32() { return static_cast<uint32_t>(Next() >> 32); }
-    uint32_t Below(uint32_t n) { return n == 0 ? 0 : static_cast<uint32_t>((Next() >> 32) % n); }
+struct Rng : poyo_test::Rng {
+    using poyo_test::Rng::Rng;
     int Range(int lo, int hi) { return lo + static_cast<int>(Below(static_cast<uint32_t>(hi - lo + 1))); }
-    bool Chance(uint32_t pct) { return Below(100) < pct; }
-    template <typename T>
-    const T& Pick(const std::vector<T>& v) {
-        return v[Below(static_cast<uint32_t>(v.size()))];
+    template <typename T, size_t N>
+    const T& Pick(const T (&a)[N]) {
+        return a[Below(static_cast<uint32_t>(N))];
     }
 };
 
 // ---- Value tables ---------------------------------------------------------------------------------
 
-const std::vector<uint64_t> kSpecialDoubles = {
+constexpr uint64_t kSpecialDoubles[] = {
     0x0000000000000000ull,  // +0
     0x8000000000000000ull,  // -0
     0x0000000000000001ull,  // min double denormal
@@ -91,19 +71,26 @@ const std::vector<uint64_t> kSpecialDoubles = {
     0xC1E0000000200000ull,  // -2^31 - 1
 };
 
-const std::vector<uint32_t> kSpecialInts = {
+constexpr uint32_t kSpecialInts[] = {
     0x00000000, 0x00000001, 0x00000002, 0xFFFFFFFF, 0xFFFFFFFE, 0x7FFFFFFF, 0x80000000,
     0x80000001, 0x0000FFFF, 0x00008000, 0x00007FFF, 0xFFFF8000, 0x0000001F, 0x00000020,
     0x0000003F, 0x12345678, 0xDEADBEEF, 0x00010000,
 };
 
+// Single bit patterns for memory (lfs, psq_l type 0).
+constexpr uint32_t kSpecialFloats[] = {
+    0x00000000, 0x80000000, 0x00000001, 0x807FFFFF, 0x00800000, 0x3F800000, 0xBF800000, 0x3FC00000,
+    0x7F7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7FC00123, 0x7F800001, 0xFFA00000,
+    0x40490FDB, 0x4B000000, 0x4F000000, 0xCF000000,
+};
+
 // Single-representable values built at bit level (no host FP).
 uint64_t SingleNormalAsDouble(uint32_t sign, int exp, uint32_t mant23) {
     return (static_cast<uint64_t>(sign) << 63) | (static_cast<uint64_t>(exp + 1023) << 52) |
-           (static_cast<uint64_t>(mant23 & 0x7FFFFF) << 29);
+           (static_cast<uint64_t>(mant23 & 0x7FFFFFu) << 29);
 }
 uint64_t SingleDenormAsDouble(uint32_t sign, uint32_t m) {  // m in [1, 2^23): value m * 2^-149
-    m &= 0x7FFFFF;
+    m &= 0x7FFFFFu;
     if (m == 0) m = 1;
     int p = 31;
     while (!(m & (1u << p))) --p;
@@ -114,16 +101,8 @@ uint64_t PowerOfTwo(int e, uint32_t sign = 0) {
     return (static_cast<uint64_t>(sign) << 63) | (static_cast<uint64_t>(e + 1023) << 52);
 }
 
-// Single bit patterns for memory (lfs, psq_l type 0).
-const std::vector<uint32_t> kSpecialFloats = {
-    0x00000000, 0x80000000, 0x00000001, 0x807FFFFF, 0x00800000, 0x3F800000, 0xBF800000, 0x3FC00000,
-    0x7F7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7FC00123, 0x7F800001, 0xFFA00000,
-    0x40490FDB, 0x4B000000, 0x4F000000, 0xCF000000,
-};
-
 uint64_t RandomDouble(Rng& r, bool singleish = false) {
-    const uint32_t k = r.Below(singleish ? 10 : 12);
-    switch (k) {
+    switch (r.Below(singleish ? 10 : 12)) {
     case 0:
     case 1: return r.Pick(kSpecialDoubles);
     case 2:
@@ -144,7 +123,7 @@ uint64_t RandomDouble(Rng& r, bool singleish = false) {
     case 6: {  // single tie / near tie (low double bits = half single ulp +- small)
         const uint32_t sg = r.Below(2);
         const int e = r.Range(-20, 20);
-        uint64_t v = SingleNormalAsDouble(sg, e, r.U32());
+        const uint64_t v = SingleNormalAsDouble(sg, e, r.U32());
         uint64_t low = 1ull << 28;
         const uint32_t t = r.Below(3);
         if (t == 1) low -= 1 + r.Below(4);
@@ -154,7 +133,7 @@ uint64_t RandomDouble(Rng& r, bool singleish = false) {
     case 7: {  // small integers (fctiw, compares)
         const int64_t i = static_cast<int64_t>(r.Below(2001)) - 1000;
         if (i == 0) return 0;
-        uint64_t a = static_cast<uint64_t>(i < 0 ? -i : i);
+        const uint64_t a = static_cast<uint64_t>(i < 0 ? -i : i);
         int p = 63;
         while (!(a & (1ull << p))) --p;
         const uint64_t mant = (a - (1ull << p)) << (52 - p);
@@ -162,7 +141,7 @@ uint64_t RandomDouble(Rng& r, bool singleish = false) {
     }
     case 8: {  // x.5 values (fctiw ties)
         const uint32_t n = r.Below(64);
-        uint64_t a2 = 2ull * n + 1;  // (2n + 1) / 2
+        const uint64_t a2 = 2ull * n + 1;  // (2n + 1) / 2
         int p = 63;
         while (!(a2 & (1ull << p))) --p;
         const uint64_t mant = (a2 - (1ull << p)) << (52 - p);
@@ -193,8 +172,8 @@ uint32_t RandomInt(Rng& r) {
 }
 
 uint32_t RandomGqr(Rng& r) {
-    static const uint32_t types[] = {0, 4, 5, 6, 7};
-    const uint32_t st = types[r.Below(5)], ld = types[r.Below(5)];
+    static constexpr uint32_t kTypes[] = {0, 4, 5, 6, 7};
+    const uint32_t st = r.Pick(kTypes), ld = r.Pick(kTypes);
     const uint32_t sts = r.Chance(30) ? 0 : r.Below(64), lds = r.Chance(30) ? 0 : r.Below(64);
     return st | (sts << 8) | (ld << 16) | (lds << 24);
 }
@@ -206,162 +185,67 @@ uint32_t RandomFpscr(Rng& r) {
         // Sticky exception bits (FX, OX, UX, ZX, XX, VX*), FR / FI / FPRF.
         f |= r.U32() & 0x9FF80700u;
         f |= r.U32() & 0x0007F000u;
-        const bool vx = (f & 0x01F80700u) != 0;
-        if (vx) f |= 1u << 29;
+        if ((f & 0x01F80700u) != 0) f |= 1u << 29;
     }
     return f;
 }
 
-// ---- Instruction encoding -------------------------------------------------------------------------
+// ---- Instruction tables & encoders ----------------------------------------------------------------
 
-struct Insn {
-    uint32_t w;
-    std::string t;
+constexpr Opcode kXoOps[] = {
+    Opcode::Add,    Opcode::Addc,   Opcode::Adde,  Opcode::Addme,  Opcode::Addze, Opcode::Subf,
+    Opcode::Subfc,  Opcode::Subfe,  Opcode::Subfme, Opcode::Subfze, Opcode::Neg,  Opcode::Mullw,
+    Opcode::Mulhw,  Opcode::Mulhwu, Opcode::Divw,  Opcode::Divwu,
 };
-
-std::string Fmt(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-std::string Fmt(const char* fmt, ...) {
-    char buf[160];
-    va_list ap;
-    va_start(ap, fmt);
-    std::vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    return buf;
-}
-
-std::string Suffix(const char* m, bool oe, bool rc) {
-    std::string s = m;
-    if (oe) s += "o";
-    if (rc) s += ".";
-    return s;
-}
-
-uint32_t EncD(uint32_t op, uint32_t d, uint32_t a, uint32_t imm) {
-    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | (imm & 0xFFFF);
-}
-uint32_t EncX(uint32_t op, uint32_t d, uint32_t a, uint32_t b, uint32_t xo, bool rc) {
-    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | ((xo & 0x3FF) << 1) | (rc ? 1u : 0u);
-}
-uint32_t EncXO(uint32_t d, uint32_t a, uint32_t b, uint32_t xo, bool oe, bool rc) {
-    return (31u << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | (oe ? 1u << 10 : 0u) |
-           ((xo & 0x1FF) << 1) | (rc ? 1u : 0u);
-}
-uint32_t EncA(uint32_t op, uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t xo, bool rc) {
-    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | ((c & 31) << 6) | ((xo & 31) << 1) |
-           (rc ? 1u : 0u);
-}
-uint32_t SprField(uint32_t spr) { return ((spr & 31) << 5) | ((spr >> 5) & 31); }
-
-// Integer XO ops.
-struct XoOp {
-    const char* m;
-    uint32_t xo;
-    bool hasB;
-    bool hasOe;
+constexpr Opcode kLogOps[] = {
+    Opcode::And,  Opcode::Andc, Opcode::Or,    Opcode::Orc,   Opcode::Xor,    Opcode::Nand,
+    Opcode::Nor,  Opcode::Eqv,  Opcode::Extsb, Opcode::Extsh, Opcode::Cntlzw,
 };
-const std::vector<XoOp> kXoOps = {
-    {"add", 266, true, true},    {"addc", 10, true, true},    {"adde", 138, true, true},  {"addme", 234, false, true},
-    {"addze", 202, false, true}, {"subf", 40, true, true},    {"subfc", 8, true, true},   {"subfe", 136, true, true},
-    {"subfme", 232, false, true}, {"subfze", 200, false, true}, {"neg", 104, false, true}, {"mullw", 235, true, true},
-    {"mulhw", 75, true, false},  {"mulhwu", 11, true, false}, {"divw", 491, true, true},  {"divwu", 459, true, true},
+constexpr Opcode kDoubleOps[] = {
+    Opcode::Fadd, Opcode::Fsub, Opcode::Fmul, Opcode::Fdiv, Opcode::Fmadd, Opcode::Fmsub, Opcode::Fnmadd, Opcode::Fnmsub,
 };
-struct LogOp {
-    const char* m;
-    uint32_t xo;
-    bool hasB;
+constexpr Opcode kSingleOps[] = {
+    Opcode::Fadds, Opcode::Fsubs, Opcode::Fmuls, Opcode::Fdivs, Opcode::Fmadds, Opcode::Fmsubs, Opcode::Fnmadds,
+    Opcode::Fnmsubs,
 };
-const std::vector<LogOp> kLogOps = {
-    {"and", 28, true},    {"andc", 60, true},    {"or", 444, true},     {"orc", 412, true},
-    {"xor", 316, true},   {"nand", 476, true},   {"nor", 124, true},    {"eqv", 284, true},
-    {"extsb", 954, false}, {"extsh", 922, false}, {"cntlzw", 26, false},
+constexpr Opcode kPairedOps[] = {
+    Opcode::PsAdd,    Opcode::PsSub,    Opcode::PsMul,    Opcode::PsDiv,    Opcode::PsMadd,
+    Opcode::PsMsub,   Opcode::PsNmadd,  Opcode::PsNmsub,  Opcode::PsSum0,   Opcode::PsSum1,
+    Opcode::PsMuls0,  Opcode::PsMuls1,  Opcode::PsMadds0, Opcode::PsMadds1,
 };
+constexpr Opcode kEstimateOps[] = {Opcode::Fres, Opcode::Frsqrte, Opcode::PsRes, Opcode::PsRsqrte};
+constexpr Opcode kUnaryOps[] = {
+    Opcode::Fneg,  Opcode::Fabs,   Opcode::Fnabs, Opcode::Fmr,   Opcode::Frsp, Opcode::Fctiw,
+    Opcode::Fctiwz, Opcode::PsNeg, Opcode::PsAbs, Opcode::PsNabs, Opcode::PsMr,
+};
+constexpr Opcode kMergeOps[] = {Opcode::PsMerge00, Opcode::PsMerge01, Opcode::PsMerge10, Opcode::PsMerge11};
 
-Insn Xo(const XoOp& op, int d, int a, int b, bool oe, bool rc) {
-    oe = oe && op.hasOe;
-    if (op.hasB) return {EncXO(d, a, b, op.xo, oe, rc), Fmt("%s r%d,r%d,r%d", Suffix(op.m, oe, rc).c_str(), d, a, b)};
-    return {EncXO(d, a, 0, op.xo, oe, rc), Fmt("%s r%d,r%d", Suffix(op.m, oe, rc).c_str(), d, a)};
+uint32_t XoEnc(Opcode op, uint32_t d, uint32_t a, uint32_t b, bool oe, bool rc) {
+    return ppc::XForm(op, d, a, Has(op, isa::kOpInB) ? b : 0u, rc, oe);
 }
-Insn Log(const LogOp& op, int a, int s, int b, bool rc) {
-    if (op.hasB) return {EncX(31, s, a, b, op.xo, rc), Fmt("%s r%d,r%d,r%d", Suffix(op.m, false, rc).c_str(), a, s, b)};
-    return {EncX(31, s, a, 0, op.xo, rc), Fmt("%s r%d,r%d", Suffix(op.m, false, rc).c_str(), a, s)};
+uint32_t LogEnc(Opcode op, uint32_t dstA, uint32_t srcS, uint32_t srcB, bool rc) {
+    return ppc::XForm(op, srcS, dstA, Has(op, isa::kOpInB) ? srcB : 0u, rc);
 }
-Insn Addi(int d, int a, int16_t imm) { return {EncD(14, d, a, static_cast<uint16_t>(imm)), Fmt("addi r%d,r%d,%d", d, a, imm)}; }
-Insn Li(int d, int16_t imm) { return {EncD(14, d, 0, static_cast<uint16_t>(imm)), Fmt("li r%d,%d", d, imm)}; }
-
-Insn BranchRel(int32_t off, bool lk) {
-    return {(18u << 26) | (static_cast<uint32_t>(off) & 0x03FFFFFC) | (lk ? 1u : 0u), Fmt("b%s %+d", lk ? "l" : "", off)};
-}
-Insn Bc(uint32_t bo, uint32_t bi, int32_t off, bool lk) {
-    return {(16u << 26) | ((bo & 31) << 21) | ((bi & 31) << 16) | (static_cast<uint32_t>(off) & 0xFFFC) | (lk ? 1u : 0u),
-            Fmt("bc%s %u,%u,%+d", lk ? "l" : "", bo, bi, off)};
-}
-Insn Bclr(uint32_t bo, uint32_t bi, bool lk) {
-    return {EncX(19, bo, bi, 0, 16, lk), Fmt("bclr%s %u,%u", lk ? "l" : "", bo, bi)};
-}
-Insn Bcctr(uint32_t bo, uint32_t bi, bool lk) {
-    return {EncX(19, bo, bi, 0, 528, lk), Fmt("bcctr%s %u,%u", lk ? "l" : "", bo, bi)};
-}
-Insn Mtspr(uint32_t spr, int s, const char* name) {
-    return {(31u << 26) | ((s & 31) << 21) | (SprField(spr) << 11) | (467u << 1), Fmt("mtspr %s,r%d", name, s)};
-}
-Insn Mfspr(int d, uint32_t spr, const char* name) {
-    return {(31u << 26) | ((d & 31) << 21) | (SprField(spr) << 11) | (339u << 1), Fmt("mfspr r%d,%s", d, name)};
+uint32_t FpEnc(Opcode op, uint32_t d, uint32_t a, uint32_t b, uint32_t c, bool rc) {
+    return ppc::AForm(op, d, Has(op, isa::kOpInFA) ? a : 0u, Has(op, isa::kOpInFB) ? b : 0u,
+                      Has(op, isa::kOpInFC) ? c : 0u, rc);
 }
 
-// FP A-form ops (op 63 double, op 59 single, op 4 paired).
-struct FOp {
-    const char* m;
-    uint32_t op;
-    uint32_t xo;
-    int kind;  // 0: d,a,b   1: d,a,c   2: d,a,c,b   3: d,b   4: d,a,c,b (fsel / ps_sel)
-};
-const std::vector<FOp> kDoubleOps = {
-    {"fadd", 63, 21, 0},   {"fsub", 63, 20, 0},   {"fmul", 63, 25, 1},    {"fdiv", 63, 18, 0},
-    {"fmadd", 63, 29, 2},  {"fmsub", 63, 28, 2},  {"fnmadd", 63, 31, 2},  {"fnmsub", 63, 30, 2},
-};
-const std::vector<FOp> kSingleOps = {
-    {"fadds", 59, 21, 0},  {"fsubs", 59, 20, 0},  {"fmuls", 59, 25, 1},   {"fdivs", 59, 18, 0},
-    {"fmadds", 59, 29, 2}, {"fmsubs", 59, 28, 2}, {"fnmadds", 59, 31, 2}, {"fnmsubs", 59, 30, 2},
-};
-const std::vector<FOp> kPairedOps = {
-    {"ps_add", 4, 21, 0},    {"ps_sub", 4, 20, 0},    {"ps_mul", 4, 25, 1},    {"ps_div", 4, 18, 0},
-    {"ps_madd", 4, 29, 2},   {"ps_msub", 4, 28, 2},   {"ps_nmadd", 4, 31, 2},  {"ps_nmsub", 4, 30, 2},
-    {"ps_sum0", 4, 10, 2},   {"ps_sum1", 4, 11, 2},   {"ps_muls0", 4, 12, 1},  {"ps_muls1", 4, 13, 1},
-    {"ps_madds0", 4, 14, 2}, {"ps_madds1", 4, 15, 2},
-};
-const std::vector<FOp> kEstimateOps = {
-    {"fres", 59, 24, 3}, {"frsqrte", 63, 26, 3}, {"ps_res", 4, 24, 3}, {"ps_rsqrte", 4, 26, 3},
-};
-// X-form unary FP ops (op, xo): d,b.
-struct FUn {
-    const char* m;
-    uint32_t op;
-    uint32_t xo;
-};
-const std::vector<FUn> kUnaryOps = {
-    {"fneg", 63, 40},   {"fabs", 63, 264},  {"fnabs", 63, 136},   {"fmr", 63, 72},     {"frsp", 63, 12},
-    {"fctiw", 63, 14},  {"fctiwz", 63, 15}, {"ps_neg", 4, 40},    {"ps_abs", 4, 264},  {"ps_nabs", 4, 136},
-    {"ps_mr", 4, 72},
-};
-const std::vector<FUn> kMergeOps = {
-    {"ps_merge00", 4, 528}, {"ps_merge01", 4, 560}, {"ps_merge10", 4, 592}, {"ps_merge11", 4, 624},
-};
-
-Insn FA(const FOp& op, int d, int a, int b, int c, bool rc) {
-    const std::string m = Suffix(op.m, false, rc);
-    switch (op.kind) {
-    case 0: return {EncA(op.op, d, a, b, 0, op.xo, rc), Fmt("%s f%d,f%d,f%d", m.c_str(), d, a, b)};
-    case 1: return {EncA(op.op, d, a, 0, c, op.xo, rc), Fmt("%s f%d,f%d,f%d", m.c_str(), d, a, c)};
-    case 2:
-    case 4: return {EncA(op.op, d, a, b, c, op.xo, rc), Fmt("%s f%d,f%d,f%d,f%d", m.c_str(), d, a, c, b)};
-    default: return {EncA(op.op, d, 0, b, 0, op.xo, rc), Fmt("%s f%d,f%d", m.c_str(), d, b)};
-    }
-}
-Insn FUnary(const FUn& op, int d, int b, bool rc) {
-    return {EncX(op.op, d, 0, b, op.xo, rc), Fmt("%s f%d,f%d", Suffix(op.m, false, rc).c_str(), d, b)};
-}
-Insn FMerge(const FUn& op, int d, int a, int b, bool rc) {
-    return {EncX(op.op, d, a, b, op.xo, rc), Fmt("%s f%d,f%d,f%d", Suffix(op.m, false, rc).c_str(), d, a, b)};
+// Golden-ratio-ish stride coprime to `total` so any prefix of `(offset + step * stride) % total` spreads evenly.
+size_t CoprimeStride(size_t total) {
+    if (total <= 1) return 1;
+    size_t s = (total * 618u) / 1000u;
+    if (s == 0) s = 1;
+    auto gcd = [](size_t a, size_t b) {
+        while (b) {
+            const size_t t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    };
+    while (gcd(s, total) != 1) ++s;
+    return s % total;
 }
 
 // ---- Case assembly --------------------------------------------------------------------------------
@@ -394,29 +278,31 @@ struct Builder {
         return c;
     }
 
-    void Finish(Case& c, const std::vector<Insn>& code) {
+    void Finish(Case& c, std::vector<uint32_t> code) {
         std::string name = FamilyName(fam);
         name += ":";
+        char buf[96];
         for (size_t i = 0; i < code.size(); ++i) {
             name += i ? " ; " : " ";
-            name += code[i].t;
+            isa::Disassemble(code[i], c.start + 4u * static_cast<uint32_t>(i), buf, sizeof buf);
+            name += buf;
         }
         c.name = std::move(name);
-        c.code.clear();
-        for (const Insn& i : code) c.code.push_back(i.w);
+        c.code = std::move(code);
         out.push_back(std::move(c));
     }
 };
 
-int Gpr(Rng& r) {  // r0 and r3..r10 (r0 reads as 0 in addi / loads)
-    const int k = r.Below(9);
-    return k == 0 ? 0 : k + 2;
+uint32_t Gpr(Rng& r) {  // r0 and r3..r10 (r0 reads as 0 in addi / loads)
+    const uint32_t k = r.Below(9);
+    return k == 0 ? 0u : k + 2u;
 }
-int GprD(Rng& r) { return r.Range(3, 10); }
-int Fpr(Rng& r) { return r.Range(0, 7); }
+uint32_t GprD(Rng& r) { return 3u + r.Below(8); }
+uint32_t Fpr(Rng& r) { return r.Below(8); }
+
 // Four FPR numbers and a record bit, drawn in a fixed order (argument evaluation order is unspecified).
 struct F4 {
-    int d, a, b, c;
+    uint32_t d, a, b, c;
     bool rc;
     explicit F4(Rng& r) {
         d = Fpr(r);
@@ -427,100 +313,71 @@ struct F4 {
     }
 };
 
-uint32_t InsnCount(Rng& r) { return r.Chance(50) ? 1 : 2 + r.Below(5); }
+uint32_t InsnCount(Rng& r) { return r.Chance(50) ? 1u : 2u + r.Below(5); }
 
 // ---- Families ------------------------------------------------------------------------------------
 
-Insn RandomIntArith(Rng& r) {
+uint32_t RandomIntArith(Rng& r) {
     const uint32_t k = r.Below(10);
     if (k < 5) {
-        const XoOp& op = r.Pick(kXoOps);
-        const int d = GprD(r), a = Gpr(r), b = Gpr(r);
+        const Opcode op = r.Pick(kXoOps);
+        const uint32_t d = GprD(r), a = Gpr(r), b = Gpr(r);
         const bool oe = r.Chance(40), rc = r.Chance(40);
-        return Xo(op, d, a, b, oe, rc);
+        return XoEnc(op, d, a, b, oe, rc);
     }
     if (k < 7) {
-        const LogOp& op = r.Pick(kLogOps);
-        const int d = GprD(r), a = Gpr(r), b = Gpr(r);
-        const bool rc = r.Chance(40);
-        return Log(op, d, a, b, rc);
+        const Opcode op = r.Pick(kLogOps);
+        const uint32_t d = GprD(r), a = Gpr(r), b = Gpr(r);
+        return LogEnc(op, d, a, b, r.Chance(40));
     }
-    const int d = GprD(r), a = Gpr(r);
+    const uint32_t d = GprD(r), a = Gpr(r);
     const uint16_t imm = static_cast<uint16_t>(r.Chance(50) ? RandomInt(r) : r.U32());
-    switch (r.Below(12)) {
-    case 0: return {EncD(14, d, a, imm), Fmt("addi r%d,r%d,%d", d, a, static_cast<int16_t>(imm))};
-    case 1: return {EncD(15, d, a, imm), Fmt("addis r%d,r%d,%d", d, a, static_cast<int16_t>(imm))};
-    case 2: return {EncD(12, d, a, imm), Fmt("addic r%d,r%d,%d", d, a, static_cast<int16_t>(imm))};
-    case 3: return {EncD(13, d, a, imm), Fmt("addic. r%d,r%d,%d", d, a, static_cast<int16_t>(imm))};
-    case 4: return {EncD(8, d, a, imm), Fmt("subfic r%d,r%d,%d", d, a, static_cast<int16_t>(imm))};
-    case 5: return {EncD(7, d, a, imm), Fmt("mulli r%d,r%d,%d", d, a, static_cast<int16_t>(imm))};
-    case 6: return {EncD(28, a, d, imm), Fmt("andi. r%d,r%d,0x%x", d, a, imm)};
-    case 7: return {EncD(29, a, d, imm), Fmt("andis. r%d,r%d,0x%x", d, a, imm)};
-    case 8: return {EncD(24, a, d, imm), Fmt("ori r%d,r%d,0x%x", d, a, imm)};
-    case 9: return {EncD(25, a, d, imm), Fmt("oris r%d,r%d,0x%x", d, a, imm)};
-    case 10: return {EncD(26, a, d, imm), Fmt("xori r%d,r%d,0x%x", d, a, imm)};
-    default: return {EncD(27, a, d, imm), Fmt("xoris r%d,r%d,0x%x", d, a, imm)};
-    }
+    static constexpr Opcode kArithImm[] = {Opcode::Addi, Opcode::Addis, Opcode::Addic, Opcode::AddicRc, Opcode::Subfic,
+                                           Opcode::Mulli};
+    static constexpr Opcode kLogImm[] = {Opcode::AndiRc, Opcode::AndisRc, Opcode::Ori,
+                                         Opcode::Oris,   Opcode::Xori,    Opcode::Xoris};
+    const uint32_t which = r.Below(12);
+    if (which < 6) return ppc::DForm(kArithImm[which], d, a, static_cast<int16_t>(imm));
+    return ppc::DForm(kLogImm[which - 6], a, d, static_cast<int32_t>(imm));
 }
 
-Insn RandomRotate(Rng& r) {
-    const int a = GprD(r), s = Gpr(r), b = Gpr(r);
+uint32_t RandomRotate(Rng& r) {
+    const uint32_t a = GprD(r), s = Gpr(r), b = Gpr(r);
     const bool rc = r.Chance(40);
     const uint32_t sh = r.Below(32), mb = r.Below(32), me = r.Below(32);
     switch (r.Below(7)) {
-    case 0:
-        return {(21u << 26) | (s << 21) | (a << 16) | (sh << 11) | (mb << 6) | (me << 1) | rc,
-                Fmt("%s r%d,r%d,%u,%u,%u", rc ? "rlwinm." : "rlwinm", a, s, sh, mb, me)};
-    case 1:
-        return {(23u << 26) | (s << 21) | (a << 16) | (b << 11) | (mb << 6) | (me << 1) | rc,
-                Fmt("%s r%d,r%d,r%d,%u,%u", rc ? "rlwnm." : "rlwnm", a, s, b, mb, me)};
-    case 2:
-        return {(20u << 26) | (s << 21) | (a << 16) | (sh << 11) | (mb << 6) | (me << 1) | rc,
-                Fmt("%s r%d,r%d,%u,%u,%u", rc ? "rlwimi." : "rlwimi", a, s, sh, mb, me)};
-    case 3: return {EncX(31, s, a, b, 24, rc), Fmt("%s r%d,r%d,r%d", rc ? "slw." : "slw", a, s, b)};
-    case 4: return {EncX(31, s, a, b, 536, rc), Fmt("%s r%d,r%d,r%d", rc ? "srw." : "srw", a, s, b)};
-    case 5: return {EncX(31, s, a, b, 792, rc), Fmt("%s r%d,r%d,r%d", rc ? "sraw." : "sraw", a, s, b)};
-    default: return {EncX(31, s, a, sh, 824, rc), Fmt("%s r%d,r%d,%u", rc ? "srawi." : "srawi", a, s, sh)};
+    case 0: return ppc::MForm(Opcode::Rlwinm, a, s, sh, mb, me, rc);
+    case 1: return ppc::MForm(Opcode::Rlwnm, a, s, b, mb, me, rc);
+    case 2: return ppc::MForm(Opcode::Rlwimi, a, s, sh, mb, me, rc);
+    case 3: return ppc::XForm(Opcode::Slw, s, a, b, rc);
+    case 4: return ppc::XForm(Opcode::Srw, s, a, b, rc);
+    case 5: return ppc::XForm(Opcode::Sraw, s, a, b, rc);
+    default: return ppc::XForm(Opcode::Srawi, s, a, sh, rc);
     }
 }
 
-Insn RandomCompareCr(Rng& r) {
+uint32_t RandomCompareCr(Rng& r) {
     const uint32_t crf = r.Below(8);
-    const int a = Gpr(r), b = Gpr(r), d = GprD(r);
+    const uint32_t a = Gpr(r), b = Gpr(r), d = GprD(r);
     switch (r.Below(12)) {
-    case 0: return {(31u << 26) | (crf << 23) | (a << 16) | (b << 11), Fmt("cmpw cr%u,r%d,r%d", crf, a, b)};
-    case 1: return {(31u << 26) | (crf << 23) | (a << 16) | (b << 11) | (32u << 1), Fmt("cmplw cr%u,r%d,r%d", crf, a, b)};
-    case 2: {
-        const uint16_t imm = static_cast<uint16_t>(RandomInt(r));
-        return {(11u << 26) | (crf << 23) | (a << 16) | imm, Fmt("cmpwi cr%u,r%d,%d", crf, a, static_cast<int16_t>(imm))};
-    }
-    case 3: {
-        const uint16_t imm = static_cast<uint16_t>(RandomInt(r));
-        return {(10u << 26) | (crf << 23) | (a << 16) | imm, Fmt("cmplwi cr%u,r%d,%u", crf, a, imm)};
-    }
+    case 0: return ppc::Cmp(Opcode::Cmp, crf, a, b);
+    case 1: return ppc::Cmp(Opcode::Cmpl, crf, a, b);
+    case 2: return ppc::Cmpi(crf, a, static_cast<int16_t>(RandomInt(r)));
+    case 3: return ppc::Cmpli(crf, a, static_cast<uint16_t>(RandomInt(r)));
     case 4:
     case 5: {
-        static const struct {
-            const char* m;
-            uint32_t xo;
-        } ops[] = {{"crand", 257}, {"crandc", 129}, {"creqv", 289}, {"crnand", 225},
-                   {"crnor", 33},  {"cror", 449},   {"crorc", 417}, {"crxor", 193}};
-        const auto& op = ops[r.Below(8)];
+        static constexpr Opcode kCrOps[] = {Opcode::Crand, Opcode::Crandc, Opcode::Creqv, Opcode::Crnand,
+                                            Opcode::Crnor, Opcode::Cror,   Opcode::Crorc, Opcode::Crxor};
+        const Opcode op = r.Pick(kCrOps);
         const uint32_t bd = r.Below(32), ba = r.Below(32), bb = r.Below(32);
-        return {EncX(19, bd, ba, bb, op.xo, false), Fmt("%s %u,%u,%u", op.m, bd, ba, bb)};
+        return ppc::CrOp(op, bd, ba, bb);
     }
-    case 6: {
-        const uint32_t s = r.Below(8);
-        return {(19u << 26) | (crf << 23) | (s << 18), Fmt("mcrf cr%u,cr%u", crf, s)};
-    }
-    case 7: return {(31u << 26) | (crf << 23) | (512u << 1), Fmt("mcrxr cr%u", crf)};
-    case 8: return {(31u << 26) | (d << 21) | (19u << 1), Fmt("mfcr r%d", d)};
-    case 9: {
-        const uint32_t crm = r.Below(256);
-        return {(31u << 26) | (b << 21) | (crm << 12) | (144u << 1), Fmt("mtcrf 0x%02x,r%d", crm, b)};
-    }
-    case 10: return Mtspr(1, b, "xer");
-    default: return Mfspr(d, 1, "xer");
+    case 6: return ppc::E(Opcode::Mcrf) | (crf << 23) | (r.Below(8) << 18);
+    case 7: return ppc::E(Opcode::Mcrxr) | (crf << 23);
+    case 8: return ppc::Mfcr(d);
+    case 9: return ppc::Mtcrf(r.Below(256), b);
+    case 10: return ppc::Mtspr(1, b);
+    default: return ppc::Mfspr(d, 1);
     }
 }
 
@@ -528,37 +385,38 @@ Insn RandomCompareCr(Rng& r) {
 void GenBranchCase(Builder& B) {
     Rng& r = B.r;
     Case c = B.New();
-    std::vector<Insn> code;
-    const uint32_t bo = r.Chance(80) ? r.Pick(std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-                                                                    16, 17, 18, 19, 20, 24, 25, 26, 27, 28})
-                                     : r.Below(32);
+    std::vector<uint32_t> code;
+    static constexpr uint32_t kArchBo[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12,
+                                           13, 14, 15, 16, 17, 18, 19, 20, 24, 25, 26, 27, 28};
+    const uint32_t bo = r.Chance(80) ? r.Pick(kArchBo) : r.Below(32);
     const uint32_t bi = r.Below(32);
     const bool lk = r.Chance(30);
     switch (r.Below(7)) {
     case 0: {  // conditional skip forward
         if (r.Chance(50)) code.push_back(RandomCompareCr(r));
-        code.push_back(Bc(bo, bi, 8, lk));
-        code.push_back(Addi(3, 3, 1));
-        code.push_back(Addi(4, 4, 1));
+        code.push_back(ppc::Bc(bo, bi, 8, lk));
+        code.push_back(ppc::DForm(Opcode::Addi, 3, 3, 1));
+        code.push_back(ppc::DForm(Opcode::Addi, 4, 4, 1));
         if (r.Chance(30)) c.init.ctr = r.Below(3);  // CTR near zero
         break;
     }
     case 1: {  // loop with a decrementing bc (CTR small so it ends)
-        const uint32_t dbo = r.Pick(std::vector<uint32_t>{16, 17, 0, 8, 24, 25});
+        static constexpr uint32_t kDecBo[] = {16, 17, 0, 8, 24, 25};
+        const uint32_t dbo = r.Pick(kDecBo);
         c.init.ctr = 1 + r.Below(6);
-        code.push_back(Li(3, 0));
-        code.push_back(Addi(3, 3, 1));
-        code.push_back(Bc(dbo, bi, -4, false));
-        code.push_back(Addi(4, 3, 0));
+        code.push_back(ppc::Li(3, 0));
+        code.push_back(ppc::DForm(Opcode::Addi, 3, 3, 1));
+        code.push_back(ppc::Bc(dbo, bi, -4, false));
+        code.push_back(ppc::DForm(Opcode::Addi, 4, 3, 0));
         break;
     }
     case 2: {  // bclr to a target inside the window
         if (r.Chance(50)) code.push_back(RandomCompareCr(r));
         const uint32_t base = static_cast<uint32_t>(code.size());
-        code.push_back(Bclr(bo, bi, lk));
-        code.push_back(Addi(3, 3, 1));
-        code.push_back(Addi(4, 4, 1));
-        c.init.lr = c.start + 4 * (base + 2);
+        code.push_back(ppc::Bclr(bo, bi, lk));
+        code.push_back(ppc::DForm(Opcode::Addi, 3, 3, 1));
+        code.push_back(ppc::DForm(Opcode::Addi, 4, 4, 1));
+        c.init.lr = c.start + 4u * (base + 2u);
         if (r.Chance(30)) c.init.ctr = r.Below(3);
         break;
     }
@@ -566,49 +424,56 @@ void GenBranchCase(Builder& B) {
         const uint32_t cbo = bo | 4u;
         if (r.Chance(50)) code.push_back(RandomCompareCr(r));
         const uint32_t base = static_cast<uint32_t>(code.size());
-        code.push_back(Bcctr(cbo, bi, lk));
-        code.push_back(Addi(3, 3, 1));
-        code.push_back(Addi(4, 4, 1));
-        c.init.ctr = c.start + 4 * (base + 2);
+        code.push_back(ppc::Bcctr(cbo, bi, lk));
+        code.push_back(ppc::DForm(Opcode::Addi, 3, 3, 1));
+        code.push_back(ppc::DForm(Opcode::Addi, 4, 4, 1));
+        c.init.ctr = c.start + 4u * (base + 2u);
         break;
     }
     case 4: {  // bl / blr subroutine (BLR optimization)
-        code.push_back(BranchRel(12, true));  // 0: bl sub
-        code.push_back(Addi(3, 3, 1));        // 1
-        code.push_back(BranchRel(12, false)); // 2: b end
-        code.push_back(Addi(4, 4, 1));        // 3: sub
-        code.push_back(Bclr(20, 0, false));   // 4: blr
+        code = {
+            ppc::B(12, true),                   // 0: bl sub
+            ppc::DForm(Opcode::Addi, 3, 3, 1),  // 1
+            ppc::B(12, false),                  // 2: b end
+            ppc::DForm(Opcode::Addi, 4, 4, 1),  // 3: sub
+            ppc::kBlr,                          // 4: blr
+        };
         break;
     }
     case 5: {  // nested calls with mflr / mtlr
-        code.push_back(BranchRel(20, true));   // 0: bl sub1 (5)
-        code.push_back(Addi(3, 3, 1));         // 1
-        code.push_back(BranchRel(40, false));  // 2: b end (12)
-        code.push_back(Addi(5, 5, 1));         // 3: sub2
-        code.push_back(Bclr(20, 0, false));    // 4: blr
-        code.push_back(Mfspr(6, 8, "lr"));     // 5: sub1: mflr r6
-        code.push_back(BranchRel(-12, true));  // 6: bl sub2 (3)
-        code.push_back(Mtspr(8, 6, "lr"));     // 7: mtlr r6
-        code.push_back(Addi(4, 4, 1));         // 8
-        code.push_back(Bclr(20, 0, false));    // 9: blr
-        code.push_back(Addi(7, 7, 1));         // 10 (unreached)
-        code.push_back(Addi(7, 7, 2));         // 11 (unreached)
+        code = {
+            ppc::B(20, true),                   // 0: bl sub1 (5)
+            ppc::DForm(Opcode::Addi, 3, 3, 1),  // 1
+            ppc::B(40, false),                  // 2: b end (12)
+            ppc::DForm(Opcode::Addi, 5, 5, 1),  // 3: sub2
+            ppc::kBlr,                          // 4: blr
+            ppc::Mfspr(6, 8),                   // 5: sub1: mflr r6
+            ppc::B(-12, true),                  // 6: bl sub2 (3)
+            ppc::Mtspr(8, 6),                   // 7: mtlr r6
+            ppc::DForm(Opcode::Addi, 4, 4, 1),  // 8
+            ppc::kBlr,                          // 9: blr
+            ppc::DForm(Opcode::Addi, 7, 7, 1),  // 10 (unreached)
+            ppc::DForm(Opcode::Addi, 7, 7, 2),  // 11 (unreached)
+        };
         break;
     }
     default: {  // bdnz-family loop with compare inside
+        static constexpr uint32_t kLoopBo[] = {0, 2, 8, 10, 16, 18};
         c.init.ctr = 1 + r.Below(5);
-        code.push_back(Li(3, 0));
-        code.push_back(Addi(3, 3, 3));
-        code.push_back({(11u << 26) | (0u << 23) | (3u << 16) | 9u, "cmpwi cr0,r3,9"});
-        const uint32_t lbo = r.Pick(std::vector<uint32_t>{0, 2, 8, 10, 16, 18});
+        const uint32_t lbo = r.Pick(kLoopBo);
         const uint32_t lbi = r.Below(4);
-        code.push_back(Bc(lbo, lbi, -8, false));
-        code.push_back(Addi(4, 3, 0));
+        code = {
+            ppc::Li(3, 0),
+            ppc::DForm(Opcode::Addi, 3, 3, 3),
+            ppc::Cmpi(0, 3, 9),
+            ppc::Bc(lbo, lbi, -8, false),
+            ppc::DForm(Opcode::Addi, 4, 3, 0),
+        };
         break;
     }
     }
     c.maxInstructions = 2000;
-    B.Finish(c, code);
+    B.Finish(c, std::move(code));
 }
 
 // Memory families share a data window at kDataBase: r4 = base, r5 = small index.
@@ -622,28 +487,27 @@ void SetupDataWindow(Rng& r, Case& c, bool fpData, bool misalign) {
         if (fpData) {
             if ((i & 7) == 0 && r.Chance(50)) {
                 const uint64_t d = RandomDouble(r);
-                for (int k = 0; k < 8; ++k) m.bytes[i + k] = static_cast<uint8_t>(d >> (56 - 8 * k));
+                for (uint32_t k = 0; k < 8; ++k) m.bytes[i + k] = static_cast<uint8_t>(d >> (56 - 8 * k));
                 i += 4;
                 continue;
             }
             if (r.Chance(50)) v = r.Pick(kSpecialFloats);
             else if (r.Chance(50)) {
                 const uint64_t d = RandomDouble(r, true);  // a single, as float bits (exact)
-                const uint32_t exp = static_cast<uint32_t>((d >> 52) & 0x7FF);
+                const uint32_t exp = static_cast<uint32_t>((d >> 52) & 0x7FFu);
                 if (exp >= 1023 - 126 && exp <= 1023 + 127)
                     v = (static_cast<uint32_t>(d >> 63) << 31) | ((exp - 1023 + 127) << 23) |
-                        static_cast<uint32_t>((d >> 29) & 0x7FFFFF);
+                        static_cast<uint32_t>((d >> 29) & 0x7FFFFFu);
             }
         }
-        for (int k = 0; k < 4; ++k) m.bytes[i + k] = static_cast<uint8_t>(v >> (24 - 8 * k));
+        for (uint32_t k = 0; k < 4; ++k) m.bytes[i + k] = static_cast<uint8_t>(v >> (24 - 8 * k));
     }
     c.memInit.push_back(std::move(m));
     c.memRead.push_back({kDataBase, kWin});
-    const uint32_t mirror = r.Below(10);  // cached / uncached view of the same bytes
-    const uint32_t view = mirror == 0 ? 0xC0000000u : 0x80000000u;
-    const uint32_t off = r.Below(16) * 4;
-    const uint32_t mis = (misalign && r.Chance(20)) ? r.Below(4) : 0;
-    c.init.gpr[4] = (kDataBase & 0x3FFFFFFF) + view + 0x400 + off + mis;
+    const uint32_t view = r.Below(10) == 0 ? 0xC0000000u : 0x80000000u;  // cached / uncached view of the same bytes
+    const uint32_t off = r.Below(16) * 4u;
+    const uint32_t mis = (misalign && r.Chance(20)) ? r.Below(4) : 0u;
+    c.init.gpr[4] = (kDataBase & 0x3FFFFFFFu) + view + 0x400u + off + mis;
     c.init.gpr[5] = static_cast<uint32_t>(r.Range(-0x40, 0x40));
     if (!misalign && !r.Chance(5)) c.init.gpr[5] &= ~3u;
     c.init.xer = (c.init.xer & ~0x7Fu) | r.Below(25);  // lswx / stswx byte count: stay clear of r4 / r5
@@ -652,234 +516,151 @@ void SetupDataWindow(Rng& r, Case& c, bool fpData, bool misalign) {
 // `mis` is the misalignment of r4: string / multiple / FP accesses compensate it in most cases
 // (Dolphin's Interpreter raises an alignment exception for unaligned lmw / stmw / FP accesses,
 // Jit64 does not; a few unaligned ones stay in to catalogue that).
-Insn RandomLoadStore(Rng& r, uint32_t mis) {
-    static const struct {
-        const char* m;
-        uint32_t op;  // D-form opcode
-        bool store;
-        bool update;
-    } dforms[] = {{"lwz", 32, false, false},  {"lwzu", 33, false, true}, {"lbz", 34, false, false},
-                  {"lbzu", 35, false, true},  {"stw", 36, true, false},  {"stwu", 37, true, true},
-                  {"stb", 38, true, false},   {"stbu", 39, true, true},  {"lhz", 40, false, false},
-                  {"lhzu", 41, false, true},  {"lha", 42, false, false}, {"lhau", 43, false, true},
-                  {"sth", 44, true, false},   {"sthu", 45, true, true}};
-    static const struct {
-        const char* m;
-        uint32_t xo;
-        bool store;
-        bool update;
-    } xforms[] = {{"lwzx", 23, false, false},   {"lwzux", 55, false, true},  {"lbzx", 87, false, false},
-                  {"lbzux", 119, false, true},  {"stwx", 151, true, false},  {"stwux", 183, true, true},
-                  {"stbx", 215, true, false},   {"stbux", 247, true, true},  {"lhzx", 279, false, false},
-                  {"lhzux", 311, false, true},  {"lhax", 343, false, false}, {"lhaux", 375, false, true},
-                  {"sthx", 407, true, false},   {"sthux", 439, true, true},  {"lwbrx", 534, false, false},
-                  {"lhbrx", 790, false, false}, {"stwbrx", 662, true, false}, {"sthbrx", 918, true, false}};
-    const int d = r.Chance(80) ? r.Range(6, 12) : r.Pick(std::vector<int>{0, 3});
+uint32_t RandomLoadStore(Rng& r, uint32_t mis) {
+    static constexpr Opcode kDforms[] = {
+        Opcode::Lwz,  Opcode::Lwzu, Opcode::Lbz, Opcode::Lbzu, Opcode::Stw, Opcode::Stwu, Opcode::Stb,
+        Opcode::Stbu, Opcode::Lhz,  Opcode::Lhzu, Opcode::Lha, Opcode::Lhau, Opcode::Sth, Opcode::Sthu,
+    };
+    static constexpr Opcode kXforms[] = {
+        Opcode::Lwzx,  Opcode::Lwzux, Opcode::Lbzx,  Opcode::Lbzux, Opcode::Stwx,   Opcode::Stwux,
+        Opcode::Stbx,  Opcode::Stbux, Opcode::Lhzx,  Opcode::Lhzux, Opcode::Lhax,   Opcode::Lhaux,
+        Opcode::Sthx,  Opcode::Sthux, Opcode::Lwbrx, Opcode::Lhbrx, Opcode::Stwbrx, Opcode::Sthbrx,
+    };
+    const uint32_t d = r.Chance(80) ? 6u + r.Below(7) : (r.Below(2) ? 3u : 0u);
     const uint32_t k = r.Below(20);
     if (k < 8) {
-        const auto& f = dforms[r.Below(14)];
-        const int16_t off = static_cast<int16_t>(f.update ? r.Range(-0x40, 0x40) : r.Range(-0x100, 0x100));
-        const int a = (f.update || r.Chance(90)) ? 4 : 0;
-        if (a == 0) return Li(d, static_cast<int16_t>(r.Below(100)));  // (rA)=0 would address 0: skip
-        return {EncD(f.op, d, a, static_cast<uint16_t>(off)), Fmt("%s r%d,%d(r%d)", f.m, d, off, a)};
+        const Opcode op = r.Pick(kDforms);
+        const bool upd = Has(op, isa::kOpUpdate);
+        const int32_t off = upd ? r.Range(-0x40, 0x40) : r.Range(-0x100, 0x100);
+        if (!upd && !r.Chance(90)) return ppc::Li(d, static_cast<int32_t>(r.Below(100)));  // rA=0 would address 0: skip
+        return ppc::DForm(op, d, 4, off);
     }
-    if (k < 16) {
-        const auto& f = xforms[r.Below(18)];
-        return {EncX(31, d, 4, 5, f.xo, false), Fmt("%s r%d,r4,r5", f.m, d)};
-    }
+    if (k < 16) return ppc::XForm(r.Pick(kXforms), d, 4, 5);
     switch (r.Below(6)) {
-    case 0: {
-        const int rd = r.Range(20, 31);
-        int16_t off = static_cast<int16_t>(r.Range(-0x80, 0x80) & ~3);
-        if (!r.Chance(5)) off = static_cast<int16_t>(off - static_cast<int16_t>(mis));
-        return {EncD(46, rd, 4, static_cast<uint16_t>(off)), Fmt("lmw r%d,%d(r4)", rd, off)};
-    }
+    case 0:
     case 1: {
-        const int rs = r.Range(20, 31);
-        int16_t off = static_cast<int16_t>(r.Range(-0x80, 0x80) & ~3);
-        if (!r.Chance(5)) off = static_cast<int16_t>(off - static_cast<int16_t>(mis));
-        return {EncD(47, rs, 4, static_cast<uint16_t>(off)), Fmt("stmw r%d,%d(r4)", rs, off)};
+        const uint32_t reg = 20u + r.Below(12);
+        int32_t off = r.Range(-0x80, 0x80) & ~3;
+        if (!r.Chance(5)) off -= static_cast<int32_t>(mis);
+        return ppc::DForm(r.Below(2) ? Opcode::Lmw : Opcode::Stmw, reg, 4, off);
     }
     case 2: {
-        const int rd = r.Range(20, 24);
-        const uint32_t nb = r.Below(32);  // 0 = 32 bytes
-        return {EncX(31, rd, 4, nb, 597, false), Fmt("lswi r%d,r4,%u", rd, nb)};
+        const uint32_t rd = 20u + r.Below(5), nb = r.Below(32);
+        return ppc::XForm(Opcode::Lswi, rd, 4, nb);
     }
     case 3: {
-        const int rs = r.Range(20, 24);
-        const uint32_t nb = r.Below(32);
-        return {EncX(31, rs, 4, nb, 725, false), Fmt("stswi r%d,r4,%u", rs, nb)};
+        const uint32_t rs = 20u + r.Below(5), nb = r.Below(32);
+        return ppc::XForm(Opcode::Stswi, rs, 4, nb);
     }
     case 4: {
-        const int rd = r.Range(20, 24);
-        return r.Chance(50) ? Insn{EncX(31, rd, 4, 5, 533, false), Fmt("lswx r%d,r4,r5", rd)}
-                            : Insn{EncX(31, rd, 4, 5, 661, false), Fmt("stswx r%d,r4,r5", rd)};
+        const uint32_t reg = 20u + r.Below(5);
+        return ppc::XForm(r.Chance(50) ? Opcode::Lswx : Opcode::Stswx, reg, 4, 5);
     }
-    default: return {EncX(31, 0, 4, 5, 1014, false), "dcbz r4,r5"};
+    default: return ppc::XForm(Opcode::Dcbz, 0, 4, 5);
     }
 }
 
-Insn RandomFpLoadStore(Rng& r, uint32_t mis) {
-    static const struct {
-        const char* m;
-        uint32_t op;
-        bool update;
-    } dforms[] = {{"lfs", 48, false},  {"lfsu", 49, true},  {"lfd", 50, false},  {"lfdu", 51, true},
-                  {"stfs", 52, false}, {"stfsu", 53, true}, {"stfd", 54, false}, {"stfdu", 55, true}};
-    static const struct {
-        const char* m;
-        uint32_t xo;
-    } xforms[] = {{"lfsx", 535},  {"lfsux", 567},  {"lfdx", 599},  {"lfdux", 631}, {"stfsx", 663},
-                  {"stfsux", 695}, {"stfdx", 727}, {"stfdux", 759}, {"stfiwx", 983}};
-    const int f = Fpr(r);
+uint32_t RandomFpLoadStore(Rng& r, uint32_t mis) {
+    static constexpr Opcode kDforms[] = {Opcode::Lfs,  Opcode::Lfsu,  Opcode::Lfd,  Opcode::Lfdu,
+                                         Opcode::Stfs, Opcode::Stfsu, Opcode::Stfd, Opcode::Stfdu};
+    static constexpr Opcode kXforms[] = {Opcode::Lfsx,  Opcode::Lfsux,  Opcode::Lfdx,  Opcode::Lfdux, Opcode::Stfsx,
+                                         Opcode::Stfsux, Opcode::Stfdx, Opcode::Stfdux, Opcode::Stfiwx};
+    const uint32_t f = Fpr(r);
     if (r.Chance(60)) {
-        const auto& op = dforms[r.Below(8)];
-        int16_t off = static_cast<int16_t>(op.update ? r.Range(-0x40, 0x40) : r.Range(-0x100, 0x100));
-        if (!r.Chance(5)) off = static_cast<int16_t>((off & ~3) - static_cast<int16_t>(mis));
-        return {EncD(op.op, f, 4, static_cast<uint16_t>(off)), Fmt("%s f%d,%d(r4)", op.m, f, off)};
+        const Opcode op = r.Pick(kDforms);
+        int32_t off = Has(op, isa::kOpUpdate) ? r.Range(-0x40, 0x40) : r.Range(-0x100, 0x100);
+        if (!r.Chance(5)) off = (off & ~3) - static_cast<int32_t>(mis);
+        return ppc::DForm(op, f, 4, off);
     }
-    const auto& op = xforms[r.Below(9)];
-    return {EncX(31, f, 4, 5, op.xo, false), Fmt("%s f%d,r4,r5", op.m, f)};
+    return ppc::XForm(r.Pick(kXforms), f, 4, 5);
 }
 
-Insn RandomFpDouble(Rng& r) {
+uint32_t RandomFpDouble(Rng& r) {
     const bool rc = r.Chance(25);
-    if (r.Chance(75)) {
-        const FOp& op = r.Pick(kDoubleOps);
-        const F4 f(r);
-        return FA(op, f.d, f.a, f.b, f.c, rc);
-    }
-    const FUn& op = kUnaryOps[r.Below(4)];
+    const Opcode op = r.Chance(75) ? r.Pick(kDoubleOps) : kUnaryOps[r.Below(4)];
     const F4 f(r);
-    return FUnary(op, f.d, f.b, rc);
+    return FpEnc(op, f.d, f.a, f.b, f.c, rc);
 }
-Insn RandomFpSingle(Rng& r) {
+uint32_t RandomFpSingle(Rng& r) {
     const bool rc = r.Chance(25);
-    if (r.Chance(85)) {
-        const FOp& op = r.Pick(kSingleOps);
-        const F4 f(r);
-        return FA(op, f.d, f.a, f.b, f.c, rc);
-    }
+    const Opcode op = r.Chance(85) ? r.Pick(kSingleOps) : Opcode::Frsp;
     const F4 f(r);
-    return FUnary(kUnaryOps[4], f.d, f.b, rc);  // frsp
+    return FpEnc(op, f.d, f.a, f.b, f.c, rc);
 }
-Insn RandomPaired(Rng& r) {
+uint32_t RandomPaired(Rng& r) {
     const bool rc = r.Chance(15);
     const uint32_t k = r.Below(10);
-    if (k < 6) {
-        const FOp& op = r.Pick(kPairedOps);
-        const F4 f(r);
-        return FA(op, f.d, f.a, f.b, f.c, rc);
-    }
-    if (k < 8) {
-        const FUn& op = r.Pick(kMergeOps);
-        const F4 f(r);
-        return FMerge(op, f.d, f.a, f.b, rc);
-    }
-    if (k < 9) {
-        const FUn& op = kUnaryOps[7 + r.Below(4)];
-        const F4 f(r);
-        return FUnary(op, f.d, f.b, rc);
-    }
-    if (r.Chance(50)) {
-        const F4 f(r);
-        return FA({"ps_sel", 4, 23, 4}, f.d, f.a, f.b, f.c, rc);
-    }
-    const FOp& op = kEstimateOps[2 + r.Below(2)];
+    Opcode op;
+    if (k < 6) op = r.Pick(kPairedOps);
+    else if (k < 8) op = r.Pick(kMergeOps);
+    else if (k < 9) op = kUnaryOps[7 + r.Below(4)];
+    else if (r.Chance(50)) op = Opcode::PsSel;
+    else op = kEstimateOps[2 + r.Below(2)];
     const F4 f(r);
-    return FA(op, f.d, 0, f.b, 0, rc);
+    return FpEnc(op, f.d, f.a, f.b, f.c, rc);
 }
-Insn RandomEstimate(Rng& r) {
-    const FOp& op = r.Pick(kEstimateOps);
+uint32_t RandomEstimate(Rng& r) {
+    const Opcode op = r.Pick(kEstimateOps);
     const F4 f(r);
-    return FA(op, f.d, 0, f.b, 0, r.Chance(20));
+    return FpEnc(op, f.d, 0, f.b, 0, r.Chance(20));
 }
-Insn RandomConvert(Rng& r) {
+uint32_t RandomConvert(Rng& r) {
     const uint32_t k = r.Below(10);
     const F4 f(r);
-    const bool rc = r.Chance(20);
-    if (k < 4) return FUnary(kUnaryOps[5], f.d, f.b, rc);  // fctiw
-    if (k < 8) return FUnary(kUnaryOps[6], f.d, f.b, rc);  // fctiwz
-    return FUnary(kUnaryOps[4], f.d, f.b, rc);             // frsp
+    const Opcode op = k < 4 ? Opcode::Fctiw : k < 8 ? Opcode::Fctiwz : Opcode::Frsp;
+    return FpEnc(op, f.d, 0, f.b, 0, r.Chance(20));
 }
-Insn RandomCompareFp(Rng& r) {
+uint32_t RandomCompareFp(Rng& r) {
     const uint32_t crf = r.Below(8);
-    const int a = Fpr(r), b = Fpr(r);
-    switch (r.Below(8)) {
-    case 0: return {(63u << 26) | (crf << 23) | (a << 16) | (b << 11), Fmt("fcmpu cr%u,f%d,f%d", crf, a, b)};
-    case 1: return {(63u << 26) | (crf << 23) | (a << 16) | (b << 11) | (32u << 1), Fmt("fcmpo cr%u,f%d,f%d", crf, a, b)};
-    case 2: return {(4u << 26) | (crf << 23) | (a << 16) | (b << 11), Fmt("ps_cmpu0 cr%u,f%d,f%d", crf, a, b)};
-    case 3: return {(4u << 26) | (crf << 23) | (a << 16) | (b << 11) | (64u << 1), Fmt("ps_cmpu1 cr%u,f%d,f%d", crf, a, b)};
-    case 4: return {(4u << 26) | (crf << 23) | (a << 16) | (b << 11) | (32u << 1), Fmt("ps_cmpo0 cr%u,f%d,f%d", crf, a, b)};
-    case 5: return {(4u << 26) | (crf << 23) | (a << 16) | (b << 11) | (96u << 1), Fmt("ps_cmpo1 cr%u,f%d,f%d", crf, a, b)};
-    case 6: {
-        const F4 f(r);
-        return FA({"fsel", 63, 23, 4}, f.d, a, b, f.c, f.rc);
-    }
-    default: {
-        const F4 f(r);
-        return FA({"ps_sel", 4, 23, 4}, f.d, a, b, f.c, f.rc);
-    }
-    }
+    const uint32_t a = Fpr(r), b = Fpr(r);
+    static constexpr Opcode kCmps[] = {Opcode::Fcmpu,   Opcode::Fcmpo,   Opcode::PsCmpu0,
+                                       Opcode::PsCmpu1, Opcode::PsCmpo0, Opcode::PsCmpo1};
+    const uint32_t k = r.Below(8);
+    if (k < 6) return ppc::E(kCmps[k]) | (crf << 23) | (a << 16) | (b << 11);
+    const F4 f(r);
+    return FpEnc(k == 6 ? Opcode::Fsel : Opcode::PsSel, f.d, a, b, f.c, f.rc);
 }
-Insn RandomFpscrOp(Rng& r) {
+uint32_t RandomFpscrOp(Rng& r) {
     const bool rc = r.Chance(20);
     switch (r.Below(6)) {
-    case 0: {
-        const int d = Fpr(r);
-        return {EncX(63, d, 0, 0, 583, rc), Fmt("%s f%d", rc ? "mffs." : "mffs", d)};
-    }
+    case 0: return ppc::XForm(Opcode::Mffs, Fpr(r), 0, 0, rc);
     case 1: {
-        const uint32_t fm = r.Chance(30) ? 0xFF : r.Below(256);
-        const int b = Fpr(r);
-        return {(63u << 26) | (fm << 17) | (static_cast<uint32_t>(b) << 11) | (711u << 1) | rc,
-                Fmt("%s 0x%02x,f%d", rc ? "mtfsf." : "mtfsf", fm, b)};
+        const uint32_t fm = r.Chance(30) ? 0xFFu : r.Below(256);
+        return ppc::E(Opcode::Mtfsf) | (fm << 17) | (Fpr(r) << 11) | (rc ? 1u : 0u);
     }
     case 2: {
         const uint32_t crf = r.Below(8), imm = r.Below(16);
-        return {(63u << 26) | (crf << 23) | (imm << 12) | (134u << 1) | rc, Fmt("%s %u,%u", rc ? "mtfsfi." : "mtfsfi", crf, imm)};
+        return ppc::E(Opcode::Mtfsfi) | (crf << 23) | (imm << 12) | (rc ? 1u : 0u);
     }
-    case 3: {
-        const uint32_t bt = r.Below(32);
-        return {EncX(63, bt, 0, 0, 70, rc), Fmt("%s %u", rc ? "mtfsb0." : "mtfsb0", bt)};
-    }
-    case 4: {
-        const uint32_t bt = r.Below(32);
-        return {EncX(63, bt, 0, 0, 38, rc), Fmt("%s %u", rc ? "mtfsb1." : "mtfsb1", bt)};
-    }
+    case 3: return ppc::XForm(Opcode::Mtfsb0, r.Below(32), 0, 0, rc);
+    case 4: return ppc::XForm(Opcode::Mtfsb1, r.Below(32), 0, 0, rc);
     default: {
         const uint32_t d = r.Below(8), s = r.Below(8);
-        return {(63u << 26) | (d << 23) | (s << 18) | (64u << 1), Fmt("mcrfs cr%u,cr%u", d, s)};
+        return ppc::E(Opcode::Mcrfs) | (d << 23) | (s << 18);
     }
     }
 }
-Insn RandomQuant(Rng& r) {
-    const int f = Fpr(r);
-    const uint32_t w = r.Chance(30) ? 1 : 0, i = r.Below(8);
+uint32_t RandomQuant(Rng& r) {
+    const uint32_t f = Fpr(r);
+    const uint32_t w = r.Chance(30) ? 1u : 0u, i = r.Below(8);
     const uint32_t k = r.Below(8);
     if (k < 4) {
-        static const char* names[] = {"psq_l", "psq_lu", "psq_st", "psq_stu"};
-        static const uint32_t ops[] = {56, 57, 60, 61};
-        const int16_t off = static_cast<int16_t>(r.Range(-0x80, 0x80));
-        return {(ops[k] << 26) | (static_cast<uint32_t>(f) << 21) | (4u << 16) | (w << 15) | (i << 12) |
-                    (static_cast<uint32_t>(off) & 0xFFF),
-                Fmt("%s f%d,%d(r4),%u,qr%u", names[k], f, off, w, i)};
+        static constexpr Opcode kD[] = {Opcode::PsqL, Opcode::PsqLu, Opcode::PsqSt, Opcode::PsqStu};
+        return ppc::PsqD(kD[k], f, 4, r.Range(-0x80, 0x80), w, i);
     }
-    static const char* names[] = {"psq_lx", "psq_stx", "psq_lux", "psq_stux"};
-    static const uint32_t xos[] = {6, 7, 38, 39};
-    const uint32_t j = k - 4;
-    return {(4u << 26) | (static_cast<uint32_t>(f) << 21) | (4u << 16) | (5u << 11) | (w << 10) | (i << 7) | (xos[j] << 1),
-            Fmt("%s f%d,r4,r5,%u,qr%u", names[j], f, w, i)};
+    static constexpr Opcode kX[] = {Opcode::PsqLx, Opcode::PsqStx, Opcode::PsqLux, Opcode::PsqStux};
+    return ppc::PsqX(kX[k - 4], f, 4, 5, w, i);
 }
 
 // Values for quantized stores: within / outside every integer type's range, fractions, NaN, inf.
 uint64_t QuantValue(Rng& r) {
-    static const std::vector<int> ints = {0, 1, -1, 127, 128, -128, -129, 255, 256, 32767, 32768, -32768, -32769, 65535, 65536};
+    static constexpr int kInts[] = {0,   1,     -1,    127,    128,   -128,  -129, 255,
+                                    256, 32767, 32768, -32768, -32769, 65535, 65536};
     switch (r.Below(4)) {
     case 0: {
-        const int v = r.Pick(ints);
-        if (v == 0) return r.Chance(50) ? 0 : 0x8000000000000000ull;
-        uint64_t a = static_cast<uint64_t>(v < 0 ? -v : v);
+        const int v = r.Pick(kInts);
+        if (v == 0) return r.Chance(50) ? 0ull : 0x8000000000000000ull;
+        const uint64_t a = static_cast<uint64_t>(v < 0 ? -v : v);
         int p = 63;
         while (!(a & (1ull << p))) --p;
         uint64_t bits = (static_cast<uint64_t>(v < 0) << 63) | (static_cast<uint64_t>(p + 1023) << 52) |
@@ -896,103 +677,115 @@ uint64_t QuantValue(Rng& r) {
     }
 }
 
-void SingleInsnCases(Builder& B, uint32_t n, Insn (*gen)(Rng&), bool singleishFpr = false) {
+void SingleInsnCases(Builder& B, uint32_t n, uint32_t (*gen)(Rng&), bool singleishFpr = false) {
     for (uint32_t i = 0; i < n; ++i) {
         Case c = B.New();
         if (singleishFpr)
             for (auto& f : c.init.fpr) f[0] = RandomDouble(B.r, true);
-        std::vector<Insn> code;
+        std::vector<uint32_t> code;
         const uint32_t cnt = InsnCount(B.r);
+        code.reserve(cnt);
         for (uint32_t k = 0; k < cnt; ++k) code.push_back(gen(B.r));
-        B.Finish(c, code);
+        B.Finish(c, std::move(code));
     }
 }
 
-// Directed: integer XO / logical ops over pairs of special ints, with CA / SO random.
+// Directed: integer XO / logical ops over pairs of special ints, round-robin across all ops with a coprime
+// stride so every opcode runs and samples evenly across kSpecialInts within `cap` (or exhaustively when cap == 0).
 void GenIntSpecial(Builder& B, uint32_t cap) {
-    const auto& v = kSpecialInts;
-    for (const XoOp& op : kXoOps) {
-        for (size_t i = 0; i < v.size(); ++i) {
-            for (size_t j = 0; j < (op.hasB ? v.size() : 1); ++j) {
-                if (cap && B.out.size() >= cap) return;
-                Case c = B.New();
-                c.init.gpr[3] = v[i];
-                c.init.gpr[4] = v[j];
-                const bool oe = op.hasOe && B.r.Chance(50), rc = B.r.Chance(50);
-                B.Finish(c, {Xo(op, 5, 3, 4, oe, rc)});
-            }
+    constexpr size_t n = sizeof(kSpecialInts) / sizeof(kSpecialInts[0]);
+    struct Entry {
+        Opcode op;
+        bool isLog;
+        size_t total;
+    };
+    std::vector<Entry> ops;
+    for (Opcode op : kXoOps) ops.push_back({op, false, Has(op, isa::kOpInB) ? n * n : n});
+    for (Opcode op : kLogOps) ops.push_back({op, true, Has(op, isa::kOpInB) ? n * n : n});
+    const size_t stride2 = CoprimeStride(n * n), stride1 = CoprimeStride(n);
+
+    for (size_t step = 0;; ++step) {
+        bool any = false;
+        for (size_t opIdx = 0; opIdx < ops.size(); ++opIdx) {
+            const Entry& e = ops[opIdx];
+            if (step >= e.total) continue;
+            any = true;
+            if (cap && B.out.size() >= cap) return;
+            const size_t stride = e.total == n * n ? stride2 : stride1;
+            const size_t idx = (opIdx * 13u + step * stride) % e.total;
+            const size_t i = e.total == n * n ? idx / n : idx;
+            const size_t j = e.total == n * n ? idx % n : 0;
+            Case c = B.New();
+            c.init.gpr[3] = kSpecialInts[i];
+            c.init.gpr[4] = kSpecialInts[j];
+            const bool oe = !e.isLog && Has(e.op, isa::kOpOe) && B.r.Chance(50);
+            const bool rc = B.r.Chance(50);
+            const uint32_t w = e.isLog ? LogEnc(e.op, 5, 3, 4, rc) : XoEnc(e.op, 5, 3, 4, oe, rc);
+            B.Finish(c, {w});
         }
-    }
-    for (const LogOp& op : kLogOps) {
-        for (size_t i = 0; i < v.size(); ++i) {
-            for (size_t j = 0; j < (op.hasB ? v.size() : 1); ++j) {
-                if (cap && B.out.size() >= cap) return;
-                Case c = B.New();
-                c.init.gpr[3] = v[i];
-                c.init.gpr[4] = v[j];
-                B.Finish(c, {Log(op, 5, 3, 4, B.r.Chance(50))});
-            }
-        }
+        if (!any) return;
     }
 }
 
-// Directed: FP arithmetic over pairs of special values.
+// Directed: FP arithmetic over pairs of special values, round-robin across all double/single/paired/estimate/unary ops.
 void GenFpSpecial(Builder& B, uint32_t cap) {
-    const auto& v = kSpecialDoubles;
-    const size_t n = v.size();
+    constexpr size_t n = sizeof(kSpecialDoubles) / sizeof(kSpecialDoubles[0]);
     auto setPair = [&](Case& c, size_t i, size_t j, bool paired) {
-        c.init.fpr[1][0] = v[i];
-        c.init.fpr[2][0] = v[j];
-        c.init.fpr[3][0] = B.r.Pick(v);
+        c.init.fpr[1][0] = kSpecialDoubles[i];
+        c.init.fpr[2][0] = kSpecialDoubles[j];
+        c.init.fpr[3][0] = B.r.Pick(kSpecialDoubles);
         if (paired) {
-            c.init.fpr[1][1] = v[(i + 7) % n];
-            c.init.fpr[2][1] = v[(j + 11) % n];
-            c.init.fpr[3][1] = B.r.Pick(v);
+            c.init.fpr[1][1] = kSpecialDoubles[(i + 7) % n];
+            c.init.fpr[2][1] = kSpecialDoubles[(j + 11) % n];
+            c.init.fpr[3][1] = B.r.Pick(kSpecialDoubles);
         }
     };
-    std::vector<FOp> bin;
-    for (const auto* t : {&kDoubleOps, &kSingleOps, &kPairedOps})
-        for (const FOp& op : *t) bin.push_back(op);
-    for (const FOp& op : bin) {
-        const bool paired = op.op == 4;
-        for (size_t i = 0; i < n; ++i) {
-            for (size_t j = 0; j < n; ++j) {
-                if (cap && B.out.size() >= cap) return;
-                Case c = B.New();
-                setPair(c, i, j, paired);
-                // f1 = a, f2 = b or c (multiplicand), f3 = the addend of fused ops
-                Insn ins = op.kind == 1 ? FA(op, 5, 1, 0, 2, B.r.Chance(20)) : FA(op, 5, 1, op.kind == 0 ? 2 : 3, 2, B.r.Chance(20));
-                B.Finish(c, {ins});
-            }
-        }
-    }
-    std::vector<FOp> un = kEstimateOps;
-    for (const FOp& op : un) {
-        for (size_t i = 0; i < n; ++i) {
-            for (uint32_t rn = 0; rn < 4; ++rn) {
-                if (cap && B.out.size() >= cap) return;
-                Case c = B.New();
-                setPair(c, i, (i + 3) % n, op.op == 4);
+    struct Entry {
+        Opcode op;
+        bool unary;
+        size_t total;
+    };
+    std::vector<Entry> ops;
+    for (Opcode op : kDoubleOps) ops.push_back({op, false, n * n});
+    for (Opcode op : kSingleOps) ops.push_back({op, false, n * n});
+    for (Opcode op : kPairedOps) ops.push_back({op, false, n * n});
+    for (Opcode op : kEstimateOps) ops.push_back({op, true, n * 4});
+    for (Opcode op : kUnaryOps) ops.push_back({op, true, n * 4});
+    const size_t strideBin = CoprimeStride(n * n), strideUn = CoprimeStride(n * 4);
+
+    for (size_t step = 0;; ++step) {
+        bool any = false;
+        for (size_t opIdx = 0; opIdx < ops.size(); ++opIdx) {
+            const Entry& e = ops[opIdx];
+            if (step >= e.total) continue;
+            any = true;
+            if (cap && B.out.size() >= cap) return;
+            const bool paired = Has(e.op, isa::kOpPaired);
+            Case c = B.New();
+            uint32_t w;
+            if (!e.unary) {
+                const size_t idx = (opIdx * 17u + step * strideBin) % e.total;
+                setPair(c, idx / n, idx % n, paired);
+                // f1 = a, f2 = b or c (multiplicand), f3 = addend of fused ops
+                const uint32_t fb = Has(e.op, isa::kOpInFC) ? 3u : 2u;
+                w = FpEnc(e.op, 5, 1, fb, 2, B.r.Chance(20));
+            } else {
+                const size_t idx = (opIdx * 11u + step * strideUn) % e.total;
+                const size_t i = idx / 4;
+                const uint32_t rn = static_cast<uint32_t>(idx & 3u);
+                setPair(c, i, (i + 3) % n, paired);
                 c.init.fpscr = (c.init.fpscr & ~3u) | rn;
-                B.Finish(c, {FA(op, 5, 0, 1, 0, B.r.Chance(20))});
+                w = FpEnc(e.op, 5, 0, 1, 0, B.r.Chance(20));
             }
+            B.Finish(c, {w});
         }
-    }
-    for (const FUn& op : kUnaryOps) {
-        for (size_t i = 0; i < n; ++i) {
-            for (uint32_t rn = 0; rn < 4; ++rn) {
-                if (cap && B.out.size() >= cap) return;
-                Case c = B.New();
-                setPair(c, i, (i + 3) % n, op.op == 4);
-                c.init.fpscr = (c.init.fpscr & ~3u) | rn;
-                B.Finish(c, {FUnary(op, 5, 1, B.r.Chance(20))});
-            }
-        }
+        if (!any) return;
     }
 }
 
 // Directed: single rounding of ties / near ties under every RN and NI, and fused single ops whose
 // exact result is a tie that double rounding would break (the error-free tie test).
+// Both parts split `cap` evenly and stride across all exponents, rounding modes, and fused opcodes.
 void GenFpRounding(Builder& B, uint32_t cap) {
     Rng& r = B.r;
     auto mk = [&](uint32_t rn, bool ni) {
@@ -1000,49 +793,58 @@ void GenFpRounding(Builder& B, uint32_t cap) {
         c.init.fpscr = rn | (ni ? 4u : 0u);
         return c;
     };
-    // 1. Tie values through frsp, fadds x+0, fmuls x*1, ps_add, fmadds x*1+0.
+    const uint32_t cap1 = cap ? (cap + 1u) / 2u : 0u;
+
+    // 1. Tie values through frsp, fadds x+0, fmuls x*1, ps_add, fmadds x*1+0, ps_madd.
     std::vector<uint64_t> ties;
     for (int e : {0, -1, 5, -20, 100, 127, -126, -127, -130, -149, -150})
         for (uint64_t low : {1ull << 28, (1ull << 28) - 1, (1ull << 28) + 1, 3ull << 28}) {
-            const uint32_t m = r.U32() & 0x7FFFFE;
+            const uint32_t m = r.U32() & 0x7FFFFEu;
             for (uint32_t odd : {0u, 1u}) ties.push_back(SingleNormalAsDouble(r.Below(2), e, m | odd) | low);
         }
     const uint64_t one = PowerOfTwo(0), zero = 0;
-    for (uint64_t x : ties) {
-        for (uint32_t rn = 0; rn < 4; ++rn) {
-            for (bool ni : {false, true}) {
-                if (cap && B.out.size() >= cap) return;
-                Case c = mk(rn, ni);
-                c.init.fpr[1][0] = x;
-                c.init.fpr[1][1] = ties[r.Below(static_cast<uint32_t>(ties.size()))];
-                c.init.fpr[2][0] = one;
-                c.init.fpr[2][1] = one;
-                c.init.fpr[3][0] = zero;
-                c.init.fpr[3][1] = 0x8000000000000000ull;
-                std::vector<Insn> code;
-                switch (r.Below(6)) {
-                case 0: code.push_back(FUnary(kUnaryOps[4], 5, 1, false)); break;
-                case 1: code.push_back(FA(kSingleOps[0], 5, 1, 3, 0, false)); break;
-                case 2: code.push_back(FA(kSingleOps[2], 5, 1, 0, 2, false)); break;
-                case 3: code.push_back(FA(kPairedOps[0], 5, 1, 3, 0, false)); break;
-                case 4: code.push_back(FA(kSingleOps[4], 5, 1, 3, 2, false)); break;
-                default: code.push_back(FA(kPairedOps[4], 5, 1, 3, 2, false)); break;
-                }
-                B.Finish(c, code);
-            }
+    const size_t total1 = ties.size() * 8u;
+    const size_t stride1 = CoprimeStride(total1);
+    for (size_t step = 0; step < total1; ++step) {
+        if (cap1 && B.out.size() >= cap1) break;
+        const size_t idx = (step * stride1) % total1;
+        const uint64_t x = ties[idx / 8u];
+        const uint32_t rn = static_cast<uint32_t>((idx >> 1) & 3u);
+        const bool ni = (idx & 1u) != 0;
+        Case c = mk(rn, ni);
+        c.init.fpr[1][0] = x;
+        c.init.fpr[1][1] = ties[r.Below(static_cast<uint32_t>(ties.size()))];
+        c.init.fpr[2][0] = one;
+        c.init.fpr[2][1] = one;
+        c.init.fpr[3][0] = zero;
+        c.init.fpr[3][1] = 0x8000000000000000ull;
+        uint32_t w;
+        switch (step % 6u) {
+        case 0: w = FpEnc(Opcode::Frsp, 5, 0, 1, 0, false); break;
+        case 1: w = FpEnc(Opcode::Fadds, 5, 1, 3, 0, false); break;
+        case 2: w = FpEnc(Opcode::Fmuls, 5, 1, 0, 2, false); break;
+        case 3: w = FpEnc(Opcode::PsAdd, 5, 1, 3, 0, false); break;
+        case 4: w = FpEnc(Opcode::Fmadds, 5, 1, 3, 2, false); break;
+        default: w = FpEnc(Opcode::PsMadd, 5, 1, 3, 2, false); break;
         }
+        B.Finish(c, {w});
     }
+
     // 2. Fused single ops: a, c with 13-bit odd significands (1.xxx with 12 fraction bits) whose product
     //    has exactly 25 significant bits, i.e. is an exact single tie, plus a tiny addend (lost when the
     //    product is rounded to double first).
-    std::vector<FOp> fused = {kSingleOps[4], kSingleOps[5], kSingleOps[6], kSingleOps[7], kSingleOps[2],
-                              kPairedOps[2], kPairedOps[4], kPairedOps[5], kPairedOps[6], kPairedOps[7],
-                              kPairedOps[10], kPairedOps[11], kPairedOps[12], kPairedOps[13]};
-    for (int iter = 0; iter < 400; ++iter) {
+    static constexpr Opcode kFused[] = {
+        Opcode::Fmadds,  Opcode::Fmsubs,   Opcode::Fnmadds,  Opcode::Fnmsubs, Opcode::Fmuls,
+        Opcode::PsMul,   Opcode::PsMadd,   Opcode::PsMsub,   Opcode::PsNmadd, Opcode::PsNmsub,
+        Opcode::PsMuls0, Opcode::PsMuls1,  Opcode::PsMadds0, Opcode::PsMadds1,
+    };
+    constexpr size_t nFused = sizeof(kFused) / sizeof(kFused[0]);
+    const uint32_t part2Limit = cap ? cap : static_cast<uint32_t>(B.out.size()) + 1600u;
+    for (uint32_t t = 0; B.out.size() < part2Limit; ++t) {
         uint32_t i = 0, j = 0;
         do {
-            i = 2 * r.Below(2048) + 1;
-            j = 2 * r.Below(2048) + 1;
+            i = 2u * r.Below(2048) + 1u;
+            j = 2u * r.Below(2048) + 1u;
         } while (static_cast<uint64_t>(4096u + i) * (4096u + j) >= (1ull << 25));
         const int ea = r.Range(-8, 8), ec = r.Range(-8, 8);
         const uint64_t a = (static_cast<uint64_t>(r.Below(2)) << 63) | (static_cast<uint64_t>(ea + 1023) << 52) |
@@ -1050,23 +852,22 @@ void GenFpRounding(Builder& B, uint32_t cap) {
         const uint64_t cc = (static_cast<uint64_t>(r.Below(2)) << 63) | (static_cast<uint64_t>(ec + 1023) << 52) |
                             (static_cast<uint64_t>(j) << 40);
         const int k = r.Range(25, 90);
-        uint64_t b = r.Chance(10) ? (r.Chance(50) ? 0 : 0x8000000000000000ull) : PowerOfTwo(ea + ec - k, r.Below(2));
-        const FOp& op = fused[r.Below(static_cast<uint32_t>(fused.size()))];
-        for (uint32_t rn = 0; rn < 4; ++rn) {
-            if (cap && B.out.size() >= cap) return;
-            Case c = mk(rn, r.Chance(20));
-            c.init.fpr[1][0] = a;
-            c.init.fpr[2][0] = cc;
-            c.init.fpr[3][0] = b;
-            c.init.fpr[1][1] = cc;
-            c.init.fpr[2][1] = a;
-            c.init.fpr[3][1] = b ^ 0x8000000000000000ull;
-            B.Finish(c, {op.kind == 1 ? FA(op, 5, 1, 0, 2, false) : FA(op, 5, 1, 3, 2, false)});
-        }
+        const uint64_t b =
+            r.Chance(10) ? (r.Chance(50) ? 0ull : 0x8000000000000000ull) : PowerOfTwo(ea + ec - k, r.Below(2));
+        const Opcode op = kFused[t % nFused];
+        const uint32_t rn = static_cast<uint32_t>((t + t / nFused) & 3u);
+        Case c = mk(rn, r.Chance(20));
+        c.init.fpr[1][0] = a;
+        c.init.fpr[2][0] = cc;
+        c.init.fpr[3][0] = b;
+        c.init.fpr[1][1] = cc;
+        c.init.fpr[2][1] = a;
+        c.init.fpr[3][1] = b ^ 0x8000000000000000ull;
+        B.Finish(c, {FpEnc(op, 5, 1, 3, 2, false)});
     }
 }
 
-Insn RandomMixed(Rng& r) {
+uint32_t RandomMixed(Rng& r) {
     switch (r.Below(8)) {
     case 0: return RandomIntArith(r);
     case 1: return RandomRotate(r);
@@ -1080,9 +881,6 @@ Insn RandomMixed(Rng& r) {
 }
 
 }  // namespace
-
-const std::vector<uint64_t>& SpecialDoubles() { return kSpecialDoubles; }
-const std::vector<uint32_t>& SpecialInts() { return kSpecialInts; }
 
 const char* FamilyName(Family f) {
     switch (f) {
@@ -1109,27 +907,15 @@ const char* FamilyName(Family f) {
     return "?";
 }
 
-bool FamilyFromName(const std::string& name, Family& out) {
-    for (uint32_t i = 0; i < static_cast<uint32_t>(Family::Count); ++i) {
-        if (name == FamilyName(static_cast<Family>(i))) {
-            out = static_cast<Family>(i);
-            return true;
-        }
-    }
-    return false;
-}
-
 std::vector<Family> AllFamilies() {
     std::vector<Family> v;
     for (uint32_t i = 0; i < static_cast<uint32_t>(Family::Count); ++i) v.push_back(static_cast<Family>(i));
     return v;
 }
 
-bool IsDirected(Family f) { return f == Family::IntSpecial || f == Family::FpSpecial || f == Family::FpRounding; }
-
 std::vector<Case> Generate(Family f, const GenOptions& o) {
     Rng r(o.seed * 0x100000001B3ull + static_cast<uint64_t>(f) * 0x9E3779B97F4A7C15ull + 17);
-    Builder B{r, o, f, o.firstId, {}};
+    Builder B{r, o, f, 0, {}};
     const uint32_t n = o.count;
     switch (f) {
     case Family::IntArith: SingleInsnCases(B, n, RandomIntArith); break;
@@ -1144,12 +930,13 @@ std::vector<Case> Generate(Family f, const GenOptions& o) {
         for (uint32_t i = 0; i < n; ++i) {
             Case c = B.New();
             SetupDataWindow(r, c, f == Family::FpLoadStore, f == Family::LoadStore);
-            const uint32_t mis = c.init.gpr[4] & 3;
-            std::vector<Insn> code;
+            const uint32_t mis = c.init.gpr[4] & 3u;
+            std::vector<uint32_t> code;
             const uint32_t cnt = InsnCount(r);
+            code.reserve(cnt);
             for (uint32_t k = 0; k < cnt; ++k)
                 code.push_back(f == Family::LoadStore ? RandomLoadStore(r, mis) : RandomFpLoadStore(r, mis));
-            B.Finish(c, code);
+            B.Finish(c, std::move(code));
         }
         break;
     case Family::FpDouble: SingleInsnCases(B, n, RandomFpDouble); break;
@@ -1160,15 +947,14 @@ std::vector<Case> Generate(Family f, const GenOptions& o) {
     case Family::FpConvert:
         for (uint32_t i = 0; i < n; ++i) {
             Case c = B.New();
-            std::vector<Insn> code;
+            std::vector<uint32_t> code;
             const uint32_t cnt = InsnCount(r);
             for (uint32_t k = 0; k < cnt; ++k) code.push_back(RandomConvert(r));
             if (r.Chance(40)) {  // stfiwx the integer result
                 SetupDataWindow(r, c, false, false);
-                const int fs = Fpr(r);
-                code.push_back({EncX(31, fs, 4, 5, 983, false), Fmt("stfiwx f%d,r4,r5", fs)});
+                code.push_back(ppc::XForm(Opcode::Stfiwx, Fpr(r), 4, 5));
             }
-            B.Finish(c, code);
+            B.Finish(c, std::move(code));
         }
         break;
     case Family::FpCompare: SingleInsnCases(B, n, RandomCompareFp); break;
@@ -1182,10 +968,10 @@ std::vector<Case> Generate(Family f, const GenOptions& o) {
                     const uint32_t keep = r.Chance(80) ? ~0xF8u : ~0u;
                     fr[0] = (fr[0] & 0xFFFFFFFF00000000ull) | (lo & keep);
                 }
-            std::vector<Insn> code;
-            const uint32_t cnt = 1 + r.Below(4);
+            std::vector<uint32_t> code;
+            const uint32_t cnt = 1u + r.Below(4);
             for (uint32_t k = 0; k < cnt; ++k) code.push_back(r.Chance(70) ? RandomFpscrOp(r) : RandomFpSingle(r));
-            B.Finish(c, code);
+            B.Finish(c, std::move(code));
         }
         break;
     case Family::Paired: SingleInsnCases(B, n, RandomPaired, true); break;
@@ -1197,37 +983,24 @@ std::vector<Case> Generate(Family f, const GenOptions& o) {
                 fr[0] = QuantValue(r);
                 fr[1] = QuantValue(r);
             }
-            std::vector<Insn> code;
+            std::vector<uint32_t> code;
             const uint32_t cnt = InsnCount(r);
             for (uint32_t k = 0; k < cnt; ++k) code.push_back(RandomQuant(r));
-            B.Finish(c, code);
+            B.Finish(c, std::move(code));
         }
         break;
     case Family::Mixed:
         for (uint32_t i = 0; i < n; ++i) {
             Case c = B.New();
-            std::vector<Insn> code;
-            const uint32_t cnt = 4 + r.Below(12);
+            std::vector<uint32_t> code;
+            const uint32_t cnt = 4u + r.Below(12);
             for (uint32_t k = 0; k < cnt; ++k) code.push_back(RandomMixed(r));
-            B.Finish(c, code);
+            B.Finish(c, std::move(code));
         }
         break;
     case Family::Count: break;
     }
     return std::move(B.out);
-}
-
-std::vector<Case> GenerateAll(const GenOptions& o) {
-    std::vector<Case> all;
-    GenOptions oo = o;
-    for (Family f : AllFamilies()) {
-        oo.firstId = o.firstId + static_cast<uint32_t>(all.size());
-        oo.count = o.count;
-        if (IsDirected(f)) oo.count = 0;
-        std::vector<Case> v = Generate(f, oo);
-        for (Case& c : v) all.push_back(std::move(c));
-    }
-    return all;
 }
 
 }  // namespace oracle::gen

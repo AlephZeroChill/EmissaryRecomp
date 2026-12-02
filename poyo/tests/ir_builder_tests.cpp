@@ -15,26 +15,6 @@ using namespace poyo_test_ir;
 
 namespace {
 
-uint32_t CountOp(const Function& f, BlockId b, Op op, int64_t imm = -1) {
-    uint32_t n = 0;
-    for (ValueId v : f.blocks[b].insts)
-        if (f.insts[v].op == op && (imm < 0 || f.insts[v].imm == static_cast<uint64_t>(imm))) ++n;
-    return n;
-}
-
-uint32_t CountOpAll(const Function& f, Op op, int64_t imm = -1) {
-    uint32_t n = 0;
-    for (BlockId b = 0; b < f.blocks.size(); ++b) n += CountOp(f, b, op, imm);
-    return n;
-}
-
-bool VerifyOk(const Function& f) {
-    std::string err;
-    const bool ok = Verify(f, &err);
-    if (!ok) std::fprintf(stderr, "verify: %s\n%s", err.c_str(), Print(f).c_str());
-    return ok;
-}
-
 // The index of the first instruction with `op` (and imm) in block b, or ~0u.
 uint32_t IndexOfOp(const Function& f, BlockId b, Op op, int64_t imm = -1) {
     for (uint32_t i = 0; i < f.blocks[b].insts.size(); ++i) {
@@ -134,7 +114,7 @@ TEST(ir_builder_loop_phis_and_trivial_phi_removal) {
     REQUIRE(VerifyOk(f));
     CHECK_EQ(CountOp(f, h, Op::Phi), 2u);  // r3 and ctr; not r4
     CHECK_EQ(CountOp(f, 0, Op::LoadReg, 4), 1u);
-    CHECK_EQ(CountOpAll(f, Op::LoadReg, static_cast<int64_t>(Reg::Ctr)), 1u);
+    CHECK_EQ(CountOp(f, Op::LoadReg, static_cast<int64_t>(Reg::Ctr)), 1u);
 
     TestWindow w;
     State s{};

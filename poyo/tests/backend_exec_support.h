@@ -96,16 +96,10 @@ public:
     uint32_t natSlowStores = 0, refSlowStores = 0;
     // Hook behaviour for the hook stub: returns the status (0 = guest return). Default: 0.
     uint32_t (*hookFn)(State* s, uint32_t pc) noexcept = nullptr;
-    uint32_t lookups = 0;
     std::unordered_map<uint32_t, uint32_t> lookupCount;  // canonical pc -> lookups
     // Unknown pcs: false = the fake stub (FakeCallee on a call, stop on a jump); true = the exit stub (kStatusStop,
     // State::pc = the pc), i.e. the compile stub's stop path.
     bool stopOnUnknown = false;
-    // When set, consulted for unknown pcs first (before stopOnUnknown / the fake stub): a code offset, or
-    // kNoOffset to fall through. The end-to-end tests compile regions on demand here.
-    static constexpr uint32_t kNoOffset = 0xFFFFFFFFu;
-    uint32_t (*compileHook)(Harness* h, State* s, uint32_t pc, void* user) noexcept = nullptr;
-    void* compileUser = nullptr;
     std::vector<uint32_t> hookPcs;
     std::unordered_map<uint32_t, uint32_t> hooks;  // pc -> use the hook stub
 

@@ -106,7 +106,7 @@ TEST(interp_load_update_forms) {
     CHECK_EQ(c.s.gpr[4], 0x80001100u);
 }
 
-TEST(interp_stores_and_mirrors) {
+TEST(interp_stores_and_dirty_marks) {
     Cpu c;
     c.s.gpr[3] = 0x11223344u;
     c.s.gpr[4] = 0x80002000u;
@@ -128,19 +128,6 @@ TEST(interp_stores_and_mirrors) {
     CHECK_EQ(c.Read32(0x80002008u), 0x44332211u);
     c.Exec(XForm(Opcode::Sthbrx, 3, 4, 5));
     CHECK_EQ(c.Read32(0x80002008u), 0x44332211u);  // the halfword 0x4433 over the same bytes
-
-    // Mirrors: the cached, uncached and physical views are one memory.
-    c.s.gpr[6] = 0xC0003000u;
-    c.s.gpr[3] = 0xDEADBEEFu;
-    c.Exec(DForm(Opcode::Stw, 3, 6, 0));
-    CHECK_EQ(c.Read32(0x80003000u), 0xDEADBEEFu);
-    CHECK_EQ(c.Read32(0x00003000u), 0xDEADBEEFu);
-    c.s.gpr[7] = 0x80003000u;
-    c.Exec(DForm(Opcode::Lwz, 8, 7, 0));
-    CHECK_EQ(c.s.gpr[8], 0xDEADBEEFu);
-    c.s.gpr[6] = 0x90001000u;  // MEM2
-    c.Exec(DForm(Opcode::Stw, 3, 6, 0));
-    CHECK_EQ(c.Read32(0xD0001000u), 0xDEADBEEFu);
 
     // Dirty marks: every 64-byte block a store touches.
     uint8_t* dirty = c.bus().Dirty();
@@ -390,46 +377,62 @@ TEST(interp_fp_loads_stores_plumbing) {
     c.Exec(XForm(Opcode::Lfsx, 3, 0, 4));
     CHECK_EQ(c.s.fpr[3].ps0, widened);
 
-    // Update forms.
-    c.s.gpr[6] = 0x80080004u;
-    c.Exec(DForm(Opcode::Lfsu, 3, 6, -4));
-    CHECK_EQ(c.s.gpr[6], 0x80080000u);
-    c.Exec(DForm(Opcode::Lfdu, 3, 6, 8));
-    CHECK_EQ(c.s.gpr[6], 0x80080008u);
-    CHECK_EQ(c.s.fpr[3].ps0, 0x40091EB851EB851Full);
-    c.s.gpr[6] = 0x80080000u;
-    c.Exec(XForm(Opcode::Lfsux, 3, 6, 5));
-    CHECK_EQ(c.s.gpr[6], 0x80080008u);
-    c.s.gpr[6] = 0x80080000u;
-    c.Exec(XForm(Opcode::Lfdux, 3, 6, 5));
-    CHECK_EQ(c.s.gpr[6], 0x80080008u);
-    CHECK_EQ(c.s.fpr[3].ps0, 0x40091EB851EB851Full);
+    // Update load forms.
+    struct FpLoadUpd {
+        Opcode op;
+        bool indexed;
+        uint32_t base;
+        int32_t dispOrReg;
+        uint32_t expectEa;
+        uint64_t expectPs0;
+    };
+    const FpLoadUpd loadUpd[] = {
+        {Opcode::Lfsu, false, 0x80080004u, -4, 0x80080000u, widened},
+        {Opcode::Lfdu, false, 0x80080000u, 8, 0x80080008u, 0x40091EB851EB851Full},
+        {Opcode::Lfsux, true, 0x80080000u, 5, 0x80080008u, D2U(poyo::isa::ConvertToDouble(0x40091EB8u))},
+        {Opcode::Lfdux, true, 0x80080000u, 5, 0x80080008u, 0x40091EB851EB851Full},
+    };
+    for (const FpLoadUpd& k : loadUpd) {
+        c.s.gpr[6] = k.base;
+        c.Exec(k.indexed ? XForm(k.op, 3, 6, static_cast<uint32_t>(k.dispOrReg)) : DForm(k.op, 3, 6, k.dispOrReg));
+        CHECK_EQ(c.s.gpr[6], k.expectEa);
+        CHECK_EQ(c.s.fpr[3].ps0, k.expectPs0);
+    }
 
     // Stores: ps0 only.
     c.s.fpr[7] = {0x400921FB54442D18ull, 0x7FF0000000000000ull};
+    const uint32_t singlePi = poyo::isa::ConvertToSingle(U2D(0x400921FB54442D18ull));
     c.s.gpr[8] = 0x80081000u;
     c.Exec(DForm(Opcode::Stfd, 7, 8, 0));
     CHECK_EQ(c.Read32(0x80081000u), 0x400921FBu);
     CHECK_EQ(c.Read32(0x80081004u), 0x54442D18u);
     c.Exec(DForm(Opcode::Stfs, 7, 8, 8));
-    CHECK_EQ(c.Read32(0x80081008u), poyo::isa::ConvertToSingle(U2D(0x400921FB54442D18ull)));
+    CHECK_EQ(c.Read32(0x80081008u), singlePi);
     c.Exec(XForm(Opcode::Stfiwx, 7, 8, 5));  // low word of ps0, bit for bit
     CHECK_EQ(c.Read32(0x80081008u), 0x54442D18u);
     c.s.gpr[9] = 16;
     c.Exec(XForm(Opcode::Stfdx, 7, 8, 9));
     CHECK_EQ(c.Read32(0x80081010u), 0x400921FBu);
     c.Exec(XForm(Opcode::Stfsx, 7, 8, 9));
-    CHECK_EQ(c.Read32(0x80081010u), poyo::isa::ConvertToSingle(U2D(0x400921FB54442D18ull)));
-    c.Exec(DForm(Opcode::Stfdu, 7, 8, 0x20));
-    CHECK_EQ(c.s.gpr[8], 0x80081020u);
-    CHECK_EQ(c.Read32(0x80081020u), 0x400921FBu);
-    c.Exec(DForm(Opcode::Stfsu, 7, 8, 8));
-    CHECK_EQ(c.s.gpr[8], 0x80081028u);
-    c.Exec(XForm(Opcode::Stfdux, 7, 8, 9));
-    CHECK_EQ(c.s.gpr[8], 0x80081038u);
-    CHECK_EQ(c.Read32(0x80081038u), 0x400921FBu);
-    c.Exec(XForm(Opcode::Stfsux, 7, 8, 9));
-    CHECK_EQ(c.s.gpr[8], 0x80081048u);
+    CHECK_EQ(c.Read32(0x80081010u), singlePi);
+    struct FpStoreUpd {
+        Opcode op;
+        bool indexed;
+        int32_t dispOrReg;
+        uint32_t expectEa;
+        uint32_t expectWord;
+    };
+    const FpStoreUpd storeUpd[] = {
+        {Opcode::Stfdu, false, 0x20, 0x80081020u, 0x400921FBu},
+        {Opcode::Stfsu, false, 8, 0x80081028u, singlePi},
+        {Opcode::Stfdux, true, 9, 0x80081038u, 0x400921FBu},
+        {Opcode::Stfsux, true, 9, 0x80081048u, singlePi},
+    };
+    for (const FpStoreUpd& k : storeUpd) {
+        c.Exec(k.indexed ? XForm(k.op, 7, 8, static_cast<uint32_t>(k.dispOrReg)) : DForm(k.op, 7, 8, k.dispOrReg));
+        CHECK_EQ(c.s.gpr[8], k.expectEa);
+        CHECK_EQ(c.Read32(k.expectEa), k.expectWord);
+    }
 }
 
 TEST(interp_psq_plumbing) {

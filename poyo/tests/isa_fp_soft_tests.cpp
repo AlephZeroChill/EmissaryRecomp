@@ -106,8 +106,7 @@ TEST(SoftwareFtzMatchesMxcsr) {
     const uint32_t saved = _mm_getcsr();
     const bool fma3 = HasFma3();
     int fails = 0;
-    auto check = [&](const char* op, double a, double b, double hwFtz, double off, double fixed) {
-        (void)off;
+    auto check = [&](const char* op, double a, double b, double hwFtz, double fixed) {
         if (!SameBits(hwFtz, fixed, true) && fails++ < 20)
             CHECK_MSG(false, "%s(%016llx, %016llx): hw %016llx soft %016llx", op, (unsigned long long)Bits(a),
                       (unsigned long long)Bits(b), (unsigned long long)Bits(hwFtz), (unsigned long long)Bits(fixed));
@@ -137,11 +136,11 @@ TEST(SoftwareFtzMatchesMxcsr) {
             if (fpi::TinyOrMinNormalF(cv)) cv = fpi::FtzAfterCvt(cv, x);
             if (fma3 && fpi::TinyOrMinNormal(f)) f = fpi::FtzAfterFma(f, a, b, c);
             _mm_setcsr(saved);
-            check("mul", a, b, hm, 0, m);
-            check("div", a, d, hd, 0, q);
-            check("add", s, s, ha, 0, sum);
-            check("cvt", x, 0, static_cast<double>(hc), 0, static_cast<double>(cv));
-            if (fma3) check("fma", a, b, hf, 0, f);
+            check("mul", a, b, hm, m);
+            check("div", a, d, hd, q);
+            check("add", s, s, ha, sum);
+            check("cvt", x, 0, static_cast<double>(hc), static_cast<double>(cv));
+            if (fma3) check("fma", a, b, hf, f);
         }
     }
 }
@@ -158,7 +157,7 @@ TEST(SseFmaMatchesSoftFma) {
         for (uint32_t fpscr = 0; fpscr < 8; ++fpscr) {
             double hw;
             {
-                Env env(fpscr);
+                poyo::isa::FpEnvScope env(fpscr);
                 hw = fpi::SseFma(a, b, c);
             }
             const double sw = fpi::SoftFma(a, b, c, RnToRc(fpscr & 3), (fpscr & 4) != 0);

@@ -9,8 +9,6 @@
 #include "mem/layout.h"
 #include "poyo/engine.h"
 
-#include <chrono>
-#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -27,25 +25,14 @@ constexpr uint32_t kCode = 0x80020000u;
 constexpr uint32_t kData = 0x80030000u;
 constexpr uint32_t kFifo = 0xCC008000u;
 
-struct Store {
-    uint32_t address;
-    std::vector<uint8_t> bytes;
-};
-struct Recorder {
-    std::vector<Store> stores;
-};
-void Record(void* user, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept {
-    static_cast<Recorder*>(user)->stores.push_back({address, std::vector<uint8_t>(bytes, bytes + size)});
-}
-
 std::vector<uint8_t> Be(uint64_t v, uint32_t size) {
     std::vector<uint8_t> b(size);
     for (uint32_t i = 0; i < size; ++i) b[i] = static_cast<uint8_t>(v >> (8 * (size - 1 - i)));
     return b;
 }
 
-void Emit(Asm& a, Opcode op, uint32_t s, uint32_t ra, int32_t d) { a.Word(interp_test::DForm(op, s, ra, d)); }
-void EmitX(Asm& a, Opcode op, uint32_t s, uint32_t ra, uint32_t rb) { a.Word(interp_test::XForm(op, s, ra, rb)); }
+void Emit(Asm& a, Opcode op, uint32_t s, uint32_t ra, int32_t d) { a.Word(poyo_test::ppc::DForm(op, s, ra, d)); }
+void EmitX(Asm& a, Opcode op, uint32_t s, uint32_t ra, uint32_t rb) { a.Word(poyo_test::ppc::XForm(op, s, ra, rb)); }
 
 }  // namespace
 
@@ -79,7 +66,7 @@ TEST(RuntimeMmio_StoresReachTheHandler) {
     ForBothModes([](Mode mode) {
         auto m = Machine::Create(mode);
         Recorder rec;
-        m->engine->SetStoreHandler(&Record, &rec);
+        m->engine->SetStoreHandler(&Recorder::Callback, &rec);
         // Register values the guest loads: written by the embedder into the backing.
         std::memcpy(m->mem().MmioHost(0xCC003000u), "\xDE\xAD\xBE\xEF", 4);
         std::memcpy(m->mem().MmioHost(0xCD806000u), "\x01\x02\x03\x04\x05\x06\x07\x08", 8);
@@ -120,10 +107,10 @@ TEST(RuntimeMmio_StoresReachTheHandler) {
         std::memset(mem.DirtyMap() + (layout::kMmioOffset >> layout::kDirtyShift), 0,
                     layout::kMmioSize >> layout::kDirtyShift);
         for (int run = 0; run < 2; ++run) {  // the second run: everything compiled and published
-            rec.stores.clear();
+            rec.events.clear();
             const RunResult r = m->engine->Call(s, kCode);
             CHECK(r.kind == ExitKind::Returned);
-            const std::vector<Store> want = {
+            const std::vector<StoreEvent> want = {
                 {kFifo, Be(0x44, 1)},
                 {kFifo, Be(0x3344, 2)},
                 {kFifo, Be(0x11223344u, 4)},
@@ -137,11 +124,11 @@ TEST(RuntimeMmio_StoresReachTheHandler) {
                 {0xCD800004u, Be(0x11223344u, 4)},
                 {0x0C001000u, Be(0x55667788u, 4)},
             };
-            CHECK_EQ(rec.stores.size(), want.size());
-            for (size_t i = 0; i < want.size() && i < rec.stores.size(); ++i) {
-                CHECK_MSG(rec.stores[i].address == want[i].address && rec.stores[i].bytes == want[i].bytes,
-                          "store %zu: address %08x size %zu (want %08x size %zu)", i, rec.stores[i].address,
-                          rec.stores[i].bytes.size(), want[i].address, want[i].bytes.size());
+            CHECK_EQ(rec.events.size(), want.size());
+            for (size_t i = 0; i < want.size() && i < rec.events.size(); ++i) {
+                CHECK_MSG(rec.events[i].address == want[i].address && rec.events[i].bytes == want[i].bytes,
+                          "store %zu: address %08x size %zu (want %08x size %zu)", i, rec.events[i].address,
+                          rec.events[i].bytes.size(), want[i].address, want[i].bytes.size());
             }
             CHECK_EQ(s.gpr[11], 0xDEADBEEFu);
             CHECK_EQ(s.fpr[2].ps0, 0x0102030405060708ull);
@@ -159,47 +146,10 @@ TEST(RuntimeMmio_StoresReachTheHandler) {
         CHECK_EQ(m->Read32(kData + 4), 0x11223344u);
         // Without a handler: dropped.
         m->engine->SetStoreHandler(nullptr, nullptr);
-        rec.stores.clear();
+        rec.events.clear();
         m->Write32(kData, kFifo);
         CHECK(m->engine->Call(s, kCode).kind == ExitKind::Returned);
-        CHECK(rec.stores.empty());
+        CHECK(rec.events.empty());
         CHECK_EQ(mem.MmioHost(kFifo)[0], 0u);
-    });
-}
-
-// Cost of a guest store to the FIFO (compiled: inline policy test -> store stub -> runtime -> handler), against a
-// RAM store loop. Printed, not checked.
-TEST(RuntimeMmio_StoreCost) {
-    ForBothModes([](Mode mode) {
-        auto m = Machine::Create(mode);
-        uint64_t count = 0;
-        m->engine->SetStoreHandler([](void* user, uint32_t, const uint8_t*, uint32_t) noexcept {
-            ++*static_cast<uint64_t*>(user);
-        }, &count);
-        constexpr uint32_t kN = 200000;
-        for (const bool fifo : {false, true}) {
-            // r3 = n; loop: stw r4, 0(r6) x 4; bdnz loop
-            Asm a(kCode);
-            const int loop = a.Label();
-            a.mtctr(r3);
-            if (fifo) a.LoadImm(r6, kFifo);
-            else a.LoadImm(r6, kData);
-            a.Bind(loop);
-            for (int i = 0; i < 4; ++i) a.stw(r4, 0, r6);
-            a.bdnz(loop);
-            a.blr();
-            a.Finish();
-            m->Load(a);
-            State s = NewState();
-            s.gpr[3] = 1000;
-            m->engine->Call(s, kCode);  // compile
-            s.gpr[3] = kN;
-            count = 0;
-            const auto t0 = std::chrono::steady_clock::now();
-            m->engine->Call(s, kCode);
-            const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-            if (fifo) CHECK_EQ(count, uint64_t{4} * kN);
-            std::fprintf(stderr, "  %s: %s store %.2f ns\n", ModeName(mode), fifo ? "MMIO" : "RAM ", ns / (4.0 * kN));
-        }
     });
 }

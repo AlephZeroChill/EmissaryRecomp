@@ -17,7 +17,6 @@
 
 #include <cinttypes>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace poyo_exec {
@@ -49,16 +48,11 @@ uint32_t FakeInterpThunk(State* s, uint32_t pc, uint32_t word) noexcept {
 
 uint32_t TestLookup(State* s, uint32_t pc) noexcept {
     Harness* h = t_current;
-    ++h->lookups;
     const uint32_t c = pc & 0x3FFFFFFCu;
     ++h->lookupCount[c];
     if (h->hooks.count(c)) return h->stubs_.hookStub;
     auto it = h->regions_.find(c);
     if (it != h->regions_.end()) return it->second;
-    if (h->compileHook) {
-        const uint32_t off = h->compileHook(h, s, pc, h->compileUser);
-        if (off != Harness::kNoOffset) return off;
-    }
     if (h->stopOnUnknown) {
         s->pc = pc;
         return h->stubs_.exitStub;
@@ -225,12 +219,6 @@ bool Harness::Compile(const Function& f, const TargetRegs& t, uint32_t* offset, 
         return false;
     }
     *offset = code.offset;
-    if (const char* dump = std::getenv("POYO_X64_DUMP")) {
-        if (FILE* fp = std::fopen(dump, "wb")) {
-            std::fwrite(exec_->Executable(code.offset), 1, code.size, fp);
-            std::fclose(fp);
-        }
-    }
     if (allocOut) *allocOut = std::move(a);
     return true;
 }

@@ -1,7 +1,5 @@
 #include "ir/helpers.h"
 
-#include "isa/fp.h"
-
 namespace poyo::ir {
 namespace {
 
@@ -25,19 +23,6 @@ uint64_t HMfTb(State& s, const Bus& bus, uint32_t n, uint64_t, uint64_t, uint64_
     s.spr[spr::kTbu] = static_cast<uint32_t>(tb >> 32);
     return s.spr[n == spr::kTbu ? spr::kTbu : spr::kTbl];
 }
-double D(uint64_t bits) noexcept { return BitCast<double>(bits); }
-uint64_t HFResFpscr(State&, const Bus&, uint32_t, uint64_t b, uint64_t fpscr, uint64_t) noexcept {
-    return isa::FResFpscr(D(b), static_cast<uint32_t>(fpscr));
-}
-uint64_t HFRsqrteFpscr(State&, const Bus&, uint32_t, uint64_t b, uint64_t fpscr, uint64_t) noexcept {
-    return isa::FRsqrteFpscr(D(b), static_cast<uint32_t>(fpscr));
-}
-uint64_t HPsResFpscr(State&, const Bus&, uint32_t, uint64_t b0, uint64_t b1, uint64_t fpscr) noexcept {
-    return isa::PsResFpscr(isa::Pair{D(b0), D(b1)}, static_cast<uint32_t>(fpscr));
-}
-uint64_t HPsRsqrteFpscr(State&, const Bus&, uint32_t, uint64_t b0, uint64_t b1, uint64_t fpscr) noexcept {
-    return isa::PsRsqrteFpscr(isa::Pair{D(b0), D(b1)}, static_cast<uint32_t>(fpscr));
-}
 
 // The time base changes between reads, so MfTb* are side effects (never merged or dropped by passes).
 const HelperInfo kHelpers[] = {
@@ -46,11 +31,6 @@ const HelperInfo kHelpers[] = {
     {"MfSpr", &HMfSpr, Type::I32, 0, {Type::None, Type::None, Type::None}, kFlagSideEffect},
     {"MtSpr", &HMtSpr, Type::None, 1, {Type::I32, Type::None, Type::None}, kFlagSideEffect},
     {"MfTb", &HMfTb, Type::I32, 0, {Type::None, Type::None, Type::None}, kFlagSideEffect},
-    // Pure functions of their arguments: no flags, so an unused result may be dropped.
-    {"FResFpscr", &HFResFpscr, Type::I32, 2, {Type::I64, Type::I32, Type::None}, 0},
-    {"FRsqrteFpscr", &HFRsqrteFpscr, Type::I32, 2, {Type::I64, Type::I32, Type::None}, 0},
-    {"PsResFpscr", &HPsResFpscr, Type::I32, 3, {Type::I64, Type::I64, Type::I32}, 0},
-    {"PsRsqrteFpscr", &HPsRsqrteFpscr, Type::I32, 3, {Type::I64, Type::I64, Type::I32}, 0},
 };
 static_assert(sizeof(kHelpers) / sizeof(kHelpers[0]) == static_cast<size_t>(HelperId::Count));
 
