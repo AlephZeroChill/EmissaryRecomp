@@ -1687,10 +1687,17 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
     } else if (tcg.src == GX_TG_TANGENT) {
       // GX source row 4 is Dolphin's binormal group in NBT normal arrays.
       vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, normal_group_load(config, 2, vidxAttr));
-    } else if (tcg.src == GX_TG_COLOR0) {
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}.rgb, 1.0);", i, vtx_attr(config, GX_VA_CLR0));
-    } else if (tcg.src == GX_TG_COLOR1) {
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}.rgb, 1.0);", i, vtx_attr(config, GX_VA_CLR1));
+    } else if (tcg.src == GX_TG_COLOR0 || tcg.src == GX_TG_COLOR1) {
+      // The color channel's lit output, as XF hands it to texgen, not the vertex color: a ramp texture looked up
+      // by the lit color shades the model (P+'s PokeFloats balloons, ported from Melee). build_shader_info marks the
+      // channel used, so the color channel loop above has already written vout.cc<N> (per-vertex lighting).
+      const int channel = tcg.src == GX_TG_COLOR0 ? 0 : 1;
+      if (UsePerPixelLighting) {
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}.rgb, 1.0);", i,
+                                   vtx_attr(config, channel == 0 ? GX_VA_CLR0 : GX_VA_CLR1));
+      } else {
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4(vout.cc{}.rgb, 1.0);", i, channel);
+      }
     } else
       UNLIKELY FATAL("unhandled tcg src {}", underlying(tcg.src));
     if (tcg.inputFormAB11) {

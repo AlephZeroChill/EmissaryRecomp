@@ -367,6 +367,18 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       info.usedIndTexMtxs.set(stage.indTexMtxId - GX_ITM_T0);
     }
   }
+  // A texgen from GX_TG_COLOR0/1 (GX_TG_SRTG: s = red, t = green) reads that color channel's lit output, so the
+  // channel's lighting is computed for it even when no TEV stage rasterizes the channel.
+  for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
+    if (!info.sampledTexCoords.test(i)) {
+      continue;
+    }
+    if (config.tcgs[i].src == GX_TG_COLOR0) {
+      info.sampledColorChannels.set(0);
+    } else if (config.tcgs[i].src == GX_TG_COLOR1) {
+      info.sampledColorChannels.set(1);
+    }
+  }
 
   const auto loadsTevRegs = info.loadsTevRegRgb | info.loadsTevRegAlpha;
   info.uniformSize += loadsTevRegs.count() * sizeof(Vec4<float>);
