@@ -2,6 +2,7 @@
 #include "loader/loader.h"
 
 #include "base/base.h"
+#include "isa/decode.h"
 #include "mem/guest_memory.h"
 
 #include <algorithm>
@@ -42,10 +43,12 @@ uint32_t Hex(std::string_view t) {
 
 }  // namespace
 
-void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& text, std::vector<uint32_t>& out) {
+void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& scanText,
+                     const std::vector<CodeSpan>& targetText, std::vector<uint32_t>& out) {
+    if (scanText.empty() || targetText.empty()) return;
     constexpr uint32_t kChunk = 1u << 20;  // 1 MiB bounded scan buffer
     std::vector<uint8_t> buf;
-    for (const CodeSpan& s : text) {
+    for (const CodeSpan& s : scanText) {
         const uint64_t start64 = (uint64_t{s.start} + 3u) & ~uint64_t{3};
         if (s.end <= start64) continue;
         const uint32_t start = static_cast<uint32_t>(start64);
@@ -61,7 +64,49 @@ void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& tex
                 const int32_t li = static_cast<int32_t>(w << 6) >> 6 & ~3;
                 const uint32_t pc = start + base + i;
                 const uint32_t target = pc + static_cast<uint32_t>(li);
-                if (target != pc + 4 && Inside(text, target)) out.push_back(target);  // not the "get pc" idiom
+                if (target != pc + 4 && Inside(targetText, target)) out.push_back(target);  // not the "get pc" idiom
+            }
+            base += chunk;
+        }
+    }
+    SortUnique(out);
+}
+
+void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& text, std::vector<uint32_t>& out) {
+    FindCallTargets(memory, text, text, out);
+}
+
+std::vector<CodeSpan> RelDataSpans(const RelModule& linked) {
+    std::vector<CodeSpan> spans;
+    for (const RelSection& s : linked.sections)
+        if (!s.exec && !s.bss && s.offset != 0 && s.size >= 4) spans.push_back({s.offset, s.offset + s.size});
+    return spans;
+}
+
+void FindDataCodePointers(const GuestMemory& memory, const std::vector<CodeSpan>& data,
+                          const std::vector<CodeSpan>& text, std::vector<uint32_t>& out) {
+    if (data.empty() || text.empty()) return;
+    constexpr uint32_t kChunk = 1u << 20;
+    std::vector<uint8_t> buf;
+    for (const CodeSpan& s : data) {
+        const uint64_t start64 = (uint64_t{s.start} + 3u) & ~uint64_t{3};
+        if (s.end <= start64) continue;
+        const uint32_t start = static_cast<uint32_t>(start64);
+        const uint32_t total = (s.end - start) & ~3u;
+        for (uint32_t base = 0; base < total;) {
+            const uint32_t chunk = total - base > kChunk ? kChunk : (total - base);
+            if (buf.size() < chunk) buf.resize(chunk);
+            memory.Read(start + base, buf.data(), chunk);
+            for (uint32_t i = 0; i < chunk; i += 4) {
+                const uint32_t ptr = (uint32_t{buf[i]} << 24) | (uint32_t{buf[i + 1]} << 16) |
+                                     (uint32_t{buf[i + 2]} << 8) | buf[i + 3];
+                if ((ptr & 3u) != 0 || !Inside(text, ptr)) continue;
+                uint8_t insnBytes[4];
+                memory.Read(ptr, insnBytes, 4);
+                const uint32_t insn = (uint32_t{insnBytes[0]} << 24) | (uint32_t{insnBytes[1]} << 16) |
+                                      (uint32_t{insnBytes[2]} << 8) | insnBytes[3];
+                if (insn == 0 || isa::Decode(insn) == isa::Opcode::Invalid) continue;
+                out.push_back(ptr);
             }
             base += chunk;
         }

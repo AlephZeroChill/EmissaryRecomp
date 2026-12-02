@@ -139,3 +139,52 @@ TEST(Runtime_ThreadsWithConcurrentInvalidation) {
                      static_cast<unsigned long long>(st.invalidated), static_cast<unsigned long long>(st.reclaims));
     });
 }
+
+TEST(Runtime_PrecompileAndConcurrentCalls) {
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+
+    constexpr uint32_t kEntry = 0x80040000u;
+    constexpr uint32_t kTail = 0x80060000u;
+    {
+        Asm a(kEntry);
+        a.addi(r3, r3, 10);
+        a.bTo(kTail);
+        a.Finish();
+        m->Load(a);
+    }
+    {
+        Asm a(kTail);
+        a.addi(r3, r3, 32);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+
+    // Queue a batch of valid functions concurrently with foreground calls exercising lock-free DriveLookup + activeMu_.
+    constexpr uint32_t kBgBase = 0x80080000u;
+    std::vector<uint32_t> bgPcs;
+    for (uint32_t i = 0; i < 64; ++i) {
+        const uint32_t pc = kBgBase + i * 16u;
+        m->Load(ConstFn(pc, static_cast<int32_t>(i + 1)));
+        bgPcs.push_back(pc);
+    }
+    m->engine->Precompile(bgPcs.data(), bgPcs.size());
+    const uint32_t entryPcs[2] = {kEntry, kTail};
+    m->engine->Precompile(entryPcs, 2);
+
+    std::atomic<int> failures{0};
+    std::thread caller([&] {
+        for (int i = 0; i < 200; ++i) {
+            State s = NewState();
+            s.gpr[3] = static_cast<uint32_t>(i);
+            const RunResult r = m->engine->Call(s, kEntry);
+            if (r.kind != ExitKind::Returned || s.gpr[3] != static_cast<uint32_t>(i + 42)) failures.fetch_add(1);
+        }
+    });
+    caller.join();
+    m->engine->WaitForPrecompile();
+    CHECK_EQ(failures.load(), 0);
+    const auto stats = m->engine->GetCompileStats();
+    CHECK(stats.precompiled > 0);
+}

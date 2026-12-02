@@ -25,7 +25,7 @@ struct FlowInfo {
     uint32_t target = 0;  // direct branches and direct calls
 };
 
-FlowInfo Classify(uint32_t word, uint32_t pc, bool mapLowBranchesToMem1 = false) noexcept;
+FlowInfo Classify(isa::Opcode op, uint32_t word, uint32_t pc, bool mapLowBranchesToMem1 = false) noexcept;
 
 // A trap whose TO field makes it taken for every operand pair.
 bool TrapAlways(uint32_t to) noexcept;

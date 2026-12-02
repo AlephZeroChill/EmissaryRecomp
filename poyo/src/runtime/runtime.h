@@ -36,7 +36,9 @@
 #include "runtime/flat_map.h"
 #include "runtime/gqr.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -208,9 +210,13 @@ private:
     };
     enum class Mode : uint8_t { Ir, Native };
     // A Precompile thread's private compilation target (precompile.cpp).
+    struct Snapshot;  // a private copy of a region's guest bytes (precompile.cpp)
     struct Worker {
+        Worker() noexcept;
+        ~Worker() noexcept;
         std::unique_ptr<ExecMemory> exec;
         backend::StubOffsets stubs;
+        std::unique_ptr<Snapshot> snap;
         bool tried = false;  // exec creation attempted
     };
 
@@ -349,7 +355,6 @@ private:
     backend::RuntimeSymbols MakeRuntimeSymbols() const noexcept;
 
     // ---- ahead of time / disk cache (precompile.cpp)
-    struct Snapshot;  // a private copy of a region's guest bytes (precompile.cpp)
     void OpenDiskCache() noexcept;
     // Installs a portable region whose words still match memory. Null when the pc already has code or a hook, the
     // words changed, or (with *full) the arena is full.
@@ -415,7 +420,43 @@ private:
     std::atomic<void*> storeUser_{nullptr};
     uint32_t pipe_ = 0;  // EngineOptions::gatherPipeAddress (0: no pipe), validated by Init
 
+    static uint64_t MonoNowNs() noexcept {
+        return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    }
+    std::unique_lock<std::mutex> LockForeground() const noexcept {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (lock.owns_lock()) [[likely]] return lock;
+        fgWaiters_.fetch_add(1, std::memory_order_acq_rel);
+        lock.lock();
+        fgWaiters_.fetch_sub(1, std::memory_order_release);
+        // A background worker held mutex_ during an active foreground frame/burst: ask background workers to step aside
+        // for 2 ms so the rest of the current frame/OSLink burst runs uncontended.
+        bgBackoffUntilNs_.store(MonoNowNs() + 2'000'000ull, std::memory_order_release);
+        return lock;
+    }
+    std::unique_lock<std::mutex> LockBackground() const noexcept {
+        for (;;) {
+            const uint64_t until = bgBackoffUntilNs_.load(std::memory_order_acquire);
+            if (until != 0) {
+                const uint64_t now = MonoNowNs();
+                if (now < until) {
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(until - now, 2'000'000ull)));
+                    continue;
+                }
+                bgBackoffUntilNs_.store(0, std::memory_order_relaxed);
+            }
+            while (fgWaiters_.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (fgWaiters_.load(std::memory_order_acquire) == 0) return lock;
+            lock.unlock();
+            std::this_thread::yield();
+        }
+    }
+
     mutable std::mutex mutex_;
+    mutable std::atomic<uint32_t> fgWaiters_{0};  // foreground threads waiting on mutex_; background workers yield
+    mutable std::atomic<uint64_t> bgBackoffUntilNs_{0};  // brief quiet window after foreground/background contention
+    mutable std::mutex activeMu_;  // leaf lock guarding activations_ (lock order: mutex_ -> activeMu_)
     std::vector<std::unique_ptr<Region>> regions_;
     std::vector<uint32_t> freeIds_;
     std::vector<uint32_t> retired_;  // dead IR regions, freed at a safe point
@@ -423,6 +464,7 @@ private:
     FlatMap hooks_;
     std::vector<HookEntry> hookFns_;
     std::vector<uint32_t> hookPcs_;  // the keys of hooks_, sorted (HookInRangesLocked, Precompile snapshots)
+    std::shared_ptr<const std::vector<uint32_t>> hookPcsSnap_;  // copy-free snapshot for Precompile workers
     std::vector<std::unique_ptr<HookSnapshot>> hookSnaps_;
     std::atomic<const HookSnapshot*> hookSnap_{nullptr};
     FlatMap originals_;

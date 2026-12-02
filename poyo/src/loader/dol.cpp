@@ -69,4 +69,11 @@ std::vector<CodeSpan> DolTextSpans(const DolImage& image) {
     return spans;
 }
 
+std::vector<CodeSpan> DolDataSpans(const DolImage& image) {
+    std::vector<CodeSpan> spans;
+    for (const DolSection& s : image.sections)
+        if (!s.text && s.size >= 4) spans.push_back({s.address, s.address + s.size});
+    return spans;
+}
+
 }  // namespace poyo::loader

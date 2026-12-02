@@ -362,54 +362,51 @@ uint32_t EliminateDeadCallStores(Function& f, ReadGuestWordFn readWord, void* re
 PipelineResult RunPipeline(Function& f, const PipelineContext& ctx) {
     PipelineResult res;
 
-    // 1. O(N) core simplification (before GQR/SDA specialization and memory passes).
+    // 1. O(N) core simplification (before GQR/SDA specialization and memory passes) so dead/clean LoadRegs are gone.
     RunCorePasses(f);
 
     // 2. Scan raw GQR and SDA references before specialization so runtime can track unspecialized regions.
+    bool anyPsq = false;
     for (const Block& b : f.blocks) {
         for (ValueId v : b.insts) {
             const Inst& in = f.insts[v];
-            if (in.op != Op::LoadReg) continue;
-            const Reg reg = static_cast<Reg>(in.imm);
-            if (IsGqrReg(reg)) {
-                const uint32_t g = static_cast<uint32_t>(reg) - static_cast<uint32_t>(Reg::Gqr0);
-                res.rawGqrMask |= static_cast<uint8_t>(1u << g);
-            } else if (reg == GprReg(2)) {
-                res.rawSdaMask |= 1u;
-            } else if (reg == GprReg(13)) {
-                res.rawSdaMask |= 2u;
+            if (in.op == Op::PsqLoad || in.op == Op::PsqStore) {
+                anyPsq = true;
+            } else if (in.op == Op::LoadReg) {
+                const Reg reg = static_cast<Reg>(in.imm);
+                if (IsGqrReg(reg)) {
+                    const uint32_t g = static_cast<uint32_t>(reg) - static_cast<uint32_t>(Reg::Gqr0);
+                    res.rawGqrMask |= static_cast<uint8_t>(1u << g);
+                } else if (reg == GprReg(2)) {
+                    res.rawSdaMask |= 1u;
+                } else if (reg == GprReg(13)) {
+                    res.rawSdaMask |= 2u;
+                }
             }
         }
     }
 
     // 3. GQR / SDA specialization and interprocedural dead-on-call StoreReg elimination.
-    res.gqrSpecialized = SpecializeGqr(f, ctx.gqr);
-    if (res.gqrSpecialized != 0) (void)LowerFloatPsqK(f);
-    res.sdaSpecialized = SpecializeSda(f, ctx.sda);
+    if (anyPsq) {
+        res.gqrSpecialized = SpecializeGqr(f, ctx.gqr);
+        if (res.gqrSpecialized != 0) (void)LowerFloatPsqK(f);
+    }
+    if (res.rawSdaMask != 0) res.sdaSpecialized = SpecializeSda(f, ctx.sda);
     if (ctx.readWord) {
         res.deadCallStores = EliminateDeadCallStores(f, ctx.readWord, ctx.readUser, ctx.isHooked, ctx.hookUser);
     }
-    const bool specialized = (res.gqrSpecialized | res.sdaSpecialized | res.deadCallStores) != 0;
 
-    // 4. Clean up constants, lanes, and dead values when specialization or dead-call-store removal changed f.
-    if (specialized) {
+    // 4. Lightweight post-specialization cleanup (only the passes specialization can unlock).
+    if (res.gqrSpecialized != 0 || res.sdaSpecialized != 0) {
         bool c = false;
         c |= FoldConstants(f);
-        c |= SimplifyLanes(f);
-        c |= RemoveUnreachableBlocks(f);
-        c |= CleanupPhis(f);
-        c |= ForwardRegLoads(f);
-        c |= EliminateDeadStores(f);
-        c |= EliminateCleanValues(f);
-        c |= EliminateDeadCode(f);
+        if (res.gqrSpecialized != 0) c |= SimplifyLanes(f);
+        EliminateDeadCode(f);
         if (c) {
-            bool c2 = false;
-            c2 |= FoldConstants(f);
-            c2 |= SimplifyLanes(f);
-            c2 |= CleanupPhis(f);
-            c2 |= EliminateDeadStores(f);
-            if (c2) EliminateDeadCode(f);
+            if (FoldConstants(f)) EliminateDeadCode(f);
         }
+    } else if (res.deadCallStores != 0) {
+        EliminateDeadCode(f);
     }
     // 5. Software byte-swap recognition, memory passes (once, after specialization), and compare-branch fusion.
     if (FoldBswapLoads(f)) EliminateDeadCode(f);

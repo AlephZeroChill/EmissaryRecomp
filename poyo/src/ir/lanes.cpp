@@ -13,8 +13,6 @@
 #include "ir/analysis.h"
 #include "ir/passes.h"
 
-#include <unordered_map>
-
 namespace poyo::ir {
 namespace {
 
@@ -24,13 +22,64 @@ bool IsLaneOp(Op op) {
 }
 
 struct Key {
-    Op op;
-    ValueId a, b;
+    Op op = Op::Count;
+    ValueId a = kNoValue, b = kNoValue;
     bool operator==(const Key& o) const { return op == o.op && a == o.a && b == o.b; }
 };
-struct KeyHash {
-    size_t operator()(const Key& k) const {
-        return (static_cast<size_t>(k.op) * 0x9E3779B97F4A7C15ull) ^ (static_cast<size_t>(k.a) << 20) ^ k.b;
+
+inline uint32_t HashKey(const Key& k) noexcept {
+    uint64_t h = (static_cast<uint64_t>(k.op) * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(k.a) << 20) ^ k.b;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    return static_cast<uint32_t>(h ^ (h >> 33));
+}
+
+// Flat open-addressed table mapping Key -> head of intrusive ValueId chain (zero per-entry heap allocations).
+struct LaneCseTable {
+    struct Slot {
+        Key key;
+        ValueId head = kNoValue;
+    };
+    std::vector<Slot> slots;
+    std::vector<ValueId> next;
+    uint32_t mask = 0;
+    uint32_t count = 0;
+
+    void Init(uint32_t nv, uint32_t expected) {
+        uint32_t cap = 32;
+        while (cap < expected * 2u) cap <<= 1;
+        slots.assign(cap, Slot{});
+        next.assign(nv, kNoValue);
+        mask = cap - 1;
+        count = 0;
+    }
+
+    void Grow() {
+        std::vector<Slot> old = std::move(slots);
+        const uint32_t cap = static_cast<uint32_t>(old.size()) * 2u;
+        slots.assign(cap, Slot{});
+        mask = cap - 1;
+        for (const Slot& s : old) {
+            if (s.head == kNoValue) continue;
+            for (uint32_t i = HashKey(s.key) & mask;; i = (i + 1) & mask) {
+                if (slots[i].head == kNoValue) {
+                    slots[i] = s;
+                    break;
+                }
+            }
+        }
+    }
+
+    Slot& FindOrInsert(const Key& k) {
+        if ((count + 1) * 2u > slots.size()) Grow();
+        for (uint32_t i = HashKey(k) & mask;; i = (i + 1) & mask) {
+            if (slots[i].head == kNoValue) {
+                slots[i].key = k;
+                ++count;
+                return slots[i];
+            }
+            if (slots[i].key == k) return slots[i];
+        }
     }
 };
 
@@ -51,35 +100,41 @@ void ForEachValueField(Inst& in, Fn&& fn) {
 }  // namespace
 
 bool SimplifyLanes(Function& f) {
-    bool anyLane = false;
-    for (const Block& b : f.blocks) {
+    uint32_t laneCount = 0;
+    for (const Block& b : f.blocks)
         for (ValueId v : b.insts)
-            if (IsLaneOp(f.insts[v].op)) {
-                anyLane = true;
-                break;
-            }
-        if (anyLane) break;
-    }
-    if (!anyLane) return false;
+            if (IsLaneOp(f.insts[v].op)) ++laneCount;
+    if (laneCount == 0) return false;
 
-    std::vector<ValueId> repl(f.insts.size(), kNoValue);
+    const uint32_t nv = static_cast<uint32_t>(f.insts.size());
+    std::vector<ValueId> repl(nv, kNoValue);
     bool anyRepl = false;
     auto get = [&](ValueId v) {
         if (!anyRepl) return v;
         while (v != kNoValue && v < repl.size() && repl[v] != kNoValue) v = repl[v];
         return v;
     };
-    const std::vector<BlockId> rpo = ReversePostOrder(f);
-    const Dominators dom = ComputeDominators(f);
-    std::vector<BlockId> blockOf(f.insts.size(), kNoBlock);
-    std::unordered_map<Key, std::vector<ValueId>, KeyHash> seen;
-    seen.reserve(64);
+    const bool singleBlock = f.blocks.size() == 1;
+    std::vector<BlockId> rpo;
+    Dominators dom;
+    std::vector<BlockId> blockOf;
+    if (!singleBlock) {
+        rpo = ReversePostOrder(f);
+        dom = ComputeDominators(f);
+        blockOf.assign(nv, kNoBlock);
+    }
+    const BlockId zero = 0;
+    const BlockId* blkData = singleBlock ? &zero : rpo.data();
+    const size_t blkCount = singleBlock ? 1 : rpo.size();
+    LaneCseTable seen;
+    seen.Init(nv, laneCount);
     bool changed = false;
 
-    for (BlockId bl : rpo) {
+    for (size_t bi = 0; bi < blkCount; ++bi) {
+        const BlockId bl = blkData[bi];
         for (ValueId v : f.blocks[bl].insts) {
             Inst& in = f.insts[v];
-            blockOf[v] = bl;
+            if (!singleBlock) blockOf[v] = bl;
             if (in.op == Op::Phi) continue;
             // Operands through the replacements made so far (defs dominate uses, and RPO visits defs first).
             if (anyRepl) ForEachValueField(in, [&](ValueId& p) { p = get(p); });
@@ -150,15 +205,24 @@ bool SimplifyLanes(Function& f) {
             if (repl[v] != kNoValue) continue;
 
             // CSE: an identical lane op whose block dominates this one (an earlier one in this block included).
-            auto& list = seen[Key{in.op, in.a, in.b}];
+            LaneCseTable::Slot& slot = seen.FindOrInsert(Key{in.op, in.a, in.b});
             ValueId found = kNoValue;
-            for (ValueId w : list)
-                if (dom.Dominates(blockOf[w], bl)) {
-                    found = w;
-                    break;
+            if (singleBlock) {
+                found = slot.head;
+            } else {
+                for (ValueId w = slot.head; w != kNoValue; w = seen.next[w]) {
+                    if (dom.Dominates(blockOf[w], bl)) {
+                        found = w;
+                        break;
+                    }
                 }
-            if (found != kNoValue) replace(found);
-            else list.push_back(v);
+            }
+            if (found != kNoValue) {
+                replace(found);
+            } else {
+                seen.next[v] = slot.head;
+                slot.head = v;
+            }
         }
     }
     if (!changed) return false;

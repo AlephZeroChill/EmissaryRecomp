@@ -16,8 +16,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #if defined(__linux__)
 #include <fcntl.h>
@@ -117,7 +115,7 @@ Bus Runtime::MakeBus(void* user, bool entry) const noexcept {
 }
 
 EngineCounters Runtime::counters() const noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     return counters_;
 }
 
@@ -301,8 +299,8 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         r.codeOffset = code.offset;
         r.validity = validity;
         r.original = original;
-        r.unspecGqrMask = static_cast<uint8_t>(pres.rawGqrMask & ~f.gqrMask);
-        r.unspecSdaMask = static_cast<uint8_t>(pres.rawSdaMask & ~f.sdaMask);
+        r.unspecGqrMask = static_cast<uint8_t>(pres.rawGqrMask & ~pctx.gqr.usable);
+        r.unspecSdaMask = static_cast<uint8_t>(pres.rawSdaMask & ~pctx.sda.usable);
         GqrDependLocked(r, f.gqrMask);
         SdaDependLocked(r, f.sdaMask);
         RegisterLocked(id, f.code);
@@ -331,8 +329,9 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
                 rec.unspecGqrMask = r.unspecGqrMask;
                 rec.unspecSdaMask = r.unspecSdaMask;
                 Persist(rec);
-            } else
+            } else {
                 ++counters_.unportable;
+            }
         }
         return &r;
     }
@@ -707,20 +706,20 @@ uint32_t Runtime::PublishHookLocked(uint32_t canon, HookEntry& h) noexcept {
 // Engine API
 
 void Runtime::InvalidateRange(uint32_t address, uint32_t size) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     InvalidateLocked(address, size, kNil);
 }
 
 void Runtime::InvalidateIfChanged(uint32_t address, uint32_t size) noexcept {
     if (size == 0 || !memory_->AnyPolicy(address, size, layout::kPolicyCode) || !memory_->TestCode(address, size))
         return;
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     InvalidateLocked(address, size, kNil, /*onlyIfChanged=*/true);
 }
 
 void Runtime::Write(uint32_t address, const void* data, uint32_t size) noexcept {
     if (size == 0) return;
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     if (memory_->AnyPolicy(address, size, layout::kPolicyCode)) {
         const uint8_t* in = static_cast<const uint8_t*>(data);
         const uint8_t* base = memory_->base();
@@ -734,7 +733,7 @@ void Runtime::Write(uint32_t address, const void* data, uint32_t size) noexcept 
 
 void Runtime::WriteDeferred(uint32_t address, const void* data, uint32_t size) noexcept {
     if (size == 0) return;
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     memory_->Write(address, data, size);
 }
 
@@ -745,6 +744,7 @@ Runtime::HookEntry* Runtime::FindHookLocked(uint32_t canon) noexcept {
 }
 
 void Runtime::PublishHooksLocked() noexcept {
+    hookPcsSnap_.reset();
     if (hooks_.size() == 0) {
         hookSnap_.store(nullptr, std::memory_order_release);
         return;
@@ -794,7 +794,7 @@ void Runtime::SetLeafHook(uint32_t pc, HookFn fn, void* user) noexcept { SetHook
 
 void Runtime::SetHookImpl(uint32_t pc, HookFn fn, void* user, bool leaf) noexcept {
     if (!fn) return ClearHook(pc);
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     const uint32_t canon = guest::Canonical(pc) & ~3u;
     uint32_t oldStub = 0;
     uint32_t i = hooks_.Find(canon);
@@ -822,7 +822,7 @@ void Runtime::SetHookImpl(uint32_t pc, HookFn fn, void* user, bool leaf) noexcep
 }
 
 void Runtime::ClearHook(uint32_t pc) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     const uint32_t canon = guest::Canonical(pc) & ~3u;
     const uint32_t i = hooks_.Find(canon);
     if (i == FlatMap::kNone) return;
@@ -890,7 +890,7 @@ void Runtime::RequestStop() noexcept {
     if (!backend_) return;
     // Compiled code only reaches PoyoRtLookup (where the stop is seen) through a dispatch entry of 0, so every
     // published entry goes back to 0; lookups republish them.
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     for (const std::unique_ptr<Region>& r : regions_)
         if (r && r->live && r->codeOffset != kNoCode) UnpublishLocked(r->canon, r->codeOffset);
     hooks_.ForEach([&](uint32_t canon, uint32_t idx) {
@@ -900,7 +900,7 @@ void Runtime::RequestStop() noexcept {
 }
 
 void Runtime::Flush() noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     KillAllLocked();
     if (active_.load(std::memory_order_seq_cst) == 0) {
         ReclaimLocked();
@@ -928,7 +928,7 @@ bool Runtime::SlowStore(Entry* e, uint32_t address, const uint8_t* bytes, uint32
         return false;
     }
     if (!guest::IsRam(address) && !guest::IsRam(last)) return false;  // unbacked space: dropped, no lock needed
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     bool hit = false;
     if (memory_->AnyPolicy(address, size, layout::kPolicyCode)) {
         // Guest stores to code pages (notably Gecko codehandlers rewriting identical patches every frame): if every
@@ -996,14 +996,14 @@ void Runtime::SlowStoreRuntime(void* user, uint32_t address, const uint8_t* byte
 void Runtime::InvalidateEntry(void* user, uint32_t address, uint32_t size) noexcept {
     Runtime* rt = static_cast<Entry*>(user)->rt;
     if (size == 0 || !rt->memory_->AnyPolicy(address, size, layout::kPolicyCode)) return;
-    std::lock_guard<std::mutex> lock(rt->mutex_);
+    auto lock = rt->LockForeground();
     rt->InvalidateLocked(address, size, kNil, /*onlyIfChanged=*/true);
 }
 
 void Runtime::InvalidateRuntime(void* user, uint32_t address, uint32_t size) noexcept {
     Runtime* rt = static_cast<Runtime*>(user);
     if (size == 0 || !rt->memory_->AnyPolicy(address, size, layout::kPolicyCode)) return;
-    std::lock_guard<std::mutex> lock(rt->mutex_);
+    auto lock = rt->LockForeground();
     rt->InvalidateLocked(address, size, kNil, /*onlyIfChanged=*/true);
 }
 

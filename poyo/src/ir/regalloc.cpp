@@ -117,21 +117,53 @@ std::vector<uint8_t> StateResident(const Function& f, const std::vector<BlockId>
             if (inst.op == Op::LoadReg && emitted[v] && StateRematReg(static_cast<Reg>(inst.imm))) ok[v] = any = true;
         }
     if (!any) return ok;
-    const StateValues sv = ComputeStateValues(f);
-    std::vector<ValueId> known(kRegCount);
+    ValueId known[kRegCount];
     auto check = [&](ValueId u) {
         if (u < nv && ok[u] && known[f.insts[u].imm] != u) ok[u] = 0;
     };
-    for (BlockId b : order) {
-        const ValueId* in = sv.InRow(b);
-        std::copy(in, in + kRegCount, known.begin());
-        for (ValueId v : f.blocks[b].insts) {
+    if (f.blocks.size() == 1) {
+        std::fill_n(known, kRegCount, kNoValue);
+        const Block& blk = f.blocks[0];
+        for (ValueId v : blk.insts) {
             if (f.insts[v].op != Op::Phi && emitted[v]) {
                 ValueId ops[3];
                 const uint32_t n = EffectiveOperands(f, v, ops);
                 for (uint32_t i = 0; i < n; ++i) check(ops[i]);
             }
-            StateTransfer(f, v, known.data());
+            StateTransfer(f, v, known);
+        }
+        // Check self-loop phi args if block 0 loops back to itself.
+        const uint32_t k = PredIndex(f, 0, 0);
+        if (k != ~0u) {
+            for (ValueId v : blk.insts) {
+                const Inst& phi = f.insts[v];
+                if (phi.op != Op::Phi) break;
+                if (emitted[v] && k < phi.a) check(f.phiArgs[phi.imm + k]);
+            }
+        }
+        return ok;
+    }
+    const StateValues sv = ComputeStateValues(f);
+    if (sv.nregs == 0) {
+        std::fill(ok.begin(), ok.end(), 0);
+        return ok;
+    }
+    auto checkCompact = [&](ValueId u) {
+        if (u < nv && ok[u]) {
+            const uint8_t s = sv.slotOf[f.insts[u].imm];
+            if (s == StateValues::kUntouched || known[s] != u) ok[u] = 0;
+        }
+    };
+    for (BlockId b : order) {
+        const ValueId* in = sv.InRow(b);
+        std::copy(in, in + sv.nregs, known);
+        for (ValueId v : f.blocks[b].insts) {
+            if (f.insts[v].op != Op::Phi && emitted[v]) {
+                ValueId ops[3];
+                const uint32_t n = EffectiveOperands(f, v, ops);
+                for (uint32_t i = 0; i < n; ++i) checkCompact(ops[i]);
+            }
+            StateTransferCompact(f, v, sv, known);
         }
         // Phi arguments are read by the edge moves, after the terminator.
         BlockId succ[2];
@@ -143,7 +175,7 @@ std::vector<uint8_t> StateResident(const Function& f, const std::vector<BlockId>
             for (ValueId v : s.insts) {
                 const Inst& phi = f.insts[v];
                 if (phi.op != Op::Phi) break;
-                if (emitted[v] && k < phi.a) check(f.phiArgs[phi.imm + k]);
+                if (emitted[v] && k < phi.a) checkCompact(f.phiArgs[phi.imm + k]);
             }
         }
     }
@@ -243,6 +275,9 @@ HomeInfo HomeCandidates(const Function& f, const std::vector<BlockId>& order, co
     };
     // Block summaries (needIn = gen | (needOut & ~kill)), then a fixed point over blocks only.
     std::vector<Bits> gen(nb), kill(nb), needIn(nb), needOut(nb);
+    std::vector<uint32_t> orderPos(nb, ~0u);
+    for (uint32_t i = 0; i < order.size(); ++i) orderPos[order[i]] = i;
+    bool hasBackEdge = false;
     for (BlockId b : order) {
         Bits g, k;
         const std::vector<ValueId>& insts = f.blocks[b].insts;
@@ -263,6 +298,13 @@ HomeInfo HomeCandidates(const Function& f, const std::vector<BlockId>& order, co
         gen[b] = g;
         kill[b] = k;
         needIn[b] = g;
+        if (!hasBackEdge) {
+            BlockId succ[2];
+            const uint32_t ns = Successors(f, b, succ);
+            const uint32_t bp = orderPos[b];
+            for (uint32_t si = 0; si < ns; ++si)
+                if (succ[si] < nb && orderPos[succ[si]] <= bp) hasBackEdge = true;
+        }
     }
     for (bool changed = true; changed;) {
         changed = false;
@@ -282,54 +324,68 @@ HomeInfo HomeCandidates(const Function& f, const std::vector<BlockId>& order, co
                 }
             }
         }
+        if (!hasBackEdge) break;
     }
     auto needs = [](const Bits& n, uint32_t r) { return (n.w[r / 64] >> (r % 64)) & 1; };
     // Walk each block backward with both the State need and the live values: drop candidates whose field is needed
     // right after their definition (a) or written while they are live (b), and record interfering pairs. LoadRegs
     // keep their candidate: whether one may live in State is StateValues' call (StateResident), and the pairs it is
-    // part of must stay recorded. The live candidates of each register are kept in a list next to the live set, so
-    // a StoreReg or a definition looks at the few live values sharing its register, not at every live value.
+    // part of must stay recorded. The live candidates of each register are kept in an intrusive doubly-linked list
+    // indexed by ValueId (zero per-register heap allocations).
     BitSet cur;
-    std::vector<std::vector<ValueId>> liveBy(kRegCount);
-    std::vector<uint32_t> listed(nv, kNoHome);  // the list a live candidate sits in
-    std::vector<uint32_t> at(nv, 0);            // and its index there
-    std::vector<uint32_t> touched;
+    ValueId headBy[kRegCount];
+    std::fill_n(headBy, kRegCount, kNoValue);
+    std::vector<ValueId> prevLive(nv, kNoValue);
+    std::vector<ValueId> nextLive(nv, kNoValue);
+    std::vector<uint32_t> listed(nv, kNoHome);  // the register list a live candidate sits in
+    uint32_t touched[kRegCount];
+    uint8_t isTouched[kRegCount] = {};
+    uint32_t nTouched = 0;
     auto makeLive = [&](ValueId u) {
         if (cur.Test(u)) return;
         cur.Set(u);
-        if (home[u] == kNoHome) return;
-        std::vector<ValueId>& l = liveBy[home[u]];
-        if (l.empty()) touched.push_back(home[u]);
-        listed[u] = home[u];
-        at[u] = static_cast<uint32_t>(l.size());
-        l.push_back(u);
+        const uint32_t r = home[u];
+        if (r == kNoHome) return;
+        const ValueId h = headBy[r];
+        if (!isTouched[r]) {
+            isTouched[r] = 1;
+            touched[nTouched++] = r;
+        }
+        if (h != kNoValue) prevLive[h] = u;
+        prevLive[u] = kNoValue;
+        nextLive[u] = h;
+        headBy[r] = u;
+        listed[u] = r;
     };
     auto makeDead = [&](ValueId u) {
         if (!cur.Test(u)) return;
         cur.Clear(u);
-        if (listed[u] == kNoHome) return;
-        std::vector<ValueId>& l = liveBy[listed[u]];
-        const ValueId last = l.back();
-        l[at[u]] = last;
-        at[last] = at[u];
-        l.pop_back();
+        const uint32_t r = listed[u];
+        if (r == kNoHome) return;
+        const ValueId pr = prevLive[u];
+        const ValueId nx = nextLive[u];
+        if (pr != kNoValue) nextLive[pr] = nx;
+        else headBy[r] = nx;
+        if (nx != kNoValue) prevLive[nx] = pr;
         listed[u] = kNoHome;
     };
     auto conflictsWithLive = [&](ValueId v) {
         const uint32_t r = home[v];
         const bool loadReg = f.insts[v].op == Op::LoadReg;
-        for (ValueId u : liveBy[r])
+        for (ValueId u = headBy[r]; u != kNoValue; u = nextLive[u])
             if (u != v && home[u] == r && !(loadReg && f.insts[u].op == Op::LoadReg)) info.conflicts.emplace_back(v, u);
     };
     cur.Resize(nv);
     for (BlockId b : order) {
-        for (uint32_t r : touched) {
-            for (ValueId u : liveBy[r]) listed[u] = kNoHome;
-            liveBy[r].clear();
+        for (uint32_t ti = 0; ti < nTouched; ++ti) {
+            const uint32_t r = touched[ti];
+            for (ValueId u = headBy[r]; u != kNoValue; u = nextLive[u]) listed[u] = kNoHome;
+            headBy[r] = kNoValue;
+            isTouched[r] = 0;
         }
-        touched.clear();
+        nTouched = 0;
         std::fill(cur.words.begin(), cur.words.end(), 0);
-        live.liveOut[b].ForEach([&](uint32_t u) { makeLive(u); });
+        live.ForEachOut(b, [&](uint32_t u) { makeLive(u); });
         Bits n = needOut[b];
         const std::vector<ValueId>& insts = f.blocks[b].insts;
         for (size_t j = insts.size(); j-- > 0;) {
@@ -348,7 +404,7 @@ HomeInfo HomeCandidates(const Function& f, const std::vector<BlockId>& order, co
             if (home[v] != kNoHome) conflictsWithLive(v);
             if (inst.op == Op::StoreReg && StateRematReg(static_cast<Reg>(inst.imm))) {
                 const uint32_t r = static_cast<uint32_t>(inst.imm);
-                for (ValueId u : liveBy[r])
+                for (ValueId u = headBy[r]; u != kNoValue; u = nextLive[u])
                     if (home[u] == r && u != inst.a && f.insts[u].op != Op::LoadReg) home[u] = kNoHome;
             } else if (inst.flags & kFlagBarrier) {
                 cur.ForEach([&](uint32_t u) {
@@ -475,9 +531,13 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
     for (BlockId b : out.order) reachable[b] = 1;
     std::vector<uint32_t> pos(nv, 0);
     std::vector<ValueId> linear;  // non-phi instructions in order
+    linear.reserve(nv);
     std::vector<uint32_t> callPos;
-    std::array<std::vector<uint32_t>, 64> clobberPos[2];
-    uint64_t anyClobber[2] = {0, 0};
+    struct ClobberAt {
+        uint32_t pos;
+        uint64_t mask;
+    };
+    std::vector<ClobberAt> clobbers[2];
     uint32_t p = 0;
     for (BlockId b : out.order) {
         p += 2;
@@ -495,14 +555,8 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
                 if (target.IsCall(op)) callPos.push_back(p);
                 const uint64_t ci = target.clobberInt[static_cast<size_t>(op)];
                 const uint64_t cv = target.clobberVec[static_cast<size_t>(op)];
-                if (ci) {
-                    anyClobber[0] |= ci;
-                    for (uint64_t m = ci; m; m &= m - 1) clobberPos[0][std::countr_zero(m)].push_back(p);
-                }
-                if (cv) {
-                    anyClobber[1] |= cv;
-                    for (uint64_t m = cv; m; m &= m - 1) clobberPos[1][std::countr_zero(m)].push_back(p);
-                }
+                if (ci) clobbers[0].push_back({p, ci});
+                if (cv) clobbers[1].push_back({p, cv});
             }
         }
         blockEnd[b] = p;
@@ -533,8 +587,8 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
             const uint32_t n = EffectiveOperands(f, v, ops);
             for (uint32_t i = 0; i < n; ++i) use(ops[i], pos[v]);
         }
-        live.liveIn[b].ForEach([&](uint32_t v) { end[v] = std::max(end[v], blockStart[b]); });
-        live.liveOut[b].ForEach([&](uint32_t v) { end[v] = std::max(end[v], blockEnd[b]); });
+        live.ForEachIn(b, [&](uint32_t v) { end[v] = std::max(end[v], blockStart[b]); });
+        live.ForEachOut(b, [&](uint32_t v) { end[v] = std::max(end[v], blockEnd[b]); });
     }
 
     const std::vector<uint8_t> inState = StateResident(f, out.order, emitted);
@@ -574,12 +628,11 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
         if (f.insts[v].op == Op::LoadReg && iv.inState) iv.home = static_cast<uint32_t>(f.insts[v].imm);
         const auto it = std::upper_bound(callPos.begin(), callPos.end(), iv.start);
         iv.needCallee = it != callPos.end() && *it < iv.end;
-        const int ci = static_cast<int>(iv.cls);
-        for (uint64_t m = anyClobber[ci]; m; m &= m - 1) {
-            const uint32_t r = static_cast<uint32_t>(std::countr_zero(m));
-            const auto& cp = clobberPos[ci][r];
-            const auto cit = std::lower_bound(cp.begin(), cp.end(), iv.start);
-            if (cit != cp.end() && *cit <= iv.end) iv.forbidden |= uint64_t{1} << r;
+        const auto& cl = clobbers[static_cast<int>(iv.cls)];
+        if (!cl.empty()) {
+            auto cit = std::lower_bound(cl.begin(), cl.end(), iv.start,
+                                        [](const ClobberAt& c, uint32_t s) { return c.pos < s; });
+            for (; cit != cl.end() && cit->pos <= iv.end; ++cit) iv.forbidden |= cit->mask;
         }
         intervals.push_back(iv);
     }
@@ -869,7 +922,7 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
                 pending.push_back(Move{from, to, phi.type, arg});
             }
             if (pending.empty()) continue;
-            live.liveIn[succ[si]].ForEach([&](uint32_t v) { markLoc(out.loc[v]); });
+            live.ForEachIn(succ[si], [&](uint32_t v) { markLoc(out.loc[v]); });
             EdgeMoves e;
             e.from = b;
             e.succ = si;

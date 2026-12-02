@@ -33,6 +33,7 @@
 #include "ir/helpers.h"
 #include "ir/ir.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -41,6 +42,7 @@ namespace poyo::ir {
 class Builder {
 public:
     explicit Builder(uint32_t entryPc);
+    void Reserve(size_t instHint, size_t blockHint = 0);
 
     // --- blocks
     BlockId Entry() const { return 0; }
@@ -209,21 +211,22 @@ public:
     Function Finish();
 
 private:
+    using RegArray = std::array<ValueId, kRegCount>;
     struct BlockState {
         bool sealed = false;
-        bool hasBarrier = false;          // a barrier was emitted in this block
-        bool visiting = false;            // EntryValue is recursing through this single-predecessor block
-        ValueId lastBarrier = kNoValue;   // the most recent barrier inst (lazy LoadRegs go right after it)
-        std::vector<ValueId> currentDef;  // per Reg: value at the end of what is built so far (kNoValue: unknown)
-        std::vector<ValueId> entryDef;    // per Reg: value at block entry (memo)
+        bool hasBarrier = false;         // a barrier was emitted in this block
+        bool visiting = false;           // EntryValue is recursing through this single-predecessor block
+        ValueId lastBarrier = kNoValue;  // the most recent barrier inst (lazy LoadRegs go right after it)
+        RegArray currentDef;             // per Reg: value at the end of what is built so far (kNoValue: unknown)
+        RegArray entryDef;               // per Reg: value at block entry (memo)
         std::vector<std::pair<Reg, ValueId>> incompletePhis;
     };
     struct FlushPoint {
         BlockId block;
-        ValueId at;                     // the barrier or terminator the StoreRegs go before
+        ValueId at;             // the barrier or terminator the StoreRegs go before
         bool terminator;
-        bool barrierBefore;             // the block had an earlier barrier
-        std::vector<ValueId> snapshot;  // currentDef at that moment (barriers only)
+        bool barrierBefore;     // the block had an earlier barrier
+        uint32_t snapshotIdx;   // index into barrierSnapshots_ (barriers only)
     };
     struct PhiState {
         Reg reg;
@@ -254,9 +257,11 @@ private:
     Function f_;
     std::vector<BlockState> blocks_;
     std::vector<FlushPoint> flushes_;
+    std::vector<RegArray> barrierSnapshots_;
     std::vector<PhiState> phis_;       // indexed by Inst::imm of Phi insts while building
     std::vector<ValueId> forward_;     // per value: replacement (removed phis), kNoValue if none
-    std::vector<uint8_t> modified_;    // per Reg: Set somewhere
+    std::array<uint8_t, kRegCount> modified_{};  // per Reg: Set somewhere
+    std::vector<uint32_t> modifiedRegs_;         // compact list of modified Reg indices
     std::vector<uint32_t> codeWords_;  // NoteCode pcs
     BlockId cur_ = 0;
     bool finished_ = false;

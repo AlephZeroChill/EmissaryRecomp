@@ -265,7 +265,7 @@ bool Verify(const Function& f, std::string* error) {
         if (!f.blocks[b].barrierEntry || !dom.Reachable(b)) continue;
         bool any = false;
         ValueId first = kNoValue;
-        live.liveIn[b].ForEach([&](uint32_t v) {
+        live.ForEachIn(b, [&](uint32_t v) {
             if (!any) first = v;
             any = true;
         });

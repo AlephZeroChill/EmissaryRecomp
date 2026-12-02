@@ -109,7 +109,7 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
     s.scratch[abi::kSlotFlags] = 0;
     PipeBegin(e);
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(activeMu_);
         RegisterActivationLocked(e);
         active_.fetch_add(1, std::memory_order_seq_cst);
     }
@@ -128,10 +128,15 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
     }
     PipeDrain(e);  // the embedder looks after Run / Call returns (engine.h ordering rule)
 
+    bool lastActive = false;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(activeMu_);
         UnregisterActivationLocked(e);
-        if (active_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+        lastActive = active_.fetch_sub(1, std::memory_order_seq_cst) == 1;
+    }
+    if (lastActive || !backend_) {
+        auto lock = LockForeground();
+        if (active_.load(std::memory_order_seq_cst) == 0) {
             // No activation left anywhere: safe to prune retired hook snapshots and reclaim arenas.
             if (hookSnaps_.size() > 1) {
                 const HookSnapshot* cur = hookSnap_.load(std::memory_order_relaxed);
@@ -165,7 +170,25 @@ POYO_NO_SANITIZE("function") uint32_t Runtime::EnterNative(Entry& e, State& s, u
 }
 
 uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) noexcept {
-    std::unique_lock<std::mutex> lock(mutex_);
+    // Lock-free fast path for already-compiled, unhooked native regions (avoids mutex_ on HLE -> guest Call bursts).
+    if (!original && !StopRequested(e) && !reclaiming_.load(std::memory_order_relaxed)) {
+        const uint32_t aligned = pc & ~3u;
+        if (aligned == abi::kSentinelPc) return stubs_.sentinelStub;
+        if (guest::IsFetchable(aligned)) {
+            const uint32_t canon = guest::Canonical(aligned);
+            const uint32_t offset = ObserveOffset(memory_->DispatchEntry(canon));
+            if (offset != 0 && offset != stubs_.hookStub && offset != stubs_.sentinelStub) {
+                HookEntry tmp{nullptr, nullptr, false};
+                const HookSnapshot* snap = hookSnap_.load(std::memory_order_acquire);
+                if (!snap || !snap->Find(canon, &tmp)) {
+                    e.hasFrames.store(1, std::memory_order_release);
+                    if (TryEnterCodeFast(e, s)) return offset;
+                    e.hasFrames.store(0, std::memory_order_release);
+                }
+            }
+        }
+    }
+    auto lock = LockForeground();
     WaitWorldLocked(lock);
     const uint32_t offset = original ? OriginalLocked(lock, e, s, pc) : LookupLocked(lock, e, s, pc, /*fromDrive=*/true);
     if (e.pending == Pending::None && offset != stubs_.sentinelStub && offset != stubs_.hookStub) {
@@ -180,7 +203,7 @@ uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) no
 bool Runtime::CallHook(Entry& e, State& s, uint32_t pc, HookResult* result) noexcept {
     HookEntry hook{nullptr, nullptr};
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        auto lock = LockForeground();
         if (const HookEntry* h = FindHookLocked(guest::Canonical(pc) & ~3u)) hook = *h;
     }
     if (!hook.fn) return false;
@@ -317,7 +340,7 @@ bool Runtime::IrLoop(Entry& e, State& s, uint32_t pc, bool original, RunResult* 
             {
                 // No compiled code of this activation runs here (IR frames are C++ data holding references): a
                 // boundary, where a pending reclaim may run.
-                std::unique_lock<std::mutex> lock(mutex_);
+                auto lock = LockForeground();
                 WaitWorldLocked(lock);
                 if (reclaimPending_) {
                     ReclaimWorldLocked(lock);
@@ -450,7 +473,7 @@ uint32_t Runtime::LookupFromCode(Entry& e, State& s, uint32_t pc) noexcept {
     // The frames' bounds first, then the lock: a reclaiming thread reads them once this activation stopped running.
     e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
     e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
-    std::unique_lock<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     LeaveCodeLocked(lock, e);
     const uint32_t offset = LookupLocked(lock, e, s, pc);
     EnterCodeLocked(e);  // also for the exit stub: the frames exist until the trampoline returns
@@ -472,7 +495,7 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
         // Rare RunOriginal / ContinueAt / Exit fallback: leave code under the lock and resolve normally.
         e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
         e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
-        std::unique_lock<std::mutex> lock(mutex_);
+        auto lock = LockForeground();
         LeaveCodeLocked(lock, e);
         uint32_t offset = 0;
         switch (result) {
@@ -498,7 +521,7 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
     LeaveCodeFast(e);
     if (!hook.fn) {
         // Hook was cleared (or snapshot raced with SetHook): take the lock and resolve canonically.
-        std::unique_lock<std::mutex> lock(mutex_);
+        auto lock = LockForeground();
         WaitWorldLocked(lock);
         if (const HookEntry* h = FindHookLocked(canon)) {
             hook = *h;
@@ -517,7 +540,7 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
     isa::ApplyFpscr(s.fpscr);
     // Lock-free return fast path: asymmetric barrier handshake with ReclaimWorldLocked + seqlock GQR verification.
     if (result == HookResult::Return && TryEnterCodeFast(e, s)) return 0;  // guest return
-    std::unique_lock<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     WaitWorldLocked(lock);
     uint32_t offset = 0;  // a guest return
     switch (result) {
@@ -546,7 +569,7 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
 uint32_t Runtime::LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint32_t hookResult) noexcept {
     e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
     e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
-    std::unique_lock<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     LeaveCodeLocked(lock, e);
     WaitWorldLocked(lock);
     uint32_t offset = 0;
@@ -598,6 +621,7 @@ void Runtime::AsymBarrierSlow() noexcept {
 }
 
 uint32_t Runtime::RunningCountLocked() const noexcept {
+    std::lock_guard<std::mutex> activeLock(activeMu_);
     uint32_t count = 0;
     for (const Entry* a = activations_; a; a = a->nextActive)
         if (a->inCode.load(std::memory_order_acquire) != 0) ++count;
@@ -614,7 +638,7 @@ void Runtime::LeaveCodeFast(Entry& e) noexcept {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (!reclaiming_.load(std::memory_order_seq_cst)) [[likely]] return;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     if (RunningCountLocked() == 0) worldCv_.notify_all();
 }
 
@@ -665,9 +689,12 @@ void Runtime::ReclaimWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
     worldCv_.wait(lock, [&] { return RunningCountLocked() == 0; });
     uint64_t frames = 0;
     bool any = false;
-    for (const Entry* a = activations_; a; a = a->nextActive) {
-        any = true;
-        if (a->hasFrames.load(std::memory_order_acquire) != 0 && exec_) frames += RewriteFramesLocked(*a);
+    {
+        std::lock_guard<std::mutex> activeLock(activeMu_);
+        for (const Entry* a = activations_; a; a = a->nextActive) {
+            any = true;
+            if (a->hasFrames.load(std::memory_order_acquire) != 0 && exec_) frames += RewriteFramesLocked(*a);
+        }
     }
     if (hookSnaps_.size() > 1) {
         const HookSnapshot* cur = hookSnap_.load(std::memory_order_relaxed);

@@ -35,9 +35,39 @@
 #include <cinttypes>
 #include <cstddef>
 #include <cstdio>
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/resource.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace poyo::rt {
 namespace {
+
+uint32_t AvailableHardwareThreads() noexcept {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (::sched_getaffinity(0, sizeof set, &set) == 0) {
+        const int n = CPU_COUNT(&set);
+        if (n > 0) return static_cast<uint32_t>(n);
+    }
+#endif
+    const uint32_t hw = std::thread::hardware_concurrency();
+    return hw > 0 ? hw : 1u;
+}
+
+void LowerWorkerPriority() noexcept {
+#if defined(__linux__)
+    (void)::setpriority(PRIO_PROCESS, 0, 10);
+#elif defined(_WIN32)
+    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
 
 constexpr uint32_t kCacheFormat = 8;
 // Each worker compiles one region at a time into a small reusable scratch arena and passes the engine arena's full
@@ -339,7 +369,7 @@ void Runtime::FlushDiskCache() noexcept {
 CompileStats Runtime::GetCompileStats() const noexcept {
     CompileStats s;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        auto lock = LockForeground();
         s.compiled = counters_.nativeRegions - counters_.diskLoaded;
         s.precompiled = counters_.precompiled;
         s.diskLoaded = counters_.diskLoaded;
@@ -364,8 +394,16 @@ void Runtime::Precompile(const uint32_t* pcs, size_t count) noexcept {
     if (count == 0) return;
     std::lock_guard<std::mutex> lock(poolMu_);
     if (poolStop_) return;
-    for (size_t i = 0; i < count; ++i)
-        if (!(pcs[i] & 3u) && guest::IsFetchable(pcs[i])) jobs_.push_back(pcs[i]);
+    // Small batches (e.g. a just-linked scene, fighter, or stage module) preempt large monolith backlogs, while large
+    // batches append in FIFO order so boot/core code finishes ahead of later multi-megabyte gameplay modules.
+    constexpr size_t kPreemptMax = 2048;
+    if (count <= kPreemptMax) {
+        for (size_t i = count; i-- > 0;)
+            if (!(pcs[i] & 3u) && guest::IsFetchable(pcs[i])) jobs_.push_front(pcs[i]);
+    } else {
+        for (size_t i = 0; i < count; ++i)
+            if (!(pcs[i] & 3u) && guest::IsFetchable(pcs[i])) jobs_.push_back(pcs[i]);
+    }
     StartWorkersLocked();
     poolWake_.notify_all();
 }
@@ -379,8 +417,11 @@ void Runtime::StartWorkersLocked() noexcept {
     if (!workers_.empty()) return;
     uint32_t n = options_.compileThreads;
     if (n == 0) {
-        const uint32_t hw = std::thread::hardware_concurrency();
-        n = hw > 1 ? hw - 1 : 1;
+        // Keep background compilation conservative so it never starves the game, GPU, or audio threads on 4-8 core
+        // machines (1 thread on <=7 cores, 2 threads on 8+ cores). Callers wanting aggressive offline AOT can set
+        // compileThreads explicitly.
+        const uint32_t avail = AvailableHardwareThreads();
+        n = avail >= 8 ? 2u : 1u;
     }
     n = std::min<uint32_t>(n, 16);
     for (uint32_t i = 0; i < n; ++i) workerState_.push_back(std::make_unique<Worker>());
@@ -405,6 +446,7 @@ void Runtime::StopWorkers() noexcept {
 }
 
 void Runtime::WorkerLoop(Worker* w) noexcept {
+    LowerWorkerPriority();
     std::unique_lock<std::mutex> lock(poolMu_);
     for (;;) {
         poolWake_.wait(lock, [&] { return poolStop_ || !jobs_.empty(); });
@@ -430,8 +472,9 @@ struct Runtime::Snapshot {
     Bus bus;
     uint32_t from = 0;
     uint32_t to = 0;
-    std::vector<uint32_t> hooks;        // canonical hooked pcs, sorted (WithHooks)
+    std::shared_ptr<const std::vector<uint32_t>> hooks;  // canonical hooked pcs, sorted (WithHooks)
     std::vector<CalleePrefix> callees;  // 16-word prefixes of direct branch/call targets outside [from, to)
+    std::vector<uint32_t> tmpTargets;   // reusable scratch for CalleePrefix collection
 
     static bool ReadWord(void* u, uint32_t addr, uint32_t* outWord) noexcept {
         const auto& s = *static_cast<const Snapshot*>(u);
@@ -453,14 +496,18 @@ struct Runtime::Snapshot {
     }
 };
 
+Runtime::Worker::Worker() noexcept : snap(std::make_unique<Snapshot>()) {}
+Runtime::Worker::~Worker() noexcept = default;
+
 bool Runtime::SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, frontend::RegionShape& shape,
                              Snapshot& snap, bool* present) noexcept {
     const uint32_t canon = guest::Canonical(pc);
     *present = FindHookLocked(canon) != nullptr || stagedMap_.Find(canon) != FlatMap::kNone ||
                pcMap_.Find(canon) != FlatMap::kNone;
     if (*present) return false;
-    snap.hooks = hookPcs_;
-    if (!frontend::DiscoverRegion(bus_, pc, WithHooks(opt, snap.hooks), shape) || shape.code.empty()) return false;
+    if (!hookPcsSnap_) hookPcsSnap_ = std::make_shared<std::vector<uint32_t>>(hookPcs_);
+    snap.hooks = hookPcsSnap_;
+    if (!frontend::DiscoverRegion(bus_, pc, WithHooks(opt, *snap.hooks), shape) || shape.code.empty()) return false;
     // The span of the decoded words with a margin, in one window-contiguous piece (else: no snapshot).
     constexpr uint32_t kMargin = 256;
     constexpr uint32_t kMaxSpan = 16u << 20;
@@ -481,7 +528,8 @@ bool Runtime::SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, fr
     // identically in worker compiles as in on-demand compiles.
     snap.callees.clear();
     {
-        std::vector<uint32_t> targets;
+        auto& targets = snap.tmpTargets;
+        targets.clear();
         size_t wi = 0;
         for (const ir::CodeRange& cr : shape.code) {
             for (uint32_t a = cr.start; a != cr.end && wi < shape.words.size(); a += 4u, ++wi) {
@@ -499,7 +547,8 @@ bool Runtime::SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, fr
                     continue;
                 }
                 if (target >= from && to - from >= 64u && target <= to - 64u) continue;
-                if (!guest::IsRam(target) || InSortedHooks(&snap.hooks, target)) continue;
+                if (!guest::IsRam(target) || InSortedHooks(const_cast<std::vector<uint32_t>*>(snap.hooks.get()), target))
+                    continue;
                 targets.push_back(target);
             }
         }
@@ -535,20 +584,21 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
     const ir::TargetRegs& target = backend_->Target();
     std::string error;
     uint64_t requestHash = 0;
+    Snapshot& snap = *w.snap;
     for (bool first = true;; first = false) {
         frontend::RegionShape shape;
-        Snapshot snap;
         ir::GqrAssumption assume;
         ir::SdaAssumption sdaAssume;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            auto lock = LockBackground();
             bool present = false;
             if (!SnapshotLocked(pc, opt, shape, snap, &present)) return present ? 0 : -1;
             assume = GqrAssumptionLocked();  // InstallLocked rejects the record if these no longer hold
             sdaAssume = SdaAssumptionLocked();
         }
+        const std::vector<uint32_t>& hooks = *snap.hooks;
         ir::Function f;
-        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(opt, shape), snap.hooks), f, &error)) return -1;
+        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(opt, shape), hooks), f, &error)) return -1;
         if (f.contentHash != shape.contentHash || !SameRanges(f.code, shape.code)) return -1;
         if (first) requestHash = f.contentHash;
 #if !defined(NDEBUG)
@@ -559,8 +609,8 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         pctx.sda = sdaAssume;
         pctx.readWord = &Snapshot::ReadWord;
         pctx.readUser = &snap;
-        pctx.isHooked = snap.hooks.empty() ? nullptr : &InSortedHooks;
-        pctx.hookUser = snap.hooks.empty() ? nullptr : &snap.hooks;
+        pctx.isHooked = hooks.empty() ? nullptr : &InSortedHooks;
+        pctx.hookUser = hooks.empty() ? nullptr : const_cast<std::vector<uint32_t>*>(&hooks);
         const ir::PipelineResult pres = ir::RunPipeline(f, pctx);
 #if !defined(NDEBUG)
         if (!ir::Verify(f, &error))
@@ -611,8 +661,8 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
             ++unportableWorker_;
             return -1;
         }
-        out.unspecGqrMask = static_cast<uint8_t>(pres.rawGqrMask & ~f.gqrMask);
-        out.unspecSdaMask = static_cast<uint8_t>(pres.rawSdaMask & ~f.sdaMask);
+        out.unspecGqrMask = static_cast<uint8_t>(pres.rawGqrMask & ~pctx.gqr.usable);
+        out.unspecSdaMask = static_cast<uint8_t>(pres.rawSdaMask & ~pctx.sda.usable);
         return 1;
     }
 }
@@ -635,16 +685,16 @@ bool Runtime::EnsureWorkerExec(Worker& w) noexcept {
 void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
     const uint32_t canon = guest::Canonical(pc);
     const auto skip = [&] {
-        std::lock_guard<std::mutex> lock(mutex_);
+        auto lock = LockBackground();
         ++counters_.precompileSkipped;
     };
     if (!backend_) {
         // IR mode: discover + snapshot under the lock, build outside, register under the lock if nothing appeared
         // meanwhile and the words held.
         frontend::RegionShape shape;
-        Snapshot snap;
+        Snapshot& snap = *w.snap;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            auto lock = LockBackground();
             bool present = false;
             if (!SnapshotLocked(pc, BaseRegionOptions(), shape, snap, &present)) {
                 ++counters_.precompileSkipped;
@@ -652,7 +702,8 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
             }
         }
         auto f = std::make_unique<ir::Function>();
-        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(BaseRegionOptions(), shape), snap.hooks), *f) ||
+        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(BaseRegionOptions(), shape), *snap.hooks),
+                                   *f) ||
             f->contentHash != shape.contentHash)
             return skip();
         ir::RunDefaultPasses(*f);
@@ -660,7 +711,7 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
         words.entryPc = pc;
         words.code = std::move(shape.code);
         words.words = std::move(shape.words);
-        std::lock_guard<std::mutex> lock(mutex_);
+        auto lock = LockBackground();
         if (pcMap_.Find(canon) != FlatMap::kNone || FindHookLocked(canon) || !RecordMatches(bus_, words) ||
             HookInRangesLocked(words.code)) {  // a pc hooked since the snapshot: the region would run past it
             ++counters_.precompileSkipped;
@@ -678,24 +729,27 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (pcMap_.Find(canon) != FlatMap::kNone || stagedMap_.Find(canon) != FlatMap::kNone ||
-            FindHookLocked(canon)) {
-            ++counters_.precompileSkipped;
-            return;
-        }
-    }
-    // Disk first: read the candidates outside the lock, match and install under it.
+    // Disk first: read candidates outside the lock only when the disk cache actually has `pc`. When disk has no
+    // entry, skip the extra pre-check lock (CompileToRecord checks pcMap_/stagedMap_/hooks inside SnapshotLocked).
     std::vector<RegionRecord> cands;
-    if (disk_ && disk_->HasPc(pc)) ReadCandidates(pc, cands);
+    if (disk_ && disk_->HasPc(pc)) {
+        {
+            auto lock = LockBackground();
+            if (pcMap_.Find(canon) != FlatMap::kNone || stagedMap_.Find(canon) != FlatMap::kNone ||
+                FindHookLocked(canon)) {
+                ++counters_.precompileSkipped;
+                return;
+            }
+        }
+        ReadCandidates(pc, cands);
+    }
     RegionRecord compiledRec;
     bool compiled = false;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (attempt == 1) {
             if (!EnsureWorkerExec(w)) {
                 // No private arena: compile on this thread under the engine lock (the guest's own path).
-                std::lock_guard<std::mutex> lock(mutex_);
+                auto lock = LockBackground();
                 if (pcMap_.Find(canon) == FlatMap::kNone && stagedMap_.Find(canon) == FlatMap::kNone &&
                     !FindHookLocked(canon) && FindOrBuildLocked(pc, true))
                     ++counters_.precompiled;
@@ -710,7 +764,7 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
         if (attempt == 0 && cands.empty()) continue;
         bool installed = false, present = false;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            auto lock = LockBackground();
             present = pcMap_.Find(canon) != FlatMap::kNone || stagedMap_.Find(canon) != FlatMap::kNone ||
                       FindHookLocked(canon);
             const RegionRecord* rec = present ? nullptr : attempt == 0 ? PickLocked(pc, cands) : &compiledRec;

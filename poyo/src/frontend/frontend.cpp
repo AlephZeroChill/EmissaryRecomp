@@ -32,8 +32,7 @@ static_assert(kStatOpcodes >= isa::kOpcodeCount);
 
 namespace detail {
 
-FlowInfo Classify(uint32_t word, uint32_t pc, bool mapLowBranchesToMem1) noexcept {
-    const Opcode op = isa::Decode(word);
+FlowInfo Classify(Opcode op, uint32_t word, uint32_t pc, bool mapLowBranchesToMem1) noexcept {
     switch (op) {
         case Opcode::Invalid:
         case Opcode::Sc:
@@ -206,6 +205,7 @@ public:
     Function Build() {
         Discover();
         CountEdges();
+        b_.Reserve((insns_.size() + callee_.size()) * 4u, leaderCount_ + 4u);
         Lower();
         Function f = b_.Finish();
         f.contentHash = ContentHash();
@@ -247,7 +247,8 @@ private:
                 // the IR makes an Invalid exit at that pc (a branch to another view, a run past 0x9FFFFFFF).
                 if (!guest::IsFetchable(pc)) break;
                 const uint32_t word = BusRead32(bus_, pc);
-                const Insn in{pc, word, isa::Decode(word), Classify(word, pc, opt_.mapLowBranchesToMem1)};
+                const Opcode op = isa::Decode(word);
+                const Insn in{pc, word, op, Classify(op, word, pc, opt_.mapLowBranchesToMem1)};
                 s.index = static_cast<uint32_t>(insns_.size());
                 insns_.push_back(in);
                 bool next = false;
@@ -313,7 +314,8 @@ private:
                 if (Hooked(pc)) return kNotDecoded;  // a mid-function hook inside the callee
                 if (!guest::IsFetchable(pc)) return kNotDecoded;
                 const uint32_t word = BusRead32(bus_, pc);
-                const Insn in{pc, word, isa::Decode(word), Classify(word, pc, opt_.mapLowBranchesToMem1)};
+                const Opcode op = isa::Decode(word);
+                const Insn in{pc, word, op, Classify(op, word, pc, opt_.mapLowBranchesToMem1)};
                 if (!InlinableInsn(in, tail)) return kNotDecoded;
                 if (tail && in.flow.kind != Flow::Normal && in.flow.kind != Flow::End) return kNotDecoded;
                 body.push_back(CalleeInsn{in});
@@ -818,7 +820,7 @@ bool DiscoverRegion(const Bus& bus, uint32_t entryPc, const RegionOptions& optio
 bool LowersNatively(uint32_t word) {
     const Opcode op = isa::Decode(word);
     if (op == Opcode::Rfi) return false;
-    if (Classify(word, 0).kind != Flow::Normal || isa::Has(op, isa::kOpBranch)) return true;
+    if (Classify(op, word, 0).kind != Flow::Normal || isa::Has(op, isa::kOpBranch)) return true;
     return !NeedsInterp(op, word);
 }
 

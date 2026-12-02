@@ -243,7 +243,7 @@ void Runtime::GqrSyncLocked(const State& s) noexcept {
 }
 
 void Runtime::GqrWrite(State& s, uint32_t n) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     // Caller is inside compiled code (inCode == 1), so another activation is concurrently in code iff count > 1.
     const bool otherRunning = RunningCountLocked() > 1;
     if (n < 8u) {
@@ -277,7 +277,9 @@ void Runtime::GqrDependLocked(Region& r, uint8_t mask) noexcept {
 ir::SdaAssumption Runtime::SdaAssumptionLocked() const noexcept {
     ir::SdaAssumption a;
     if (!backend_) return a;
-    a.usable = static_cast<uint8_t>(gqr_.sdaKnown & ~gqr_.sdaDynamic);
+    const uint8_t nonZero = static_cast<uint8_t>((gqr_.sdaValue[0] != 0 ? 1u : 0u) |
+                                                 (gqr_.sdaValue[1] != 0 ? 2u : 0u));
+    a.usable = static_cast<uint8_t>(gqr_.sdaKnown & ~gqr_.sdaDynamic & nonZero);
     a.value[0] = gqr_.sdaValue[0];
     a.value[1] = gqr_.sdaValue[1];
     return a;
@@ -296,7 +298,7 @@ void Runtime::SdaDependLocked(Region& r, uint8_t mask) noexcept {
 }
 
 GqrStats Runtime::GqrStatsSnapshot() const noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
+    auto lock = LockForeground();
     GqrStats s;
     s.known = gqr_.known;
     s.dynamic = gqr_.dynamic;

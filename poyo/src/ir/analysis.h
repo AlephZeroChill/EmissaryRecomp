@@ -74,8 +74,26 @@ struct BitSet {
 // included).
 using OperandsFn = uint32_t (*)(const Function& f, ValueId v, ValueId out[3], const void* ctx);
 struct Liveness {
-    std::vector<BitSet> liveIn;
-    std::vector<BitSet> liveOut;
+    uint32_t words = 0;
+    std::vector<uint64_t> inWords;
+    std::vector<uint64_t> outWords;
+
+    template <typename Fn>
+    void ForEachIn(BlockId b, Fn&& fn) const {
+        if (words == 0) return;
+        const uint64_t* row = inWords.data() + static_cast<size_t>(b) * words;
+        for (uint32_t w = 0; w < words; ++w)
+            for (uint64_t bits = row[w]; bits; bits &= bits - 1)
+                fn(w * 64 + static_cast<uint32_t>(std::countr_zero(bits)));
+    }
+    template <typename Fn>
+    void ForEachOut(BlockId b, Fn&& fn) const {
+        if (words == 0) return;
+        const uint64_t* row = outWords.data() + static_cast<size_t>(b) * words;
+        for (uint32_t w = 0; w < words; ++w)
+            for (uint64_t bits = row[w]; bits; bits &= bits - 1)
+                fn(w * 64 + static_cast<uint32_t>(std::countr_zero(bits)));
+    }
 };
 Liveness ComputeLiveness(const Function& f, OperandsFn operands = nullptr, const void* ctx = nullptr,
                          const std::vector<uint8_t>* ignore = nullptr);
@@ -106,13 +124,23 @@ std::vector<uint8_t> SingleLanes(const Function& f);
 // fail until all hold, so the result is sound for any verified Function, not only for what the Builder makes:
 // by induction over executed instructions, each claim holds whenever its point is reached.
 struct StateValues {
-    std::vector<ValueId> in;  // [block * kRegCount + reg]
-    ValueId In(BlockId b, Reg r) const { return in[static_cast<size_t>(b) * kRegCount + static_cast<uint32_t>(r)]; }
-    ValueId* InRow(BlockId b) { return &in[static_cast<size_t>(b) * kRegCount]; }
-    const ValueId* InRow(BlockId b) const { return &in[static_cast<size_t>(b) * kRegCount]; }
+    static constexpr uint8_t kUntouched = 0xFF;
+    uint32_t nregs = 0;
+    uint8_t slotOf[kRegCount] = {};  // reg -> compact slot [0, nregs), or kUntouched
+    uint8_t regOf[kRegCount] = {};   // compact slot -> reg
+    std::vector<ValueId> in;         // [block * nregs + slot]
+
+    ValueId In(BlockId b, Reg r) const {
+        const uint8_t slot = slotOf[static_cast<uint32_t>(r)];
+        return slot == kUntouched ? kNoValue : in[static_cast<size_t>(b) * nregs + slot];
+    }
+    ValueId* InRow(BlockId b) { return in.data() + static_cast<size_t>(b) * nregs; }
+    const ValueId* InRow(BlockId b) const { return in.data() + static_cast<size_t>(b) * nregs; }
 };
 StateValues ComputeStateValues(const Function& f);
 // Applies instruction v to sv (kRegCount entries).
 void StateTransfer(const Function& f, ValueId v, ValueId* sv);
+// Applies instruction v to compact sv (StateValues::nregs entries, indexed by StateValues::slotOf).
+void StateTransferCompact(const Function& f, ValueId v, const StateValues& sv, ValueId* known);
 
 }  // namespace poyo::ir

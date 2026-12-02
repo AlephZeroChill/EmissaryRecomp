@@ -4,7 +4,7 @@ poyo_library(poyo_loader SOURCES
   dol.cpp
   rel.cpp
   entries.cpp
-DEPS poyo_mem poyo_base)
+DEPS poyo_mem poyo_isa poyo_base)
 
 if(POYO_BUILD_TESTS)
   poyo_test(poyo_loader_tests SOURCES

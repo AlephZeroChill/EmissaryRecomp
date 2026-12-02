@@ -46,6 +46,7 @@ bool ParseDol(const uint8_t* data, size_t size, DolImage& out, std::string* erro
 // while Precompile works on other code).
 void LoadDol(Engine& engine, const uint8_t* data, const DolImage& image) noexcept;
 std::vector<CodeSpan> DolTextSpans(const DolImage& image);
+std::vector<CodeSpan> DolDataSpans(const DolImage& image);
 
 // ---- REL
 enum RelType : uint8_t {
@@ -103,6 +104,7 @@ bool ParseRel(const uint8_t* data, size_t size, RelModule& out, std::string* err
 bool ReadLinkedRel(const GuestMemory& memory, uint32_t moduleAddress, RelModule& out,
                    std::string* error = nullptr) noexcept;
 std::vector<CodeSpan> RelTextSpans(const RelModule& linked);
+std::vector<CodeSpan> RelDataSpans(const RelModule& linked);
 
 // ---- symbol maps
 struct MapSymbol {
@@ -115,8 +117,13 @@ struct MapSymbol {
 void ParseSymbolMap(const char* text, size_t size, std::vector<MapSymbol>& out);
 
 // ---- function entries (sorted, unique, word aligned, inside `text`)
-// Targets of every `bl` (relative, linking) inside the spans, read from guest memory.
+// Targets of every `bl` (relative, linking) inside `scanText` whose target lies inside `targetText`, read from guest memory.
+void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& scanText,
+                     const std::vector<CodeSpan>& targetText, std::vector<uint32_t>& out);
 void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& text, std::vector<uint32_t>& out);
+// Aligned 32-bit pointers in `data` sections pointing to valid instructions inside `text` (vtables, function tables).
+void FindDataCodePointers(const GuestMemory& memory, const std::vector<CodeSpan>& data,
+                          const std::vector<CodeSpan>& text, std::vector<uint32_t>& out);
 // The DOL's entry point, its call targets, and the map's symbols inside its text (map optional).
 std::vector<uint32_t> DolFunctionEntries(const GuestMemory& memory, const DolImage& image,
                                          const std::vector<MapSymbol>* map = nullptr);

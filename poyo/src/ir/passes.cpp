@@ -14,10 +14,12 @@ namespace {
 // Value replacement: map[v] = w means every use of v becomes w (chains resolved).
 struct Replacer {
     std::vector<ValueId> map;
+    size_t size = 0;
     bool any = false;
-    explicit Replacer(const Function& f) : map(f.insts.size(), kNoValue) {}
+    explicit Replacer(const Function& f) : size(f.insts.size()) {}
     void Reset(size_t n) {
-        if (any || map.size() != n) {
+        size = n;
+        if (any) {
             map.assign(n, kNoValue);
             any = false;
         }
@@ -36,6 +38,11 @@ struct Replacer {
     }
     void Replace(ValueId v, ValueId with) {
         if (Get(with) != v) {
+            if (!any) {
+                if (map.size() < size) map.assign(size, kNoValue);
+                else std::fill(map.begin(), map.end(), kNoValue);
+            }
+            if (v >= map.size()) map.resize(v + 1, kNoValue);
             map[v] = with;
             any = true;
         }
@@ -108,7 +115,7 @@ inline void RewriteOperands(Inst& inst, Replacer& r) {
 void ApplyReplacements(Function& f, Replacer& r) {
     if (!r.any) return;
     for (Block& block : f.blocks) {
-        std::erase_if(block.insts, [&](ValueId v) { return r.map[v] != kNoValue; });
+        std::erase_if(block.insts, [&](ValueId v) { return v < r.map.size() && r.map[v] != kNoValue; });
         for (ValueId v : block.insts) RewriteOperands(f.insts[v], r);
     }
     for (ValueId& arg : f.phiArgs) arg = r.Get(arg);
@@ -194,7 +201,10 @@ bool EliminateDeadCode(Function& f) {
 bool FoldConstants(Function& f) {
     bool changedAny = false;
     Replacer r(f);
-    std::vector<BlockId> rpo = ReversePostOrder(f);
+    std::vector<BlockId> rpo;
+    const bool singleBlock = f.blocks.size() == 1;
+    if (!singleBlock) rpo = ReversePostOrder(f);
+    const BlockId zero = 0;
     bool cfgChanged = false;
     for (int round = 0; round < 8; ++round) {
         bool changed = false;
@@ -203,10 +213,13 @@ bool FoldConstants(Function& f) {
             rpo = ReversePostOrder(f);
             cfgChanged = false;
         }
-        for (BlockId b : rpo) {
+        const BlockId* blkData = (singleBlock && rpo.empty()) ? &zero : rpo.data();
+        const size_t blkCount = (singleBlock && rpo.empty()) ? 1 : rpo.size();
+        for (size_t bi = 0; bi < blkCount; ++bi) {
+            const BlockId b = blkData[bi];
             for (ValueId v : f.blocks[b].insts) {
                 Inst& inst = f.insts[v];
-                if (inst.op == Op::Phi || (r.any && r.map[v] != kNoValue)) continue;
+                if (inst.op == Op::Phi || (r.any && v < r.map.size() && r.map[v] != kNoValue)) continue;
                 RewriteOperands(inst, r);
                 const Op op = inst.op;
                 auto isC = [&](ValueId x) { return x != kNoValue && IsConst(f.insts[x]); };
@@ -501,7 +514,28 @@ bool EliminateDeadStores(Function& f) {
 bool EliminateCleanValues(Function& f) {
     const uint32_t nb = static_cast<uint32_t>(f.blocks.size());
     if (nb == 0) return false;
+    if (nb == 1) {
+        // Single block: block 0 starts with unknown state and has no phis replaced from incoming state.
+        ValueId known[kRegCount];
+        std::fill_n(known, kRegCount, kNoValue);
+        auto& insts = f.blocks[0].insts;
+        size_t out = 0;
+        bool changed = false;
+        for (size_t i = 0; i < insts.size(); ++i) {
+            const ValueId v = insts[i];
+            const Inst& inst = f.insts[v];
+            if (inst.op == Op::StoreReg && known[inst.imm] != kNoValue && known[inst.imm] == inst.a) {
+                changed = true;
+                continue;
+            }
+            StateTransfer(f, v, known);
+            insts[out++] = v;
+        }
+        insts.resize(out);
+        return changed;
+    }
     const StateValues sv = ComputeStateValues(f);
+    if (sv.nregs == 0) return false;
     const std::vector<BlockId> rpo = ReversePostOrder(f);
     bool changed = false;
     Replacer r(f);
@@ -510,15 +544,17 @@ bool EliminateCleanValues(Function& f) {
         if (f.blocks[b].barrierEntry) continue;
         const ValueId* in = sv.InRow(b);
         std::vector<ValueId> loads;
-        for (uint32_t reg = 0; reg < kRegCount; ++reg) {
-            const ValueId w = in[reg];
-            if (w == kNoValue || f.insts[w].op != Op::Phi || r.map[w] != kNoValue) continue;
+        for (uint32_t s = 0; s < sv.nregs; ++s) {
+            const ValueId w = in[s];
+            if (w == kNoValue || f.insts[w].op != Op::Phi || (r.any && w < r.map.size() && r.map[w] != kNoValue))
+                continue;
             bool own = false;
             for (ValueId v : f.blocks[b].insts) {
                 if (f.insts[v].op != Op::Phi) break;
                 if (v == w) own = true;
             }
             if (!own) continue;
+            const uint32_t reg = sv.regOf[s];
             Inst load;
             load.op = Op::LoadReg;
             load.type = RegType(static_cast<Reg>(reg));
@@ -526,7 +562,7 @@ bool EliminateCleanValues(Function& f) {
             if (load.type != f.insts[w].type) continue;
             f.insts.push_back(load);
             const ValueId l = static_cast<ValueId>(f.insts.size() - 1);
-            r.map.push_back(kNoValue);
+            r.size = f.insts.size();
             r.Replace(w, l);
             loads.push_back(l);
         }
@@ -538,21 +574,27 @@ bool EliminateCleanValues(Function& f) {
         changed = true;
     }
     // Stores of what State already holds.
-    std::vector<ValueId> known(kRegCount);
+    ValueId known[kRegCount];
     for (BlockId b : rpo) {
         const ValueId* in = sv.InRow(b);
-        for (uint32_t reg = 0; reg < kRegCount; ++reg) known[reg] = in[reg] == kNoValue ? kNoValue : r.Get(in[reg]);
+        for (uint32_t s = 0; s < sv.nregs; ++s) known[s] = in[s] == kNoValue ? kNoValue : r.Get(in[s]);
         auto& insts = f.blocks[b].insts;
         size_t out = 0;
         for (size_t i = 0; i < insts.size(); ++i) {
             const ValueId v = insts[i];
             const Inst& inst = f.insts[v];
-            if (inst.op == Op::StoreReg && known[inst.imm] != kNoValue && known[inst.imm] == r.Get(inst.a)) {
-                changed = true;
-                continue;
+            if (inst.op == Op::StoreReg) {
+                const uint8_t s = sv.slotOf[inst.imm];
+                if (s != StateValues::kUntouched && known[s] != kNoValue && known[s] == r.Get(inst.a)) {
+                    changed = true;
+                    continue;
+                }
             }
-            StateTransfer(f, v, known.data());
-            if (inst.op == Op::StoreReg && known[inst.imm] != kNoValue) known[inst.imm] = r.Get(known[inst.imm]);
+            StateTransferCompact(f, v, sv, known);
+            if (inst.op == Op::StoreReg) {
+                const uint8_t s = sv.slotOf[inst.imm];
+                if (s != StateValues::kUntouched && known[s] != kNoValue) known[s] = r.Get(known[s]);
+            }
             insts[out++] = v;
         }
         insts.resize(out);
@@ -562,21 +604,27 @@ bool EliminateCleanValues(Function& f) {
 }
 
 void FuseCompareBranches(Function& f) {
+    bool anyS2D = false, anyD2S = false, anyAdd = false;
     for (const Block& block : f.blocks)
-        for (ValueId v : block.insts)
-            f.insts[v].flags &= static_cast<uint8_t>(~(kFlagFusedCmp | kFlagFusedAddr | kFlagNoSnan));
+        for (ValueId v : block.insts) {
+            Inst& in = f.insts[v];
+            in.flags &= static_cast<uint8_t>(~(kFlagFusedCmp | kFlagFusedAddr | kFlagNoSnan));
+            if (in.op == Op::SingleToDouble) anyS2D = true;
+            else if (in.op == Op::DoubleToSingle) anyD2S = true;
+            else if (in.op == Op::Add && in.type == Type::I32) anyAdd = true;
+        }
     const std::vector<uint32_t> uses = UseCounts(f);
     // NaN-oblivious SingleToDouble: if every use (transitively through lane/sign/select/phi ops) quiets NaNs or only
     // inspects NaN-ness, plain cvtss2sd / fcvt without the signaling-NaN check is bit-exact.
-    {
-        bool anyS2D = false;
+    if (anyS2D) {
+        bool anyUsedS2D = false;
         for (const Block& block : f.blocks)
             for (ValueId v : block.insts)
                 if (f.insts[v].op == Op::SingleToDouble && uses[v] > 0) {
-                    anyS2D = true;
+                    anyUsedS2D = true;
                     break;
                 }
-        if (anyS2D) {
+        if (anyUsedS2D) {
             const uint32_t nv = static_cast<uint32_t>(f.insts.size());
             FlatUses useList;
             useList.Build(f);
@@ -653,7 +701,7 @@ void FuseCompareBranches(Function& f) {
     // Single-exact DoubleToSingle (stfs): if the operand was produced in the same basic block (with no intervening
     // FP-env change) by a single-precision op that already rounded to float32 under the active MXCSR/FPCR (and quieted
     // NaNs), cvtsd2ss + movd / fcvt + fmov produces the exact bits of isa::ConvertToSingle without branch or cold stub.
-    {
+    if (anyD2S) {
         auto isSingleExactProducer = [](Op op) noexcept -> bool {
             switch (op) {
                 case Op::FAddS: case Op::FSubS: case Op::FMulS: case Op::FDivS:
@@ -701,7 +749,7 @@ void FuseCompareBranches(Function& f) {
         }
     }
     // Addresses: an Add whose every use is a plain load / store's address operand.
-    {
+    if (anyAdd) {
         std::vector<uint32_t> addrUses(f.insts.size(), 0);
         for (const Block& block : f.blocks)
             for (ValueId v : block.insts) {
@@ -947,6 +995,8 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
         };
         std::vector<ValueId> clustered;
         clustered.reserve(block.insts.size());
+        std::vector<ValueId> stores;
+        std::vector<ValueId> pures;
         for (size_t i = 0; i < block.insts.size();) {
             const ValueId v = block.insts[i];
             const Inst& in = f.insts[v];
@@ -956,8 +1006,8 @@ bool CoalesceStores(Function& f, uint32_t minMembers) {
                 continue;
             }
             const ValueId tok = in.a;
-            std::vector<ValueId> stores;
-            std::vector<ValueId> pures;
+            stores.clear();
+            pures.clear();
             stores.push_back(v);
             size_t j = i + 1;
             size_t lastStorePos = i;
@@ -1889,12 +1939,12 @@ void RunCorePasses(Function& f) {
     for (int i = 0; i < 8; ++i) {
         bool changed = false;
         changed |= FoldConstants(f);
-        changed |= SimplifyLanes(f);
         changed |= RemoveUnreachableBlocks(f);
         changed |= CleanupPhis(f);
         changed |= ForwardRegLoads(f);
+        EliminateDeadCode(f);
         changed |= EliminateDeadStores(f);
-        changed |= EliminateDeadCode(f);
+        changed |= SimplifyLanes(f);
         if (!changed) break;
     }
     if (EliminateCleanValues(f)) {

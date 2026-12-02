@@ -486,3 +486,59 @@ TEST(Loader_SecurityBounds) {
         CHECK(RelTextSpans(huge).empty());
     }
 }
+
+TEST(Loader_DataCodePointersAndCrossModuleCalls) {
+    auto e = NewEngine();
+    constexpr uint32_t kDolText = 0x80004000u;
+    constexpr uint32_t kRelText = 0x80700000u;
+    constexpr uint32_t kRelData = 0x80710000u;
+
+    // Populate DOL text with valid instructions (blr) at +0x00 and +0x10, zero at +0x20, invalid opcode at +0x30.
+    constexpr uint32_t kBlr = 0x4E800020u;
+    constexpr uint32_t kInvalid = 0x04000000u;
+    auto writeWord = [&](uint32_t addr, uint32_t w) {
+        const uint8_t b[4] = {static_cast<uint8_t>(w >> 24), static_cast<uint8_t>(w >> 16),
+                              static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w)};
+        e->memory().Write(addr, b, 4);
+    };
+    writeWord(kDolText + 0x00u, kBlr);
+    writeWord(kDolText + 0x10u, kBlr);
+    writeWord(kDolText + 0x20u, 0u);
+    writeWord(kDolText + 0x30u, kInvalid);
+
+    // REL text has a bl into itself (+0x10), a cross-module bl into DOL (+0x00), and valid code at +0x10.
+    writeWord(kRelText + 0x00u, Bl(kRelText + 0x00u, kRelText + 0x10u));
+    writeWord(kRelText + 0x04u, Bl(kRelText + 0x04u, kDolText + 0x00u));
+    writeWord(kRelText + 0x10u, kBlr);
+
+    // REL data contains pointers to valid REL code, valid DOL code, unaligned, zero-word target, invalid-word target,
+    // and out-of-text address.
+    writeWord(kRelData + 0x00u, kRelText + 0x10u);  // valid
+    writeWord(kRelData + 0x04u, kDolText + 0x10u);  // valid cross-module
+    writeWord(kRelData + 0x08u, kDolText + 0x02u);  // unaligned -> rejected
+    writeWord(kRelData + 0x0Cu, kDolText + 0x20u);  // zero word -> rejected
+    writeWord(kRelData + 0x10u, kDolText + 0x30u);  // invalid opcode -> rejected
+    writeWord(kRelData + 0x14u, 0x80900000u);       // outside text -> rejected
+
+    const std::vector<CodeSpan> relText = {{kRelText, kRelText + 0x40u}};
+    const std::vector<CodeSpan> allText = {{kRelText, kRelText + 0x40u}, {kDolText, kDolText + 0x40u}};
+    const std::vector<CodeSpan> relData = {{kRelData, kRelData + 0x20u}};
+
+    std::vector<uint32_t> calls;
+    FindCallTargets(e->memory(), relText, allText, calls);
+    CHECK(calls == (std::vector<uint32_t>{kDolText + 0x00u, kRelText + 0x10u}));
+
+    std::vector<uint32_t> ptrs;
+    FindDataCodePointers(e->memory(), relData, allText, ptrs);
+    CHECK(ptrs == (std::vector<uint32_t>{kDolText + 0x10u, kRelText + 0x10u}));
+
+    // DolDataSpans returns only non-text sections with size >= 4.
+    DolImage dol;
+    dol.sections.push_back({0x100u, kDolText, 0x40u, true, 0});
+    dol.sections.push_back({0x140u, 0x80100000u, 0x80u, false, 7});
+    dol.sections.push_back({0x1C0u, 0x80100100u, 2u, false, 8});
+    const std::vector<CodeSpan> dspans = DolDataSpans(dol);
+    REQUIRE(dspans.size() == 1);
+    CHECK_EQ(dspans[0].start, 0x80100000u);
+    CHECK_EQ(dspans[0].end, 0x80100080u);
+}

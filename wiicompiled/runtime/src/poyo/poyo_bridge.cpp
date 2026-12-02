@@ -324,6 +324,7 @@ struct CodeGuard {
 };
 std::vector<PristineSection> g_pristineText;
 std::vector<uint32_t> g_dolEntries;
+std::vector<poyo::loader::CodeSpan> g_dolTextSpans;
 std::vector<uint32_t> g_bootPrecompileEntries;
 std::vector<std::unique_ptr<CodeGuard>> g_codeGuards;
 constexpr size_t kGuardTableSize = 128;  // power of 2, >> ~25 registered guards
@@ -813,8 +814,23 @@ poyo::HookResult NativeHook(State& s, void* user) noexcept {
 // thread's depth of loop passes (only the game thread runs them).
 thread_local unsigned t_loopDepth = 0;
 
+bool g_bootPrecompileArmed = false;
+
+void FlushBootPrecompileIfReady() {
+    if (!g_bootPrecompileArmed || !g_engine || g_bootPrecompileEntries.empty()) return;
+    g_bootPrecompileArmed = false;
+    if (EnvU32("BRAWL_POYO_PRECOMPILE", 1) != 0 && EnvU32("BRAWL_POYO_PRECOMPILE_DOL", 1) != 0) {
+        g_engine->Precompile(g_bootPrecompileEntries.data(), g_bootPrecompileEntries.size());
+        RT_LOGF(RT_TAG_RUNTIME, "[poyo] queued %zu boot function entries for AOT compilation\n",
+                g_bootPrecompileEntries.size());
+    }
+    g_bootPrecompileEntries.clear();
+    g_bootPrecompileEntries.shrink_to_fit();
+}
+
 // One pass of the loop body (0x800171B4 to the loop end hook, which leaves the activation) on the hook's State.
 void LoopPass(CpuContext* ctx) {
+    FlushBootPrecompileIfReady();
     State& s = *Current();
     FromContext(*ctx, s, false);
     ++t_loopDepth;
@@ -912,7 +928,13 @@ void PrecompileLinkedModule(uint32_t header) {
         RT_LOGF(RT_TAG_OS, "[poyo] ReadLinkedRel(0x%08X) failed: %s\n", header, error.c_str());
         return;
     }
-    const std::vector<uint32_t> entries = poyo::loader::RelFunctionEntries(*g_memory, rel);
+    const std::vector<poyo::loader::CodeSpan> relText = poyo::loader::RelTextSpans(rel);
+    std::vector<poyo::loader::CodeSpan> allText = relText;
+    allText.insert(allText.end(), g_dolTextSpans.begin(), g_dolTextSpans.end());
+    std::vector<uint32_t> entries = poyo::loader::RelFunctionEntries(*g_memory, rel);
+    // Also discover cross-module bl calls and vtable/callback pointers targeting main.dol or this module's text.
+    poyo::loader::FindCallTargets(*g_memory, relText, allText, entries);
+    poyo::loader::FindDataCodePointers(*g_memory, poyo::loader::RelDataSpans(rel), allText, entries);
     if (!entries.empty()) {
         g_engine->Precompile(entries.data(), entries.size());
     }
@@ -1073,9 +1095,13 @@ uint32_t LoadBootImage() {
         g_textMax = std::max(g_textMax, canonStart + uint64_t{sec.size});
         g_pristineText.push_back(std::move(ps));
     }
+    g_dolTextSpans = poyo::loader::DolTextSpans(image);
     g_dolEntries = entries;
     std::sort(g_dolEntries.begin(), g_dolEntries.end());
     g_dolEntries.erase(std::unique(g_dolEntries.begin(), g_dolEntries.end()), g_dolEntries.end());
+    // Also queue vtable / callback / jump-table code pointers from main.dol's data sections for AOT compilation
+    // (kept out of g_dolEntries so NativeCodeIntact function boundaries remain exact).
+    poyo::loader::FindDataCodePointers(*g_memory, poyo::loader::DolDataSpans(image), g_dolTextSpans, entries);
 
     // The Gecko code handler Project+'s loader installs (projects/brawl/gecko/README.md), always present as the
     // translation had it: its entry is 0x800018A8.
@@ -1094,14 +1120,9 @@ uint32_t LoadBootImage() {
 }
 
 void StartPrecompile() {
-    if (!g_engine || g_bootPrecompileEntries.empty()) return;
-    if (EnvU32("BRAWL_POYO_PRECOMPILE", 1) != 0) {
-        g_engine->Precompile(g_bootPrecompileEntries.data(), g_bootPrecompileEntries.size());
-        RT_LOGF(RT_TAG_RUNTIME, "[poyo] queued %zu boot function entries for AOT compilation\n",
-                g_bootPrecompileEntries.size());
-    }
-    g_bootPrecompileEntries.clear();
-    g_bootPrecompileEntries.shrink_to_fit();
+    // Defer queuing main.dol until the first LoopPass so __init_registers / OSInit have already set r2, r13, and
+    // GQR0..7 (otherwise early workers compile unspecialized regions that are immediately discarded).
+    g_bootPrecompileArmed = true;
 }
 
 void InstallHooks() {

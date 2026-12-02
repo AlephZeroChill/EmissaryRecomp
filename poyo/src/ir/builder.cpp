@@ -8,23 +8,34 @@ namespace poyo::ir {
 
 Builder::Builder(uint32_t entryPc) {
     f_.entryPc = entryPc;
-    modified_.assign(kRegCount, 0);
+    modified_.fill(0);
+    modifiedRegs_.reserve(24);
     NewBlock(entryPc);
     f_.blocks[0].barrierEntry = true;
     blocks_[0].sealed = true;
     cur_ = 0;
 }
 
+void Builder::Reserve(size_t instHint, size_t blockHint) {
+    if (instHint > 0) {
+        f_.insts.reserve(instHint);
+        forward_.reserve(instHint);
+    }
+    if (blockHint > 0) {
+        f_.blocks.reserve(blockHint);
+        blocks_.reserve(blockHint);
+    }
+}
+
 BlockId Builder::NewBlock(uint32_t pc) {
     if (finished_) Fatal("ir::Builder: used after Finish");
     const BlockId id = static_cast<BlockId>(f_.blocks.size());
-    Block block;
-    block.pc = pc;
-    f_.blocks.push_back(std::move(block));
-    BlockState st;
-    st.currentDef.assign(kRegCount, kNoValue);
-    st.entryDef.assign(kRegCount, kNoValue);
-    blocks_.push_back(std::move(st));
+    f_.blocks.emplace_back();
+    f_.blocks.back().pc = pc;
+    blocks_.emplace_back();
+    BlockState& st = blocks_.back();
+    st.currentDef.fill(kNoValue);
+    st.entryDef.fill(kNoValue);
     return id;
 }
 
@@ -60,8 +71,12 @@ ValueId Builder::Get(Reg r) {
 void Builder::Set(Reg r, ValueId v) {
     if (v >= f_.insts.size()) Fatal("ir::Builder: Set(%s) of no value", RegName(r));
     if (f_.insts[v].type != RegType(r)) Fatal("ir::Builder: Set(%s) with a value of the wrong type", RegName(r));
-    blocks_[cur_].currentDef[static_cast<uint32_t>(r)] = v;
-    modified_[static_cast<uint32_t>(r)] = 1;
+    const uint32_t ri = static_cast<uint32_t>(r);
+    blocks_[cur_].currentDef[ri] = v;
+    if (!modified_[ri]) {
+        modified_[ri] = 1;
+        modifiedRegs_.push_back(ri);
+    }
 }
 
 ValueId Builder::Resolve(ValueId v) {
@@ -275,8 +290,12 @@ void Builder::Flush(ValueId at, bool terminator) {
     fp.at = at;
     fp.terminator = terminator;
     fp.barrierBefore = blocks_[cur_].hasBarrier;
-    if (!terminator) fp.snapshot = blocks_[cur_].currentDef;
-    flushes_.push_back(std::move(fp));
+    fp.snapshotIdx = 0;
+    if (!terminator) {
+        fp.snapshotIdx = static_cast<uint32_t>(barrierSnapshots_.size());
+        barrierSnapshots_.push_back(blocks_[cur_].currentDef);
+    }
+    flushes_.push_back(fp);
 }
 
 ValueId Builder::ConstI32(uint32_t k) { return Emit(Op::ConstI32, Type::I32, kNoValue, kNoValue, kNoValue, k); }
@@ -444,10 +463,13 @@ Function Builder::Finish() {
     for (BlockId b = 0; b < blocks_.size(); ++b) Seal(b);
 
     // StoreRegs before every barrier and region-leaving terminator, for every register Set anywhere.
+    // Sort modifiedRegs_ so StoreRegs appear in deterministic ascending Reg order (matching the prior 0..kRegCount scan).
+    std::sort(modifiedRegs_.begin(), modifiedRegs_.end());
+    std::vector<ValueId> stores;
+    stores.reserve(modifiedRegs_.size());
     for (const FlushPoint& fp : flushes_) {
-        std::vector<ValueId> stores;
-        for (uint32_t ri = 0; ri < kRegCount; ++ri) {
-            if (!modified_[ri]) continue;
+        stores.clear();
+        for (uint32_t ri : modifiedRegs_) {
             const Reg r = static_cast<Reg>(ri);
             ValueId v;
             if (fp.terminator) {
@@ -456,19 +478,26 @@ Function Builder::Finish() {
                 const BlockState& st = blocks_[fp.block];
                 if (st.currentDef[ri] == kNoValue && (st.hasBarrier || f_.blocks[fp.block].barrierEntry)) continue;
                 v = ReadVariable(r, fp.block);
-            } else if (fp.snapshot[ri] != kNoValue) {
-                v = Resolve(fp.snapshot[ri]);
-            } else if (fp.barrierBefore || f_.blocks[fp.block].barrierEntry) {
-                continue;  // not changed since State was last complete
             } else {
-                v = EntryValue(r, fp.block);
+                const ValueId snapVal = barrierSnapshots_[fp.snapshotIdx][ri];
+                if (snapVal != kNoValue) {
+                    v = Resolve(snapVal);
+                } else if (fp.barrierBefore || f_.blocks[fp.block].barrierEntry) {
+                    continue;  // not changed since State was last complete
+                } else {
+                    v = EntryValue(r, fp.block);
+                }
             }
             const Inst& vi = f_.insts[v];
             if (vi.op == Op::LoadReg && vi.imm == ri) continue;  // the value already is State's
             stores.push_back(NewInst(Op::StoreReg, Type::None, v, kNoValue, kNoValue, ri, kFlagSideEffect));
         }
-        uint32_t at = IndexOf(fp.block, fp.at);
-        for (ValueId s : stores) InsertAt(fp.block, at++, s);
+        if (stores.empty()) continue;
+        auto& insts = f_.blocks[fp.block].insts;
+        const uint32_t at = (fp.terminator && !insts.empty() && insts.back() == fp.at)
+                                ? static_cast<uint32_t>(insts.size() - 1)
+                                : IndexOf(fp.block, fp.at);
+        insts.insert(insts.begin() + at, stores.begin(), stores.end());
     }
 
     // Drop removed phis, resolve every operand, pack phi arguments.

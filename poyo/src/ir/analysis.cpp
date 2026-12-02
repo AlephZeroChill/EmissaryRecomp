@@ -209,37 +209,50 @@ Liveness ComputeLiveness(const Function& f, OperandsFn operands, const void* ctx
     const uint32_t nb = static_cast<uint32_t>(f.blocks.size());
     const uint32_t nv = static_cast<uint32_t>(f.insts.size());
     Liveness live;
-    live.liveIn.resize(nb);
-    live.liveOut.resize(nb);
-    std::vector<BitSet> use(nb), def(nb);
-    for (BlockId b = 0; b < nb; ++b) {
-        live.liveIn[b].Resize(nv);
-        live.liveOut[b].Resize(nv);
-        use[b].Resize(nv);
-        def[b].Resize(nv);
+    if (nb == 0 || nv == 0) return live;
+    if (nb == 1) {
+        BlockId succ[2];
+        const uint32_t ns = Successors(f, 0, succ);
+        bool selfLoop = false;
+        for (uint32_t s = 0; s < ns; ++s)
+            if (succ[s] == 0) selfLoop = true;
+        if (!selfLoop) return live;  // single acyclic block has empty liveIn and liveOut
     }
-    const std::vector<BlockId> rpo = ReversePostOrder(f);
-    std::vector<uint8_t> reachable(nb, 0);
-    for (BlockId b : rpo) reachable[b] = 1;
 
+    const uint32_t words = static_cast<uint32_t>((nv + 63) / 64);
+    const size_t stride = words;
+    const size_t plane = static_cast<size_t>(nb) * stride;
+    live.words = words;
+    live.inWords.assign(plane, 0);
+    live.outWords.assign(plane, 0);
+
+    // Single contiguous buffer for use, def, phiOut (3 allocations total instead of 5 * nb).
+    std::vector<uint64_t> tmp(plane * 3, 0);
+    uint64_t* const useBuf = tmp.data();
+    uint64_t* const defBuf = tmp.data() + plane;
+    uint64_t* const phiBuf = tmp.data() + plane * 2;
+
+    const std::vector<BlockId> rpo = ReversePostOrder(f);
+    std::vector<uint32_t> rpoPos(nb, ~0u);
+    for (uint32_t i = 0; i < rpo.size(); ++i) rpoPos[rpo[i]] = i;
+
+    bool hasBackEdge = false;
     for (BlockId b : rpo) {
-        for (ValueId v : f.blocks[b].insts) {
+        uint64_t* const useRow = useBuf + static_cast<size_t>(b) * stride;
+        uint64_t* const defRow = defBuf + static_cast<size_t>(b) * stride;
+        const Block& block = f.blocks[b];
+        for (ValueId v : block.insts) {
             const Inst& inst = f.insts[v];
             if (inst.op != Op::Phi && !(ignore && (*ignore)[v])) {
                 ValueId ops[3];
                 const uint32_t n = operands ? operands(f, v, ops, ctx) : ValueOperands(inst, ops);
-                for (uint32_t i = 0; i < n; ++i)
-                    if (ops[i] < nv && !def[b].Test(ops[i])) use[b].Set(ops[i]);
+                for (uint32_t i = 0; i < n; ++i) {
+                    const ValueId u = ops[i];
+                    if (u < nv && !((defRow[u >> 6] >> (u & 63)) & 1)) useRow[u >> 6] |= uint64_t{1} << (u & 63);
+                }
             }
-            def[b].Set(v);
+            defRow[v >> 6] |= uint64_t{1} << (v & 63);
         }
-    }
-    // Phi arguments flowing out of each predecessor: added to liveOut directly (they are not live into the Phi's
-    // block).
-    std::vector<BitSet> phiOut(nb);
-    for (BlockId b = 0; b < nb; ++b) phiOut[b].Resize(nv);
-    for (BlockId b : rpo) {
-        const Block& block = f.blocks[b];
         for (ValueId v : block.insts) {
             const Inst& inst = f.insts[v];
             if (inst.op != Op::Phi) break;
@@ -247,31 +260,69 @@ Liveness ComputeLiveness(const Function& f, OperandsFn operands, const void* ctx
             for (uint32_t k = 0; k < inst.a && k < block.preds.size(); ++k) {
                 const BlockId p = block.preds[k];
                 const ValueId arg = f.phiArgs[inst.imm + k];
-                if (p < nb && reachable[p] && arg < nv) phiOut[p].Set(arg);
+                if (p < nb && rpoPos[p] != ~0u && arg < nv)
+                    phiBuf[static_cast<size_t>(p) * stride + (arg >> 6)] |= uint64_t{1} << (arg & 63);
             }
         }
+        if (!hasBackEdge) {
+            BlockId succ[2];
+            const uint32_t ns = Successors(f, b, succ);
+            const uint32_t bp = rpoPos[b];
+            for (uint32_t s = 0; s < ns; ++s)
+                if (succ[s] < nb && rpoPos[succ[s]] <= bp) hasBackEdge = true;
+        }
     }
-    const uint32_t words = static_cast<uint32_t>((nv + 63) / 64);
-    bool changed = true;
-    while (changed) {
+
+    uint64_t* const inBuf = live.inWords.data();
+    uint64_t* const outBuf = live.outWords.data();
+    for (bool changed = true; changed;) {
         changed = false;
         for (uint32_t i = static_cast<uint32_t>(rpo.size()); i-- > 0;) {
             const BlockId b = rpo[i];
             BlockId succ[2];
             const uint32_t ns = Successors(f, b, succ);
-            BitSet& out = live.liveOut[b];
-            for (uint32_t w = 0; w < words; ++w) {
-                uint64_t o = phiOut[b].words[w];
-                for (uint32_t s = 0; s < ns; ++s)
-                    if (succ[s] < nb) o |= live.liveIn[succ[s]].words[w];
-                out.words[w] = o;
-                const uint64_t in = use[b].words[w] | (o & ~def[b].words[w]);
-                if (in != live.liveIn[b].words[w]) {
-                    live.liveIn[b].words[w] = in;
-                    changed = true;
+            const size_t off = static_cast<size_t>(b) * stride;
+            uint64_t* const outRow = outBuf + off;
+            uint64_t* const inRow = inBuf + off;
+            const uint64_t* const useRow = useBuf + off;
+            const uint64_t* const defRow = defBuf + off;
+            const uint64_t* const phiRow = phiBuf + off;
+            if (ns == 0) {
+                for (uint32_t w = 0; w < words; ++w) {
+                    const uint64_t o = phiRow[w];
+                    outRow[w] = o;
+                    const uint64_t in = useRow[w] | (o & ~defRow[w]);
+                    if (in != inRow[w]) {
+                        inRow[w] = in;
+                        changed = true;
+                    }
+                }
+            } else if (ns == 1 && succ[0] < nb) {
+                const uint64_t* const s0 = inBuf + static_cast<size_t>(succ[0]) * stride;
+                for (uint32_t w = 0; w < words; ++w) {
+                    const uint64_t o = phiRow[w] | s0[w];
+                    outRow[w] = o;
+                    const uint64_t in = useRow[w] | (o & ~defRow[w]);
+                    if (in != inRow[w]) {
+                        inRow[w] = in;
+                        changed = true;
+                    }
+                }
+            } else {
+                for (uint32_t w = 0; w < words; ++w) {
+                    uint64_t o = phiRow[w];
+                    for (uint32_t s = 0; s < ns; ++s)
+                        if (succ[s] < nb) o |= inBuf[static_cast<size_t>(succ[s]) * stride + w];
+                    outRow[w] = o;
+                    const uint64_t in = useRow[w] | (o & ~defRow[w]);
+                    if (in != inRow[w]) {
+                        inRow[w] = in;
+                        changed = true;
+                    }
                 }
             }
         }
+        if (!hasBackEdge) break;  // DAG: one reverse-RPO pass is already the exact fixed point
     }
     return live;
 }
@@ -292,6 +343,24 @@ void StateTransfer(const Function& f, ValueId v, ValueId* sv) {
     }
 }
 
+void StateTransferCompact(const Function& f, ValueId v, const StateValues& sv, ValueId* known) {
+    const Inst& inst = f.insts[v];
+    if (inst.flags & kFlagBarrier) {
+        std::fill_n(known, sv.nregs, kNoValue);
+        return;
+    }
+    if (inst.op == Op::LoadReg) {
+        const uint8_t s = sv.slotOf[inst.imm];
+        if (s != StateValues::kUntouched) known[s] = v;
+    } else if (inst.op == Op::StoreReg) {
+        const uint8_t s = sv.slotOf[inst.imm];
+        if (s != StateValues::kUntouched) {
+            ValueId& k = known[s];
+            if (k != inst.a) k = RegStateSize(static_cast<Reg>(inst.imm)) == 1 ? kNoValue : inst.a;
+        }
+    }
+}
+
 namespace {
 
 constexpr ValueId kSvTop = ~1u;  // optimistic "not reached yet" (only while solving)
@@ -304,125 +373,158 @@ enum : ValueId { kSvPass = ~2u };  // the block leaves it as it found it (otherw
 StateValues ComputeStateValues(const Function& f) {
     const uint32_t nb = static_cast<uint32_t>(f.blocks.size());
     StateValues sv;
-    sv.in.assign(static_cast<size_t>(nb) * kRegCount, kNoValue);
-    if (nb == 0) return sv;
+    std::fill_n(sv.slotOf, kRegCount, StateValues::kUntouched);
+    if (nb <= 1) return sv;
     const std::vector<BlockId> rpo = ReversePostOrder(f);
-    std::vector<uint8_t> reachable(nb, 0);
-    for (BlockId b : rpo) reachable[b] = 1;
+    std::vector<uint32_t> rpoPos(nb, ~0u);
+    for (uint32_t i = 0; i < rpo.size(); ++i) rpoPos[rpo[i]] = i;
 
-    // Block summaries. Registers no LoadReg / StoreReg names are unknown everywhere (only those two make a value
-    // known), so the solver below only works on the registers the function touches.
-    std::vector<ValueId> gen(static_cast<size_t>(nb) * kRegCount, kSvPass);
-    bool touchedReg[kRegCount] = {};
+    // First pass: collect touched registers (typically 6-16 out of kRegCount=92), last barrier per block, phis, and
+    // back-edges. Allocating gen and sv.in with stride nregs instead of kRegCount shrinks working set ~10x.
+    std::vector<uint32_t> startAfterBarrier(nb, 0);
+    std::vector<uint8_t> blockBarrier(nb, 0);
+    bool anyPhi = false;
+    bool hasBackEdge = false;
     for (BlockId b : rpo) {
-        ValueId* g = &gen[static_cast<size_t>(b) * kRegCount];
-        for (ValueId v : f.blocks[b].insts) {
-            const Inst& inst = f.insts[v];
+        const auto& insts = f.blocks[b].insts;
+        if (!insts.empty() && f.insts[insts[0]].op == Op::Phi) anyPhi = true;
+        uint32_t startIdx = 0;
+        for (uint32_t i = 0; i < insts.size(); ++i) {
+            const Inst& inst = f.insts[insts[i]];
             if (inst.flags & kFlagBarrier) {
-                for (uint32_t r = 0; r < kRegCount; ++r) g[r] = kNoValue;
-            } else if (inst.op == Op::LoadReg) {
-                g[inst.imm] = v;
-                touchedReg[inst.imm] = true;
+                blockBarrier[b] = 1;
+                startIdx = i + 1;
+            } else if (inst.op == Op::LoadReg || inst.op == Op::StoreReg) {
+                if (sv.slotOf[inst.imm] == StateValues::kUntouched) {
+                    const uint8_t s = static_cast<uint8_t>(sv.nregs++);
+                    sv.slotOf[inst.imm] = s;
+                    sv.regOf[s] = static_cast<uint8_t>(inst.imm);
+                }
+            }
+        }
+        startAfterBarrier[b] = startIdx;
+        if (!hasBackEdge) {
+            BlockId succ[2];
+            const uint32_t ns = Successors(f, b, succ);
+            const uint32_t bp = rpoPos[b];
+            for (uint32_t s = 0; s < ns; ++s)
+                if (succ[s] < nb && rpoPos[succ[s]] <= bp) hasBackEdge = true;
+        }
+    }
+    const uint32_t nregs = sv.nregs;
+    if (nregs == 0) return sv;
+
+    sv.in.assign(static_cast<size_t>(nb) * nregs, kNoValue);
+    std::vector<ValueId> gen(static_cast<size_t>(nb) * nregs, kSvPass);
+    for (BlockId b : rpo) {
+        const auto& insts = f.blocks[b].insts;
+        ValueId* const g = gen.data() + static_cast<size_t>(b) * nregs;
+        for (uint32_t i = startAfterBarrier[b]; i < insts.size(); ++i) {
+            const ValueId v = insts[i];
+            const Inst& inst = f.insts[v];
+            if (inst.op == Op::LoadReg) {
+                g[sv.slotOf[inst.imm]] = v;
             } else if (inst.op == Op::StoreReg) {
-                touchedReg[inst.imm] = true;
-                ValueId& k = g[inst.imm];
-                // A 1-byte register keeps a known value only if it is stored again; from a pass-through state the
-                // stored value's width is unknown here, so be conservative.
+                ValueId& k = g[sv.slotOf[inst.imm]];
                 if (k != inst.a) k = RegStateSize(static_cast<Reg>(inst.imm)) == 1 ? kNoValue : inst.a;
             }
         }
     }
-    auto out = [&](BlockId p, uint32_t r) {
-        const ValueId g = gen[static_cast<size_t>(p) * kRegCount + r];
-        return g == kSvPass ? sv.in[static_cast<size_t>(p) * kRegCount + r] : g;
-    };
-    uint32_t regs[kRegCount];
-    uint32_t nregs = 0;
-    for (uint32_t r = 0; r < kRegCount; ++r)
-        if (touchedReg[r]) regs[nregs++] = r;
-    // Initial claims: Top (optimistic) for every reachable block that can be entered from a predecessor.
-    for (BlockId b : rpo)
-        if (b != 0 && !f.blocks[b].barrierEntry)
-            for (uint32_t i = 0; i < nregs; ++i) sv.in[static_cast<size_t>(b) * kRegCount + regs[i]] = kSvTop;
 
-    // The block of each phi (PlacedIn in O(1)), and per block and predecessor index the phis sorted by their argument
-    // for that predecessor (then by position), so meet finds the phi matching a register's incoming values by a
-    // binary search instead of trying every phi of the block for every register.
+    auto out = [&](BlockId p, uint32_t slot) {
+        const ValueId g = gen[static_cast<size_t>(p) * nregs + slot];
+        if (g != kSvPass) return g;
+        return blockBarrier[p] ? kNoValue : sv.in[static_cast<size_t>(p) * nregs + slot];
+    };
+    if (hasBackEdge) {
+        for (BlockId b : rpo)
+            if (b != 0 && !f.blocks[b].barrierEntry) std::fill_n(sv.InRow(b), nregs, kSvTop);
+    }
+
     const uint32_t nv = static_cast<uint32_t>(f.insts.size());
-    std::vector<BlockId> phiBlock(nv, kNoBlock);
+    std::vector<BlockId> phiBlock;
+    std::vector<uint32_t> nphiOf;
+    bool anyShortPhi = false;
+    if (anyPhi) {
+        phiBlock.assign(nv, kNoBlock);
+        nphiOf.assign(nb, 0);
+        for (BlockId b : rpo) {
+            const Block& block = f.blocks[b];
+            uint32_t nphi = 0;
+            for (ValueId v : block.insts) {
+                if (f.insts[v].op != Op::Phi) break;
+                phiBlock[v] = b;
+                if (f.insts[v].a < block.preds.size()) anyShortPhi = true;
+                ++nphi;
+            }
+            nphiOf[b] = nphi;
+        }
+    }
     struct ArgPhi {
         ValueId arg;
-        uint32_t index;  // the phi's position among its block's phis
+        uint32_t index;
         ValueId phi;
         bool operator<(const ArgPhi& o) const { return arg != o.arg ? arg < o.arg : index < o.index; }
     };
-    std::vector<uint32_t> byArgFirst(nb + 1, 0);  // per block: the start of its (pred index, phis) table
-    std::vector<ArgPhi> byArg;
-    byArg.reserve(f.phiArgs.size());
-    for (BlockId b = 0; b < nb; ++b) {
-        byArgFirst[b] = static_cast<uint32_t>(byArg.size());
-        if (!reachable[b]) continue;
-        const Block& block = f.blocks[b];
-        uint32_t nphi = 0;
-        for (ValueId v : block.insts) {
-            if (f.insts[v].op != Op::Phi) break;
-            phiBlock[v] = b;
-            ++nphi;
-        }
-        if (nphi == 0) continue;
-        const uint32_t np = static_cast<uint32_t>(block.preds.size());
-        for (uint32_t k = 0; k < np; ++k) {
-            const size_t first = byArg.size();
-            for (uint32_t i = 0; i < nphi; ++i) {
-                const Inst& phi = f.insts[block.insts[i]];
-                // A phi without an argument for k is tried for every k0 >= its argument count (kNoValue sorts last).
-                byArg.push_back(ArgPhi{k < phi.a ? f.phiArgs[phi.imm + k] : kNoValue, i, block.insts[i]});
-            }
-            std::sort(byArg.begin() + static_cast<ptrdiff_t>(first), byArg.end());
-        }
-    }
-    byArgFirst[nb] = static_cast<uint32_t>(byArg.size());
-    auto PlacedIn = [&](BlockId b, ValueId w) { return w < nv && phiBlock[w] == b; };
-    // The value a block start can claim for register r from its predecessors' ends (Top preds skipped).
-    auto meet = [&](BlockId b, uint32_t r) -> ValueId {
+    // Build sorted (arg -> phi) lookup tables lazily, only for blocks with many phis that actually need phi-matching.
+    std::vector<uint32_t> lazyOff;
+    std::vector<ArgPhi> lazyTable;
+    auto PlacedIn = [&](BlockId b, ValueId w) { return anyPhi && w < nv && phiBlock[w] == b; };
+    auto meet = [&](BlockId b, uint32_t slot) -> ValueId {
         const Block& block = f.blocks[b];
         ValueId common = kSvTop;
         bool same = true;
         for (BlockId p : block.preds) {
-            if (!reachable[p]) continue;
-            const ValueId o = out(p, r);
+            if (rpoPos[p] == ~0u) continue;
+            const ValueId o = out(p, slot);
             if (o == kSvTop) continue;
             if (o == kNoValue) return kNoValue;
             if (common == kSvTop) common = o;
             else if (common != o) same = false;
         }
-        if (common == kSvTop) return common;
+        if (common == kSvTop) return hasBackEdge ? common : kNoValue;
         if (same && !(f.insts[common].op == Op::Phi && PlacedIn(b, common))) return common;
-        // The first phi (in block order) whose argument for every reachable, non-Top predecessor is that
-        // predecessor's value. It must match at the first such predecessor k0, so only the phis with that argument
-        // there (and those without an argument k0) are tried, in block order.
+        if (!anyPhi) return kNoValue;
+        const uint32_t nphi = nphiOf[b];
+        if (nphi == 0) return kNoValue;
         const uint32_t np = static_cast<uint32_t>(block.preds.size());
-        uint32_t k0 = 0;
-        ValueId o0 = kSvTop;
-        for (; k0 < np; ++k0) {
-            const BlockId p = block.preds[k0];
-            if (!reachable[p]) continue;
-            o0 = out(p, r);
-            if (o0 != kSvTop) break;
-        }
-        const uint32_t nphi = np ? (byArgFirst[b + 1] - byArgFirst[b]) / np : 0;
-        if (nphi == 0 || k0 == np) return kNoValue;
-        const ArgPhi* table = byArg.data() + byArgFirst[b] + static_cast<size_t>(k0) * nphi;
         auto matches = [&](ValueId v) {
             const Inst& phi = f.insts[v];
             for (uint32_t k = 0; k < np && k < phi.a; ++k) {
                 const BlockId p = block.preds[k];
-                if (!reachable[p]) continue;
-                const ValueId o = out(p, r);
+                if (rpoPos[p] == ~0u) continue;
+                const ValueId o = out(p, slot);
                 if (o != kSvTop && o != f.phiArgs[phi.imm + k]) return false;
             }
             return true;
         };
+        if (nphi <= 16) {
+            for (uint32_t i = 0; i < nphi; ++i)
+                if (matches(block.insts[i])) return block.insts[i];
+            return kNoValue;
+        }
+        uint32_t k0 = 0;
+        ValueId o0 = kSvTop;
+        for (; k0 < np; ++k0) {
+            const BlockId p = block.preds[k0];
+            if (rpoPos[p] == ~0u) continue;
+            o0 = out(p, slot);
+            if (o0 != kSvTop) break;
+        }
+        if (k0 == np) return kNoValue;
+        if (lazyOff.empty()) lazyOff.assign(nb, ~0u);
+        if (lazyOff[b] == ~0u) {
+            lazyOff[b] = static_cast<uint32_t>(lazyTable.size());
+            for (uint32_t k = 0; k < np; ++k) {
+                const size_t first = lazyTable.size();
+                for (uint32_t i = 0; i < nphi; ++i) {
+                    const Inst& phi = f.insts[block.insts[i]];
+                    lazyTable.push_back(ArgPhi{k < phi.a ? f.phiArgs[phi.imm + k] : kNoValue, i, block.insts[i]});
+                }
+                std::sort(lazyTable.begin() + static_cast<ptrdiff_t>(first), lazyTable.end());
+            }
+        }
+        const ArgPhi* table = lazyTable.data() + lazyOff[b] + static_cast<size_t>(k0) * nphi;
         const ArgPhi* lo = std::lower_bound(table, table + nphi, ArgPhi{o0, 0, 0});
         ValueId best = kNoValue;
         uint32_t bestIndex = ~0u;
@@ -432,16 +534,26 @@ StateValues ComputeStateValues(const Function& f) {
                 bestIndex = it->index;
                 break;
             }
-        // Phis with no argument k0 (only in malformed input) sort last.
-        for (const ArgPhi* it = std::lower_bound(table, table + nphi, ArgPhi{kNoValue, 0, 0});
-             it != table + nphi && it->index < bestIndex; ++it)
-            if (matches(it->phi)) {
-                best = it->phi;
-                break;
-            }
+        if (anyShortPhi) {
+            for (const ArgPhi* it = std::lower_bound(table, table + nphi, ArgPhi{kNoValue, 0, 0});
+                 it != table + nphi && it->index < bestIndex; ++it)
+                if (matches(it->phi)) {
+                    best = it->phi;
+                    break;
+                }
+        }
         return best;
     };
-    // Sweeps in RPO over the blocks whose predecessors changed since they were last met (all of them at first).
+
+    if (!hasBackEdge && !anyShortPhi) {
+        for (BlockId b : rpo) {
+            if (b == 0 || f.blocks[b].barrierEntry) continue;
+            ValueId* in = sv.InRow(b);
+            for (uint32_t s = 0; s < nregs; ++s) in[s] = meet(b, s);
+        }
+        return sv;
+    }
+
     std::vector<uint8_t> dirty(nb, 1);
     auto touchSuccessors = [&](BlockId b) {
         BlockId succ[2];
@@ -455,11 +567,10 @@ StateValues ComputeStateValues(const Function& f) {
             dirty[b] = 0;
             ValueId* in = sv.InRow(b);
             bool rowChanged = false;
-            for (uint32_t i = 0; i < nregs; ++i) {
-                const uint32_t r = regs[i];
-                const ValueId m = meet(b, r);
-                if (m != in[r]) {
-                    in[r] = m;
+            for (uint32_t s = 0; s < nregs; ++s) {
+                const ValueId m = meet(b, s);
+                if (m != in[s]) {
+                    in[s] = m;
                     rowChanged = true;
                 }
             }
@@ -470,25 +581,22 @@ StateValues ComputeStateValues(const Function& f) {
         }
         if (!changed) break;
     }
-    // Check every claim against the local rules; drop failures until all hold (each step only drops, so this ends).
-    auto holds = [&](BlockId b, uint32_t r, ValueId w) {
+    auto holds = [&](BlockId b, uint32_t slot, ValueId w) {
         const Block& block = f.blocks[b];
-        const bool isPhi = f.insts[w].op == Op::Phi && PlacedIn(b, w);  // one of b's own phis
+        const bool isPhi = f.insts[w].op == Op::Phi && PlacedIn(b, w);
         for (uint32_t k = 0; k < block.preds.size(); ++k) {
             const BlockId p = block.preds[k];
-            if (!reachable[p]) continue;
-            const ValueId o = out(p, r);
+            if (rpoPos[p] == ~0u) continue;
+            const ValueId o = out(p, slot);
             if (o == kNoValue || o == kSvTop) return false;
-            // A phi of b is reassigned on every edge into b: State must hold its argument for that edge (holding
-            // the phi's previous value is not enough on a back edge).
             if (isPhi ? (k >= f.insts[w].a || f.phiArgs[f.insts[w].imm + k] != o) : o != w) return false;
         }
         return true;
     };
     for (BlockId b : rpo) {
         ValueId* in = sv.InRow(b);
-        for (uint32_t i = 0; i < nregs; ++i)
-            if (in[regs[i]] == kSvTop) in[regs[i]] = kNoValue;
+        for (uint32_t s = 0; s < nregs; ++s)
+            if (in[s] == kSvTop) in[s] = kNoValue;
     }
     std::fill(dirty.begin(), dirty.end(), 1);
     for (bool changed = true; changed;) {
@@ -498,10 +606,9 @@ StateValues ComputeStateValues(const Function& f) {
             dirty[b] = 0;
             ValueId* in = sv.InRow(b);
             bool rowChanged = false;
-            for (uint32_t i = 0; i < nregs; ++i) {
-                const uint32_t r = regs[i];
-                if (in[r] == kNoValue || holds(b, r, in[r])) continue;
-                in[r] = kNoValue;
+            for (uint32_t s = 0; s < nregs; ++s) {
+                if (in[s] == kNoValue || holds(b, s, in[s])) continue;
+                in[s] = kNoValue;
                 rowChanged = true;
             }
             if (rowChanged) {
