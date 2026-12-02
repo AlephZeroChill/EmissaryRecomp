@@ -13,8 +13,46 @@
 #include <chrono>
 #include <cstring>
 
+#if defined(__SANITIZE_THREAD__)
+#define POYO_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define POYO_TSAN 1
+#endif
+#endif
+
+#if !defined(POYO_TSAN) && defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/membarrier.h>)
+#include <linux/membarrier.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define POYO_USE_LINUX_MEMBARRIER 1
+#endif
+#elif !defined(POYO_TSAN) && defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#define POYO_USE_WIN_MEMBARRIER 1
+#endif
+
 namespace poyo::rt {
 namespace {
+
+bool HasAsymBarrier() noexcept {
+#if defined(POYO_USE_LINUX_MEMBARRIER)
+    static const bool supported = [] {
+        const long cmds = ::syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0);
+        if (cmds < 0 || (cmds & MEMBARRIER_CMD_PRIVATE_EXPEDITED) == 0) return false;
+        return ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) == 0;
+    }();
+    return supported;
+#elif defined(POYO_USE_WIN_MEMBARRIER)
+    return true;
+#else
+    return false;
+#endif
+}
 
 // Dead IR regions are freed at the end of an activation; a guest that never leaves Run frees them at an IR dispatch
 // once this many have piled up (those an IR frame still holds stay).
@@ -121,13 +159,8 @@ POYO_NO_SANITIZE("function") uint32_t Runtime::EnterNative(Entry& e, State& s, u
     s.pc = pc;  // the trampoline enters with NPC = State::pc (the hook stub reads it)
     const uint32_t status = trampoline_(&s, memory_->base(), offset);
     // Out of compiled code: the activation's frames are gone (the exit stub dropped them).
-    std::lock_guard<std::mutex> lock(mutex_);
-    e.hasFrames = false;
-    if (e.inCode) {
-        e.inCode = false;
-        if (running_.fetch_sub(1, std::memory_order_seq_cst) == 1 && reclaiming_.load(std::memory_order_seq_cst))
-            worldCv_.notify_all();
-    }
+    e.hasFrames.store(0, std::memory_order_release);
+    LeaveCodeFast(e);
     return status;
 }
 
@@ -138,7 +171,7 @@ uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) no
     if (e.pending == Pending::None && offset != stubs_.sentinelStub && offset != stubs_.hookStub) {
         // Region code: the caller enters the trampoline at it. Its frames count from now on (their bounds are
         // recorded at the first C++ boundary, and nobody looks at them before: inCode).
-        e.hasFrames = true;
+        e.hasFrames.store(1, std::memory_order_release);
         EnterCodeLocked(e);
     }
     return offset;
@@ -461,14 +494,8 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
     }
     e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
     e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
-    // Lock-free leave of compiled code: Dekker handshake with ReclaimWorldLocked (seq_cst).
-    if (e.inCode) {
-        e.inCode = false;
-        if (running_.fetch_sub(1, std::memory_order_seq_cst) == 1 && reclaiming_.load(std::memory_order_seq_cst)) {
-            std::unique_lock<std::mutex> lock(mutex_);
-            if (running_.load(std::memory_order_relaxed) == 0) worldCv_.notify_all();
-        }
-    }
+    // Lock-free leave of compiled code (asymmetric barrier paired with ReclaimWorldLocked).
+    LeaveCodeFast(e);
     if (!hook.fn) {
         // Hook was cleared (or snapshot raced with SetHook): take the lock and resolve canonically.
         std::unique_lock<std::mutex> lock(mutex_);
@@ -488,18 +515,8 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
     s.pc = pc;
     const HookResult result = hook.fn(s, hook.user);
     isa::ApplyFpscr(s.fpscr);
-    // Lock-free return fast path: Dekker handshake with ReclaimWorldLocked + seqlock GQR verification.
-    if (result == HookResult::Return) {
-        running_.fetch_add(1, std::memory_order_seq_cst);
-        if (!reclaiming_.load(std::memory_order_seq_cst) && GqrFastMatches(s)) {
-            e.inCode = true;
-            return 0;  // guest return
-        }
-        if (running_.fetch_sub(1, std::memory_order_seq_cst) == 1 && reclaiming_.load(std::memory_order_seq_cst)) {
-            std::unique_lock<std::mutex> lock(mutex_);
-            if (running_.load(std::memory_order_relaxed) == 0) worldCv_.notify_all();
-        }
-    }
+    // Lock-free return fast path: asymmetric barrier handshake with ReclaimWorldLocked + seqlock GQR verification.
+    if (result == HookResult::Return && TryEnterCodeFast(e, s)) return 0;  // guest return
     std::unique_lock<std::mutex> lock(mutex_);
     WaitWorldLocked(lock);
     uint32_t offset = 0;  // a guest return
@@ -568,19 +585,63 @@ void Runtime::UnregisterActivationLocked(Entry& e) noexcept {
     e.prevActive = e.nextActive = nullptr;
 }
 
+void Runtime::AsymBarrierSlow() noexcept {
+    if (HasAsymBarrier()) {
+#if defined(POYO_USE_LINUX_MEMBARRIER)
+        ::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0);
+#elif defined(POYO_USE_WIN_MEMBARRIER)
+        ::FlushProcessWriteBuffers();
+#endif
+    } else {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+}
+
+uint32_t Runtime::RunningCountLocked() const noexcept {
+    uint32_t count = 0;
+    for (const Entry* a = activations_; a; a = a->nextActive)
+        if (a->inCode.load(std::memory_order_acquire) != 0) ++count;
+    return count;
+}
+
+void Runtime::LeaveCodeFast(Entry& e) noexcept {
+    if (e.inCode.load(std::memory_order_relaxed) == 0) return;
+    e.inCode.store(0, std::memory_order_release);
+    if (HasAsymBarrier()) {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        if (!reclaiming_.load(std::memory_order_relaxed)) [[likely]] return;
+    } else {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!reclaiming_.load(std::memory_order_seq_cst)) [[likely]] return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (RunningCountLocked() == 0) worldCv_.notify_all();
+}
+
+bool Runtime::TryEnterCodeFast(Entry& e, const State& s) noexcept {
+    e.inCode.store(1, std::memory_order_release);
+    if (HasAsymBarrier()) {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        if (!reclaiming_.load(std::memory_order_relaxed) && GqrFastMatches(s)) [[likely]] return true;
+    } else {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!reclaiming_.load(std::memory_order_seq_cst) && GqrFastMatches(s)) [[likely]] return true;
+    }
+    LeaveCodeFast(e);
+    return false;
+}
+
 void Runtime::LeaveCodeLocked(std::unique_lock<std::mutex>& lock, Entry& e) noexcept {
-    if (e.inCode) {
-        e.inCode = false;
-        if (running_.fetch_sub(1, std::memory_order_seq_cst) == 1 && reclaiming_.load(std::memory_order_seq_cst))
-            worldCv_.notify_all();
+    if (e.inCode.load(std::memory_order_relaxed) != 0) {
+        e.inCode.store(0, std::memory_order_release);
+        if (reclaiming_.load(std::memory_order_seq_cst) && RunningCountLocked() == 0) worldCv_.notify_all();
     }
     WaitWorldLocked(lock);
 }
 
 void Runtime::EnterCodeLocked(Entry& e) noexcept {
-    if (e.inCode) return;
-    e.inCode = true;
-    running_.fetch_add(1, std::memory_order_seq_cst);
+    if (e.inCode.load(std::memory_order_relaxed) != 0) return;
+    e.inCode.store(1, std::memory_order_release);
 }
 
 void Runtime::WaitWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
@@ -598,12 +659,15 @@ void Runtime::ReclaimWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
     // call return (a boundary). Code looping inside one region without either delays the stop until it does, as for
     // RequestStop.
     KillAllLocked();
-    worldCv_.wait(lock, [&] { return running_.load(std::memory_order_seq_cst) == 0; });
+    // Asymmetric barrier: guarantees every thread's prior inCode store is visible here, and every thread's subsequent
+    // reclaiming_ check sees true before entering or leaving compiled code.
+    AsymBarrierSlow();
+    worldCv_.wait(lock, [&] { return RunningCountLocked() == 0; });
     uint64_t frames = 0;
     bool any = false;
     for (const Entry* a = activations_; a; a = a->nextActive) {
         any = true;
-        if (a->hasFrames && exec_) frames += RewriteFramesLocked(*a);
+        if (a->hasFrames.load(std::memory_order_acquire) != 0 && exec_) frames += RewriteFramesLocked(*a);
     }
     if (hookSnaps_.size() > 1) {
         const HookSnapshot* cur = hookSnap_.load(std::memory_order_relaxed);

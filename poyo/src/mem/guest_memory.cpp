@@ -29,12 +29,13 @@ void SetBits(uint8_t* map, uint32_t first, uint32_t end) noexcept {
     const uint8_t fm = static_cast<uint8_t>(0xFFu << (first & 7));
     const uint8_t lm = static_cast<uint8_t>(0xFFu >> (7 - ((end - 1) & 7)));
     if (fb == lb) {
-        map[fb] |= fm & lm;
+        const uint8_t v = static_cast<uint8_t>(__atomic_load_n(&map[fb], __ATOMIC_RELAXED) | (fm & lm));
+        __atomic_store_n(&map[fb], v, __ATOMIC_RELAXED);
         return;
     }
-    map[fb] |= fm;
-    std::memset(map + fb + 1, 0xFF, lb - fb - 1);
-    map[lb] |= lm;
+    __atomic_store_n(&map[fb], static_cast<uint8_t>(__atomic_load_n(&map[fb], __ATOMIC_RELAXED) | fm), __ATOMIC_RELAXED);
+    for (uint32_t b = fb + 1; b < lb; ++b) __atomic_store_n(&map[b], uint8_t{0xFFu}, __ATOMIC_RELAXED);
+    __atomic_store_n(&map[lb], static_cast<uint8_t>(__atomic_load_n(&map[lb], __ATOMIC_RELAXED) | lm), __ATOMIC_RELAXED);
 }
 
 void ClearBits(uint8_t* map, uint32_t first, uint32_t end) noexcept {
@@ -43,12 +44,13 @@ void ClearBits(uint8_t* map, uint32_t first, uint32_t end) noexcept {
     const uint8_t fm = static_cast<uint8_t>(0xFFu << (first & 7));
     const uint8_t lm = static_cast<uint8_t>(0xFFu >> (7 - ((end - 1) & 7)));
     if (fb == lb) {
-        map[fb] &= static_cast<uint8_t>(~(fm & lm));
+        const uint8_t v = static_cast<uint8_t>(__atomic_load_n(&map[fb], __ATOMIC_RELAXED) & ~(fm & lm));
+        __atomic_store_n(&map[fb], v, __ATOMIC_RELAXED);
         return;
     }
-    map[fb] &= static_cast<uint8_t>(~fm);
-    std::memset(map + fb + 1, 0, lb - fb - 1);
-    map[lb] &= static_cast<uint8_t>(~lm);
+    __atomic_store_n(&map[fb], static_cast<uint8_t>(__atomic_load_n(&map[fb], __ATOMIC_RELAXED) & ~fm), __ATOMIC_RELAXED);
+    for (uint32_t b = fb + 1; b < lb; ++b) __atomic_store_n(&map[b], uint8_t{0}, __ATOMIC_RELAXED);
+    __atomic_store_n(&map[lb], static_cast<uint8_t>(__atomic_load_n(&map[lb], __ATOMIC_RELAXED) & ~lm), __ATOMIC_RELAXED);
 }
 
 bool AnyBits(const uint8_t* map, uint32_t first, uint32_t end) noexcept {
@@ -56,11 +58,20 @@ bool AnyBits(const uint8_t* map, uint32_t first, uint32_t end) noexcept {
     const uint32_t fb = first >> 3, lb = (end - 1) >> 3;
     const uint8_t fm = static_cast<uint8_t>(0xFFu << (first & 7));
     const uint8_t lm = static_cast<uint8_t>(0xFFu >> (7 - ((end - 1) & 7)));
-    if (fb == lb) return (map[fb] & fm & lm) != 0;
-    if (map[fb] & fm) return true;
-    for (uint32_t b = fb + 1; b < lb; ++b)
-        if (map[b]) return true;
-    return (map[lb] & lm) != 0;
+    if (fb == lb) return (__atomic_load_n(&map[fb], __ATOMIC_RELAXED) & fm & lm) != 0;
+    if (__atomic_load_n(&map[fb], __ATOMIC_RELAXED) & fm) return true;
+    uint32_t b = fb + 1;
+    while (b < lb && (b & 7u) != 0) {
+        if (__atomic_load_n(&map[b], __ATOMIC_RELAXED)) return true;
+        ++b;
+    }
+    while (b + 8 <= lb) {
+        if (__atomic_load_n(reinterpret_cast<const uint64_t*>(map + b), __ATOMIC_RELAXED) != 0) return true;
+        b += 8;
+    }
+    for (; b < lb; ++b)
+        if (__atomic_load_n(&map[b], __ATOMIC_RELAXED)) return true;
+    return (__atomic_load_n(&map[lb], __ATOMIC_RELAXED) & lm) != 0;
 }
 }  // namespace
 
@@ -165,9 +176,9 @@ void GuestMemory::UpdatePolicy(uint32_t address, uint32_t size, uint8_t orBits, 
         const auto apply = [&](uint32_t start, uint8_t clear) {
             const uint32_t first = start >> layout::kPolicyShift;
             const uint32_t last = (start + bytes - 1) >> layout::kPolicyShift;
-            // Relaxed atomic stores: guest stores on other threads read these bytes concurrently (bus.h).
+            // Release atomic stores: pair with AnyPolicy's acquire load so MarkCode precedes kPolicyCode visibility.
             for (uint32_t p = first; p <= last; ++p)
-                __atomic_store_n(&policy[p], static_cast<uint8_t>((policy[p] & ~clear) | orBits), __ATOMIC_RELAXED);
+                __atomic_store_n(&policy[p], static_cast<uint8_t>((policy[p] & ~clear) | orBits), __ATOMIC_RELEASE);
         };
         if (!ram) {
             apply(o, static_cast<uint8_t>(clearBits & ~layout::kPolicySlow));
@@ -191,7 +202,7 @@ bool GuestMemory::AnyPolicy(uint32_t address, uint32_t size, uint8_t flags) cons
     bool any = false;
     guest::ForEachSpan(address, size, [&](uint32_t o, uint32_t bytes, uint32_t, bool) {
         for (uint32_t p = o >> layout::kPolicyShift, last = (o + bytes - 1) >> layout::kPolicyShift; p <= last; ++p)
-            any |= (__atomic_load_n(&policy[p], __ATOMIC_RELAXED) & flags) != 0;
+            any |= (__atomic_load_n(&policy[p], __ATOMIC_ACQUIRE) & flags) != 0;
     });
     return any;
 }

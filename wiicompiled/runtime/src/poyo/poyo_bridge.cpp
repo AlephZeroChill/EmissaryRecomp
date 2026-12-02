@@ -24,6 +24,7 @@
 #include "poyo/state.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -176,6 +177,31 @@ void FromContextT(const CpuContext& c, State& s) {
     s.srr1 = c.srr1;
     s.msr = c.msr;
 }
+// Fast variant used by ~HookScope: skips the expensive 8-field CR decode whenever `c.crv[i]` was not modified
+// since ToContext (which set entryCrv[i] = PpcCrvFromNibble(CrvNibble(s.cr[i]))).
+void FromContextWithSavedCrv(const CpuContext& c, State& s, const uint64_t (&entryCrv)[8]) {
+    std::memcpy(s.gpr, c.gpr, sizeof s.gpr);
+    if (std::memcmp(c.crv, entryCrv, sizeof entryCrv) != 0) [[unlikely]] {
+        for (int i = 0; i < 8; ++i) {
+            if (c.crv[i] == entryCrv[i]) continue;
+            const uint32_t nibble = PpcCrvNibble(c.crv[i]);
+            if (nibble != poyo::isa::CrvNibble(s.cr[i])) s.cr[i] = poyo::isa::CrvFromNibble(nibble);
+        }
+    }
+    s.lr = c.lr;
+    s.ctr = c.ctr;
+    if (c.xer != poyo::GetXer(s)) [[unlikely]] poyo::SetXer(s, c.xer);
+    s.fpscr = c.fpscr;
+    for (int i = 0; i < 32; ++i) s.fpr[i].ps0 = c.fpr[i].raw;
+    std::memcpy(s.gqr, c.gqr, sizeof s.gqr);
+    s.spr[poyo::spr::kHid0] = c.hid0;
+    s.spr[poyo::spr::kHid1] = c.hid1;
+    s.spr[poyo::spr::kHid2] = c.hid2;
+    s.srr0 = c.srr0;
+    s.srr1 = c.srr1;
+    s.msr = c.msr;
+}
+
 inline void FromContext(const CpuContext& c, State& s, bool fresh) {
     if (fresh) FromContextT<true>(c, s);
     else FromContextT<false>(c, s);
@@ -259,16 +285,19 @@ struct HookScope {
     CpuContext* prevCtx;
     bool nested;
     CpuContext saved;
+    uint64_t entryCrv[8];
     explicit HookScope(State& state)
         : s(state), previous(t_current), prevCtx(g_currentCpuContext), nested(t_hookDepth++ > 0) {
-        if (nested) [[unlikely]] saved = GetPersistentCpuContext();
+        CpuContext& cpu = GetPersistentCpuContext();
+        if (nested) [[unlikely]] saved = cpu;
         t_current = &s;
-        g_currentCpuContext = &GetPersistentCpuContext();
-        ToContext(s, GetPersistentCpuContext());
+        g_currentCpuContext = &cpu;
+        ToContext(s, cpu);
+        std::memcpy(entryCrv, cpu.crv, sizeof entryCrv);
         SyncHostNiMirror(s.fpscr);
     }
     ~HookScope() {
-        FromContextT<false>(GetPersistentCpuContext(), s);
+        FromContextWithSavedCrv(GetPersistentCpuContext(), s, entryCrv);
         if (nested) [[unlikely]] GetPersistentCpuContext() = saved;
         --t_hookDepth;
         g_currentCpuContext = prevCtx;
@@ -297,6 +326,12 @@ std::vector<PristineSection> g_pristineText;
 std::vector<uint32_t> g_dolEntries;
 std::vector<uint32_t> g_bootPrecompileEntries;
 std::vector<std::unique_ptr<CodeGuard>> g_codeGuards;
+constexpr size_t kGuardTableSize = 128;  // power of 2, >> ~25 registered guards
+struct GuardLookupSlot {
+    uint32_t address = 0;
+    const std::atomic<uint8_t>* intact = nullptr;
+};
+std::array<GuardLookupSlot, kGuardTableSize> g_guardTable{};
 std::atomic<uint64_t> g_codeGuardGen{1};
 std::atomic<uint64_t> g_codeGuardCheckedGen{0};
 std::mutex g_codeGuardMu;
@@ -329,6 +364,15 @@ CodeGuard* RegisterCodeGuard(uint32_t address) {
     }
     CodeGuard* ptr = g.get();
     g_codeGuards.push_back(std::move(g));
+    size_t slot = ((address >> 2) * 0x9E3779B1u) & (kGuardTableSize - 1u);
+    for (size_t probe = 0; probe < kGuardTableSize; ++probe) {
+        auto& s = g_guardTable[(slot + probe) & (kGuardTableSize - 1u)];
+        if (s.address == 0 || s.address == address) {
+            s.address = address;
+            s.intact = &ptr->intact;
+            break;
+        }
+    }
     return ptr;
 }
 
@@ -496,7 +540,7 @@ bool PureLeafUsesFp(uint32_t a) noexcept {
 
 poyo::HookResult FastLeafIntHook(State& s, void* user) noexcept {
     const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
-    CpuContext cpu{};
+    CpuContext cpu;  // pure AbiTrampoline int leaf only reads gpr[1], gpr[3..10] and writes gpr[3..4]
     cpu.gpr[1] = s.gpr[1];
     std::memcpy(&cpu.gpr[3], &s.gpr[3], 8 * sizeof(uint32_t));
     try {
@@ -513,7 +557,7 @@ poyo::HookResult FastLeafIntHook(State& s, void* user) noexcept {
 
 poyo::HookResult FastLeafTypedHook(State& s, void* user) noexcept {
     const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
-    CpuContext cpu{};
+    CpuContext cpu;  // pure AbiTrampoline typed leaf only reads gpr[1], gpr[3..10], fpr[1..8]
     cpu.gpr[1] = s.gpr[1];
     std::memcpy(&cpu.gpr[3], &s.gpr[3], 8 * sizeof(uint32_t));
     for (int i = 1; i <= 8; ++i) cpu.fpr[i].raw = s.fpr[i].ps0;
@@ -730,7 +774,8 @@ poyo::HookResult LeafG3dHook(State& s, void* user) noexcept {
     EnsureCodeGuardsFresh();
     if (b->guard && b->guard->intact.load(std::memory_order_acquire) == 0) return poyo::HookResult::RunOriginal;
     SyncHostNiMirror(s.fpscr);
-    CpuContext cpu{};
+    CpuContext cpu;
+    cpu.gpr[0] = s.gpr[0];
     cpu.gpr[1] = s.gpr[1];
     cpu.gpr[2] = s.gpr[2];
     cpu.gpr[3] = s.gpr[3];
@@ -738,6 +783,7 @@ poyo::HookResult LeafG3dHook(State& s, void* user) noexcept {
     cpu.gpr[5] = s.gpr[5];
     cpu.gpr[6] = s.gpr[6];
     std::memcpy(&cpu.gpr[27], &s.gpr[27], 5 * sizeof(uint32_t));
+    cpu.crv[0] = 0;
     cpu.lr = s.lr;
     cpu.xer = poyo::GetXer(s);
     cpu.gqr[0] = s.gqr[0];
@@ -758,7 +804,7 @@ poyo::HookResult LeafGameMathHook(State& s, void* user) noexcept {
     const auto* b = static_cast<const BodyHookBinding*>(user);
     if (DirectGuardBlocked(b->guard, b->address)) [[unlikely]] return poyo::HookResult::RunOriginal;
     SyncHostNiMirror(s.fpscr);
-    CpuContext cpu{};
+    CpuContext cpu;
     cpu.gpr[1] = s.gpr[1];
     cpu.gpr[2] = s.gpr[2];
     cpu.gpr[3] = s.gpr[3];
@@ -766,6 +812,7 @@ poyo::HookResult LeafGameMathHook(State& s, void* user) noexcept {
     cpu.gpr[5] = s.gpr[5];
     cpu.fpr[1].raw = s.fpr[1].ps0;
     cpu.fpr[2].raw = s.fpr[2].ps0;
+    cpu.crv[0] = 0;
     cpu.fpscr = s.fpscr;
     cpu.xer = poyo::GetXer(s);
     cpu.gqr[0] = s.gqr[0];
@@ -1139,6 +1186,7 @@ void InstallHooks() {
     auto oldNativeBindings = std::move(g_nativeBindings);
     auto oldBodyBindings = std::move(g_bodyBindings);
     auto oldCodeGuards = std::move(g_codeGuards);
+    g_guardTable.fill({});
     {
         std::lock_guard<std::mutex> lock(hstats.mu);
         hstats.entries.clear();
@@ -1361,8 +1409,11 @@ void WriteCode(uint32_t address, const void* data, uint32_t size) {
 
 bool NativeCodeIntact(uint32_t address) {
     EnsureCodeGuardsFresh();
-    for (const auto& g : g_codeGuards) {
-        if (g->address == address) return g->intact.load(std::memory_order_acquire) != 0;
+    const size_t slot = ((address >> 2) * 0x9E3779B1u) & (kGuardTableSize - 1u);
+    for (size_t probe = 0; probe < kGuardTableSize; ++probe) {
+        const auto& s = g_guardTable[(slot + probe) & (kGuardTableSize - 1u)];
+        if (s.address == address) return s.intact->load(std::memory_order_acquire) != 0;
+        if (s.address == 0) return false;
     }
     return false;
 }
@@ -1382,7 +1433,9 @@ bool NativeBodyEnabled(uint32_t address) {
 }
 
 bool AxfxAsyncEnabled() {
-    return EnvU32("BRAWL_POYO_NATIVE_BODIES", 1) != 0 && EnvU32("BRAWL_POYO_AXFX_ASYNC", 1) != 0;
+    static const bool enabled =
+        EnvU32("BRAWL_POYO_NATIVE_BODIES", 1) != 0 && EnvU32("BRAWL_POYO_AXFX_ASYNC", 1) != 0;
+    return enabled;
 }
 
 void* NewFiberState() { return NewOwnedState().release(); }

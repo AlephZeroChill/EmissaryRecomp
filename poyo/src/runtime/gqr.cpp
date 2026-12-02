@@ -131,8 +131,8 @@ void Runtime::GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning, bo
         }
         GqrPublishLocked(n);
         if (!(gqr_.dynamic & bit)) {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (running_.load(std::memory_order_seq_cst) > selfCount) {
+            AsymBarrierSlow();
+            if (RunningCountLocked() > selfCount) {
                 gqr_.dynamic |= bit;
                 GqrPublishLocked(n);
             }
@@ -154,12 +154,12 @@ void Runtime::GqrChangedLocked(uint32_t n, uint32_t value, bool otherRunning, bo
     else
         gqr_.value[n] = value;
     GqrPublishLocked(n);
-    // Dekker check against HookFromCode's lock-free fast path (running_.fetch_add(seq_cst) -> GqrFastMatches):
+    // Asymmetric barrier check against HookFromCode's lock-free fast path (inCode=1 -> GqrFastMatches):
     // if another activation entered compiled code concurrently while observing the old value, promote to dynamic
     // before releasing mutex_ so no region specialized for the new value can ever be published.
     if (!(gqr_.dynamic & bit)) {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (running_.load(std::memory_order_seq_cst) > selfCount) {
+        AsymBarrierSlow();
+        if (RunningCountLocked() > selfCount) {
             gqr_.dynamic |= bit;
             GqrPublishLocked(n);
         }
@@ -191,8 +191,8 @@ void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning, bo
         }
         SdaPublishLocked(k);
         if (!(gqr_.sdaDynamic & bit)) {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (running_.load(std::memory_order_seq_cst) > selfCount) {
+            AsymBarrierSlow();
+            if (RunningCountLocked() > selfCount) {
                 gqr_.sdaDynamic |= bit;
                 SdaPublishLocked(k);
             }
@@ -224,8 +224,8 @@ void Runtime::SdaChangedLocked(uint32_t k, uint32_t value, bool otherRunning, bo
     }
     SdaPublishLocked(k);
     if (!(gqr_.sdaDynamic & bit)) {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (running_.load(std::memory_order_seq_cst) > selfCount) {
+        AsymBarrierSlow();
+        if (RunningCountLocked() > selfCount) {
             gqr_.sdaDynamic |= bit;
             SdaPublishLocked(k);
         }
@@ -241,17 +241,17 @@ void Runtime::GqrSyncLocked(const State& s) noexcept {
             const uint32_t n = static_cast<uint32_t>(std::countr_zero(active));
             active &= static_cast<uint8_t>(active - 1u);
             if (s.gqr[n] != gqr_.value[n])
-                GqrChangedLocked(n, s.gqr[n], running_.load(std::memory_order_seq_cst) > 0, false);
+                GqrChangedLocked(n, s.gqr[n], RunningCountLocked() > 0, false);
         }
         const uint8_t sdaActive = static_cast<uint8_t>(3u & ~gqr_.sdaDynamic);
         if ((sdaActive & 1u) && s.gpr[2] != gqr_.sdaValue[0])
-            SdaChangedLocked(0, s.gpr[2], running_.load(std::memory_order_seq_cst) > 0, false);
+            SdaChangedLocked(0, s.gpr[2], RunningCountLocked() > 0, false);
         if ((sdaActive & 2u) && s.gpr[13] != gqr_.sdaValue[1])
-            SdaChangedLocked(1, s.gpr[13], running_.load(std::memory_order_seq_cst) > 0, false);
+            SdaChangedLocked(1, s.gpr[13], RunningCountLocked() > 0, false);
         return;
     }
-    // Caller is outside compiled code (inCode == false), so `running_` counts only OTHER activations in compiled code.
-    const bool otherRunning = running_.load(std::memory_order_seq_cst) > 0;
+    // Caller is outside compiled code (inCode == 0), so RunningCountLocked() counts only OTHER activations in code.
+    const bool otherRunning = RunningCountLocked() > 0;
     for (uint32_t n = 0; n < 8; ++n) GqrChangedLocked(n, s.gqr[n], otherRunning, false);
     SdaChangedLocked(0, s.gpr[2], otherRunning, false);
     SdaChangedLocked(1, s.gpr[13], otherRunning, false);
@@ -259,9 +259,8 @@ void Runtime::GqrSyncLocked(const State& s) noexcept {
 
 void Runtime::GqrWrite(State& s, uint32_t n) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
-    // Caller is inside compiled code (inCode == true, counted in `running_`), so another activation is concurrently in
-    // compiled code iff `running_ > 1`.
-    const bool otherRunning = running_.load(std::memory_order_seq_cst) > 1;
+    // Caller is inside compiled code (inCode == 1), so another activation is concurrently in code iff count > 1.
+    const bool otherRunning = RunningCountLocked() > 1;
     if (n < 8u) {
         GqrChangedLocked(n, s.gqr[n], otherRunning, true);
     } else if (n < 10u) {

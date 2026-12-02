@@ -57,7 +57,10 @@ void ApplyFpscr(uint32_t fpscr) noexcept;        // SetHostFpControl(HostFpContr
 // Applies a guest FPSCR for a scope and restores the host's own environment after.
 class FpEnvScope {
 public:
-    explicit FpEnvScope(uint32_t fpscr) noexcept : saved_(GetHostFpControl()) { ApplyFpscr(fpscr); }
+    explicit FpEnvScope(uint32_t fpscr) noexcept : saved_(GetHostFpControl()) {
+        const uint32_t want = HostFpControlFor(fpscr, saved_);
+        if (want != saved_) SetHostFpControl(want);
+    }
     ~FpEnvScope() {
         if (GetHostFpControl() != saved_) SetHostFpControl(saved_);
     }

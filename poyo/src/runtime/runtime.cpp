@@ -181,6 +181,15 @@ void Runtime::RegisterLocked(uint32_t id, const std::vector<ir::CodeRange>& code
     std::sort(r.pages.begin(), r.pages.end());
     r.pages.erase(std::unique(r.pages.begin(), r.pages.end()), r.pages.end());
     for (uint32_t p : r.pages) {
+        const uint32_t pStart = p << kPageShift;
+        const uint32_t pEnd = pStart + (1u << kPageShift);
+        uint32_t minLo = pEnd, maxHi = pStart;
+        for (const ir::CodeRange& c : r.ranges) {
+            if (c.start < pEnd && pStart < c.end) {
+                minLo = std::min(minLo, std::max(c.start, pStart));
+                maxHi = std::max(maxHi, std::min(c.end, pEnd));
+            }
+        }
         uint32_t l;
         if (freeLink_ != kNil) {
             l = freeLink_;
@@ -189,7 +198,7 @@ void Runtime::RegisterLocked(uint32_t id, const std::vector<ir::CodeRange>& code
             l = static_cast<uint32_t>(links_.size());
             links_.push_back({});
         }
-        links_[l] = {id, pageHead_[p]};
+        links_[l] = {id, pageHead_[p], static_cast<uint16_t>(minLo - pStart), static_cast<uint16_t>(maxHi - pStart)};
         pageHead_[p] = l;
     }
     if (r.original)
@@ -675,11 +684,16 @@ bool Runtime::InvalidateLocked(uint32_t address, uint32_t size, uint32_t current
         const uint32_t end = canonical + bytes;
         for (uint32_t p = canonical >> kPageShift; p <= (end - 1) >> kPageShift; ++p) {
             if (!(policy[p] & layout::kPolicyCode)) continue;
-            const uint32_t lo = std::max(canonical, p << kPageShift);
-            const uint32_t hi = std::min(end, (p + 1) << kPageShift);
+            const uint32_t pStart = p << kPageShift;
+            const uint32_t lo = std::max(canonical, pStart);
+            const uint32_t hi = std::min(end, pStart + (1u << kPageShift));
             if (!memory_->TestCode(lo, hi - lo)) continue;
+            const uint16_t qLo = static_cast<uint16_t>(lo - pStart);
+            const uint16_t qHi = static_cast<uint16_t>(hi - pStart);
             for (uint32_t l = pageHead_[p]; l != kNil; l = links_[l].next) {
-                const Region& r = *regions_[links_[l].region];
+                const Link& lk = links_[l];
+                if (lk.pageLo >= qHi || qLo >= lk.pageHi) continue;
+                const Region& r = *regions_[lk.region];
                 for (const ir::CodeRange& c : r.ranges) {
                     if (c.start < hi && lo < c.end) {
                         if (!onlyIfChanged || HashCodeRanges(base, r.ranges) != r.codeHash) victims.push_back(r.id);
@@ -766,7 +780,8 @@ void Runtime::InvalidateRange(uint32_t address, uint32_t size) noexcept {
 }
 
 void Runtime::InvalidateIfChanged(uint32_t address, uint32_t size) noexcept {
-    if (size == 0 || !memory_->AnyPolicy(address, size, layout::kPolicyCode)) return;
+    if (size == 0 || !memory_->AnyPolicy(address, size, layout::kPolicyCode) || !memory_->TestCode(address, size))
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
     InvalidateLocked(address, size, kNil, /*onlyIfChanged=*/true);
 }

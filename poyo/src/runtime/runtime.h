@@ -122,14 +122,14 @@ struct Entry {
     Pending pending = Pending::None;
     uint32_t current = kNil;      // IR loop: id of the running region (for kSlotFlags)
     uintptr_t stackLimit = 0;
-    // Reclamation (jit_abi.h), under Runtime::mutex_. topSp / resetSp are written by the owning thread at a C++
-    // boundary before it takes the lock there, and read by a reclaiming thread only while inCode is false.
+    // Reclamation (jit_abi.h): prevActive / nextActive are under Runtime::mutex_. topSp / resetSp are written by the
+    // owning thread at a C++ boundary before clearing inCode, and read by a reclaiming thread only while inCode == 0.
     Entry* prevActive = nullptr;
     Entry* nextActive = nullptr;
-    bool inCode = false;     // compiled code of this activation may be running (counted in Runtime::running_)
-    bool hasFrames = false;  // inside the trampoline: guest frames in [topSp, resetSp) (valid while !inCode)
-    uintptr_t topSp = 0;     // topmost guest frame at the last C++ boundary (State scratch kSlotFrameSp)
-    uintptr_t resetSp = 0;   // the sentinel frame (kSlotResetSp)
+    std::atomic<uint8_t> inCode{0};     // 1 while compiled code of this activation may be running
+    std::atomic<uint8_t> hasFrames{0};  // 1 while inside trampoline: guest frames in [topSp, resetSp) (valid while !inCode)
+    uintptr_t topSp = 0;                // topmost guest frame at the last C++ boundary (State scratch kSlotFrameSp)
+    uintptr_t resetSp = 0;              // the sentinel frame (kSlotResetSp)
     // The write-gather pipe's buffer (EngineOptions::gatherPipeAddress, jit_abi.h "Write-gather pipe"): compiled code
     // and SlowStore append at State scratch kSlotPipeCursor; [pipe, cursor) is pending until Runtime::PipeDrain. Per
     // activation, so concurrent host threads never share one. Left uninitialized (only [pipe, cursor) is ever read).
@@ -209,6 +209,8 @@ private:
     struct Link {
         uint32_t region;
         uint32_t next;
+        uint16_t pageLo;  // earliest code byte offset within this 4 KiB page [0, 4096)
+        uint16_t pageHi;  // past-last code byte offset within this 4 KiB page (0, 4096]
     };
     enum class Mode : uint8_t { Ir, Native };
     // A Precompile thread's private compilation target (precompile.cpp).
@@ -254,6 +256,11 @@ private:
     void UnregisterActivationLocked(Entry& e) noexcept;
     // e reached a C++ boundary from its compiled code: it no longer counts as running; waits out a reclaim.
     void LeaveCodeLocked(std::unique_lock<std::mutex>& lock, Entry& e) noexcept;
+    // Lock-free hot-path leave / enter paired with AsymBarrierSlow() on ReclaimWorldLocked / GQR changes.
+    void LeaveCodeFast(Entry& e) noexcept;
+    bool TryEnterCodeFast(Entry& e, const State& s) noexcept;
+    uint32_t RunningCountLocked() const noexcept;
+    static void AsymBarrierSlow() noexcept;
     // e goes (back) into compiled code. Only right after LeaveCodeLocked / WaitWorldLocked in the same critical section.
     void EnterCodeLocked(Entry& e) noexcept;
     void WaitWorldLocked(std::unique_lock<std::mutex>& lock) noexcept;
@@ -443,9 +450,8 @@ private:
     FlatMap stagedMap_;
     std::vector<std::unique_ptr<RegionRecord>> staged_;
     Entry* activations_ = nullptr;
-    std::atomic<uint32_t> running_{0};
     std::atomic<bool> reclaiming_{false};
-    std::condition_variable worldCv_;  // with mutex_: running_ / reclaiming_ changes
+    std::condition_variable worldCv_;  // with mutex_: inCode / reclaiming_ changes
     std::vector<uint32_t> pageHead_;
     std::vector<Link> links_;
     uint32_t freeLink_ = kNil;
