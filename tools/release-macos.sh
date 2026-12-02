@@ -89,10 +89,22 @@ foreign=$(otool -L "$program" | tail -n +2 | awk '{print $1}' |
 # Nothing from libSystem weakly: that is a function newer than the program's minimum macOS, found by a library's configure
 # check in a newer SDK, and null on older macOS (Brawl Online's Dolphin 0.2.12, built with the macOS 27 SDK on Sarah's
 # Mac, called libusb's pipe2 at start and crashed on macOS 26: Brawl Online bug report #366). __availability_version_check
-# is what @available calls, there since macOS 10.15.
+# is what @available calls, there since macOS 10.15. _dispatch_once_f has been in libSystem since macOS 10.6, so it is
+# never null on the minimum (12.0): GitHub's macos-15 runner (Xcode 16.4, clang 17) imported it weakly in v0.7.10's tag
+# run, where Sarah's Mac (clang 21) and Xcode 16.2 never do. A failure names the objects that import each one weakly.
 weak=$(nm -m "$program" | awk '/\(undefined\) weak external/ && /\(from libSystem\)/ { print $(NF - 2) }' |
-    grep -vx '__availability_version_check' || true)
-[[ -z $weak ]] || { echo "the program weakly imports from libSystem, newer than its minimum macOS: $weak" >&2; exit 1; }
+    grep -vx -e '__availability_version_check' -e '_dispatch_once_f' || true)
+if [[ -n $weak ]]; then
+    echo "the program weakly imports from libSystem, newer than its minimum macOS: $weak" >&2
+    rt=$(clang -print-resource-dir)/lib/darwin/libclang_rt.osx.a
+    { find "$native" \( -name '*.a' -o -name '*.o' \) -type f; [[ ! -f $rt ]] || echo "$rt"; } |
+        while IFS= read -r f; do
+            nm -m "$f" 2>/dev/null | awk -v f="$f" -v syms=" $(echo $weak) " '
+                /:$/ { member = $0 }
+                /\(undefined\) weak external/ && index(syms, " " $4 " ") { print "  " $4 " in " f (member != "" ? " " member : "") }'
+        done >&2 || true
+    exit 1
+fi
 # Signed ad hoc (Apple silicon runs nothing unsigned; install_name_tool's changes undid the linker's signature): the
 # libraries, then the app (its program, Info.plist and icon). A copy the launcher downloads is not quarantined, so
 # Gatekeeper does not check it.
