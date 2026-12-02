@@ -1166,8 +1166,16 @@ static bool claim_window() {
   release_surface();
   // A window that just had a Direct3D 12 swapchain (a new device after a lost one) can refuse the next one for a
   // moment: DXGI answers "Access is denied" while the old one is not all gone. Give it a second.
+  // Test hook: AURORA_TEST_VULKAN_SWAPCHAIN_FAILS=1 answers every Vulkan swapchain as an overlay layer's did in bug
+  // report #425 (VK_ERROR_INITIALIZATION_FAILED): Automatic must go on to Direct3D 12.
+  static const bool s_testVulkanSwapchainFails = [] {
+    const char* value = std::getenv("AURORA_TEST_VULKAN_SWAPCHAIN_FAILS");
+    return value != nullptr && value[0] == '1';
+  }();
   for (int attempt = 0;; ++attempt) {
-    if (SDL_ClaimWindowForGPUDevice(g_device, window)) {
+    if (s_testVulkanSwapchainFails && g_backendName == "vulkan") {
+      SDL_SetError("vkCreateSwapchainKHR VK_ERROR_INITIALIZATION_FAILED (AURORA_TEST_VULKAN_SWAPCHAIN_FAILS)");
+    } else if (SDL_ClaimWindowForGPUDevice(g_device, window)) {
       break;
     }
     const std::string error = SDL_GetError();
