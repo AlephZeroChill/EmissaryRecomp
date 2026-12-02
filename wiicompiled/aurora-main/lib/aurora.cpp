@@ -1918,6 +1918,17 @@ std::vector<PresentationJob> encode_sealed_frame_impl(gfx::SealedFrame& sealedFr
     return presentationJobs;
   }
 
+  // The present hold for a paced frame with Interpolate's slots: they start their lead after the frame's due time plus
+  // the recent frames' lateness, not after the moment it was ready, so each frame's group keeps a field from the last
+  // whatever the frame cost (on a G-Sync / FreeSync screen each gap is a refresh's length: uneven gaps flicker, bug
+  // report #428).
+  if (ctx.sealAnchored && ctx.interpolationActive && ctx.dueNanos != 0) {
+    const auto held = g_presentHold.until(ctx.dueNanos, PresentClock::now());
+    ctx.scheduleBaseNanos = (std::max)(
+        ctx.scheduleBaseNanos,
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(held.time_since_epoch()).count()));
+  }
+
   if (ctx.replayInterpolatedFrames) {
     for (uint32_t interpolatedFrame = 0; interpolatedFrame < ctx.interpolatedFrameCount;
          ++interpolatedFrame) {

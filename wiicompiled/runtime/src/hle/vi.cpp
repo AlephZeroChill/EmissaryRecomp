@@ -8,6 +8,7 @@
 #include "det_hash.h"
 #include "timebase_contract.h"
 #include "det_clock.h"
+#include "display_refresh.h"
 #include "hle_stubs.h"
 #include "runtime_config.h"
 #include "dvd_root.h"
@@ -1138,9 +1139,15 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace, bool atDisplayCo
         }
         // A match's frame (paced on the schedule, DetClock::SetPresentPacing): Aurora holds its image to the time it
         // was due plus the recent frames' lateness, so the frames stay one field apart on screen whatever this one
-        // cost (a rollback's re-run, a slower scene). Any other frame shows as soon as it is ready.
+        // cost (a rollback's re-run, a slower scene). On a screen that follows the frames (G-Sync, FreeSync) every live
+        // frame is held so too, the menus and offline play as well: there each frame's refresh lasts as long as the gap
+        // since the last one, and frames shown as soon as they were ready came a few milliseconds early or late with
+        // what each frame cost, which such a screen shows as flicker, most at 60 frames a second (Brawl Online bug
+        // report #428, Samsung Odyssey G40B 240 Hz, G-Sync). Any other frame shows as soon as it is ready.
         Clock::time_point due{};
-        const bool paced = DetClock::TakeFrameDue(&due) && DetClock::MatchPacing();
+        const bool paced = DetClock::TakeFrameDue(&due) &&
+                           (DetClock::MatchPacing() ||
+                            (DetClock::LiveFrame() && DisplayRefresh::VariableRefresh() == 1));
         const auto nanos = [](Clock::time_point t) {
             return static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
