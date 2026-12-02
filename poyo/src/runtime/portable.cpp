@@ -164,10 +164,6 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 if (r.target > hotSize) return Fail(why, "hot target out of hot bytes");
                 target = rx + hotOffset + r.target;
                 break;
-            case PClass::PromoteCounter:
-                if (at.promoteCounter == 0) return Fail(why, "promote counter missing");
-                target = data + at.promoteCounter;
-                break;
             default: return Fail(why, "bad relocation class");
         }
         uint8_t* f = bytes + r.offset;
@@ -189,8 +185,7 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 break;
             case PKind::A64Adrp: {
                 if (r.offset & 3u) return Fail(why, "unaligned AArch64 relocation");
-                if (r.cls != PClass::Validity && r.cls != PClass::Const && r.cls != PClass::PromoteCounter)
-                    return Fail(why, "adrp to code");
+                if (r.cls != PClass::Validity && r.cls != PClass::Const) return Fail(why, "adrp to code");
                 const int64_t pages = (target >> 12) - (here >> 12);
                 if (pages < -(int64_t{1} << 20) || pages >= (int64_t{1} << 20)) return Fail(why, "adrp out of reach");
                 const uint32_t v = static_cast<uint32_t>(pages);
@@ -226,11 +221,6 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
 bool DataClass(uint32_t dataOffset, const Placement& at, PortableReloc& p) noexcept {
     if (dataOffset == at.validity) {
         p.cls = PClass::Validity;
-        p.target = 0;
-        return true;
-    }
-    if (at.promoteCounter != 0 && dataOffset == at.promoteCounter) {
-        p.cls = PClass::PromoteCounter;
         p.target = 0;
         return true;
     }
@@ -464,7 +454,6 @@ constexpr uint32_t kFlagGqr = 1;
 constexpr uint32_t kFlagCold = 2;
 constexpr uint32_t kFlagSda = 4;
 constexpr uint32_t kFlagDragoon = 8;
-constexpr uint32_t kFlagHasLoop = 16;
 constexpr size_t kRelocBytes = 16;
 
 class Writer {
@@ -530,7 +519,7 @@ void SerializeRecord(const RegionRecord& r, std::vector<uint8_t>& out) {
     const bool hasSda = r.sdaMask != 0;
     w.U32(r.entryPc);
     w.U32((r.gqrMask ? kFlagGqr : 0u) | (hasCold ? kFlagCold : 0u) | (hasSda ? kFlagSda : 0u) |
-          (r.tier == Tier::Dragoon ? kFlagDragoon : 0u) | (r.hasLoop ? kFlagHasLoop : 0u));  // flags
+          (r.tier == Tier::Dragoon ? kFlagDragoon : 0u));  // flags
     w.U64(r.requestHash);
     w.U64(r.contentHash);
     w.U32(r.options.maxInstructions);
@@ -585,9 +574,8 @@ bool ParseRecord(const uint8_t* data, size_t size, RegionRecord& out) noexcept {
     Reader rd(data, size);
     out.entryPc = rd.U32();
     const uint32_t flags = rd.U32();
-    if (flags & ~(kFlagGqr | kFlagCold | kFlagSda | kFlagDragoon | kFlagHasLoop)) return false;
+    if (flags & ~(kFlagGqr | kFlagCold | kFlagSda | kFlagDragoon)) return false;
     out.tier = (flags & kFlagDragoon) != 0 ? Tier::Dragoon : Tier::Baseline;
-    out.hasLoop = (flags & kFlagHasLoop) != 0;
     out.unspecGqrMask = 0;
     out.unspecSdaMask = 0;
     out.requestHash = rd.U64();
@@ -661,7 +649,7 @@ bool ParseRecord(const uint8_t* data, size_t size, RegionRecord& out) noexcept {
         p.inCold = inCold != 0;
         p.target = rd.U32();
         p.next = static_cast<int32_t>(rd.U32());
-        if (kind < 1 || kind > 5 || cls < 1 || cls > 8) return false;
+        if (kind < 1 || kind > 5 || cls < 1 || cls > 7) return false;
         if (p.inCold && coldSize == 0) return false;
         p.kind = static_cast<PKind>(kind);
         p.cls = static_cast<PClass>(cls);

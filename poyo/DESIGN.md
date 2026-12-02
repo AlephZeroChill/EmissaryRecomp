@@ -552,9 +552,9 @@ core, rollback and the benchmark: ~10 s per replay run, valid only when replay c
 
 - **Dragoon (Tier 2), security hardening & architectural polish**:
   1. *Dragoon (Tier 2 optimizing compiler)*: renamed the Tier 2 pipeline (`src/ir/dragoon.{h,cpp}`, `Tier::Dragoon`,
-     `ExecMemory::AllocDragoon`, `EngineOptions::dragoon` / `dragoonThreshold`) after the Kirby Air Ride machine, and
+     `ExecMemory::AllocDragoon`, `EngineOptions::dragoon`) after the Kirby Air Ride machine, and
      unified Baseline and Dragoon behind a single `ir::RunPipeline` (`src/ir/pipeline.{h,cpp}`) shared by on-demand
-     compiles, background `Precompile` / Dragoon promotion workers, and `poyo_dump --dragoon`. Dragoon adds SDA
+     compiles, background `Precompile` workers, and `poyo_dump --dragoon`. Dragoon adds SDA
      (`r2`/`r13`) constant specialization + `.sdata2` load folding, interprocedural dead-on-call `StoreReg` elimination,
      software byte-swap recognition, dominator-tree GVN, natural-loop LICM, cross-block guest memory forwarding, loop-
      aware block layout, and contiguous 2 MiB-aligned hugepage zone placement (`ExecMemory::AllocDragoon`), cutting

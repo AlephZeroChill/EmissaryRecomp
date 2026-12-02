@@ -248,20 +248,6 @@ bool EmitStubCode(const backend::RuntimeSymbols& symbols, Emitter& e, backend::S
         e.LdSt(LS::STR_X, 16, kCtx, kOffExitReason);
         e.Movz(false, 0, abi::kStatusHostExit);
         e.B(exitStub);
-
-        // Tier 1 -> Tier 2 promotion (w16 = entryPc): called at region entry before any allocatable register is live.
-        out.helpers[kStubPromote] = e.Pos();
-        if (symbols.promote) {
-            e.SubImm(true, SP, SP, 16);
-            e.LdSt(LS::STR_X, 30, SP, 0);
-            e.Mov(true, 0, kCtx);
-            e.Mov(false, 1, 16);
-            e.MovImm64Fixed(16, reinterpret_cast<uint64_t>(symbols.promote));
-            e.Blr(16);
-            e.LdSt(LS::LDR_X, 30, SP, 0);
-            e.AddImm(true, SP, SP, 16);
-        }
-        e.Ret();
     }
     EmitPsqStubs(e, out);  // a64_psq_stubs.cpp
 

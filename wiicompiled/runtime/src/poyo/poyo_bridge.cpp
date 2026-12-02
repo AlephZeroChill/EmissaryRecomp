@@ -485,38 +485,24 @@ poyo::HookResult FastRestoreInterrupts(State& s, void*) noexcept {
     return poyo::HookResult::Return;
 }
 
-poyo::HookResult FastLeafLockMutex(State& s, void*) noexcept {
-    if (PoyoTryLockMutex(s.gpr[3])) [[likely]] return poyo::HookResult::Return;
-    s.pc = 0x801DEBB8u;  // rare contended slow path -> non-leaf FastLockMutex
-    return poyo::HookResult::ContinueAt;
-}
-poyo::HookResult FastLeafUnlockMutex(State& s, void*) noexcept {
-    if (PoyoTryUnlockMutex(s.gpr[3])) [[likely]] return poyo::HookResult::Return;
-    s.pc = 0x801DEC94u;  // rare waiter slow path -> non-leaf FastUnlockMutex
+template <bool (*TryFn)(uint32_t), uint32_t SlowPc>
+poyo::HookResult FastLeafMutexHook(State& s, void*) noexcept {
+    if (TryFn(s.gpr[3])) [[likely]] return poyo::HookResult::Return;
+    s.pc = SlowPc;  // rare contended / waiter slow path -> non-leaf FastSlowMutexHook
     return poyo::HookResult::ContinueAt;
 }
 
 // Contended / waiter slow paths for OSLockMutex_HLE / OSUnlockMutex_HLE: route through HookScope so fiber switches
 // inside OSSleepThread_HLE / OSWakeupThread_HLE see the real persistent CpuContext (never a zeroed stack copy).
-poyo::HookResult FastLockMutex(State& s, void*) noexcept {
+template <void (*SlowFn)(CpuContext*)>
+poyo::HookResult FastSlowMutexHook(State& s, void*) noexcept {
     try {
         HookScope scope(s);
-        OSLockMutex_HLE(&GetPersistentCpuContext());
+        SlowFn(&GetPersistentCpuContext());
     } catch (const std::exception& e) {
-        Fatal(std::string("OSLockMutex_HLE threw: ") + e.what());
+        Fatal(std::string("OSMutex_HLE threw: ") + e.what());
     } catch (...) {
-        Fatal("OSLockMutex_HLE threw");
-    }
-    return poyo::HookResult::Return;
-}
-poyo::HookResult FastUnlockMutex(State& s, void*) noexcept {
-    try {
-        HookScope scope(s);
-        OSUnlockMutex_HLE(&GetPersistentCpuContext());
-    } catch (const std::exception& e) {
-        Fatal(std::string("OSUnlockMutex_HLE threw: ") + e.what());
-    } catch (...) {
-        Fatal("OSUnlockMutex_HLE threw");
+        Fatal("OSMutex_HLE threw");
     }
     return poyo::HookResult::Return;
 }
@@ -538,29 +524,15 @@ bool PureLeafUsesFp(uint32_t a) noexcept {
     }
 }
 
-poyo::HookResult FastLeafIntHook(State& s, void* user) noexcept {
-    const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
-    CpuContext cpu;  // pure AbiTrampoline int leaf only reads gpr[1], gpr[3..10] and writes gpr[3..4]
-    cpu.gpr[1] = s.gpr[1];
-    std::memcpy(&cpu.gpr[3], &s.gpr[3], 8 * sizeof(uint32_t));
-    try {
-        info->rawCpuInvoker(&cpu);
-    } catch (const std::exception& e) {
-        Fatal(std::string("native ") + info->name + " threw: " + e.what());
-    } catch (...) {
-        Fatal(std::string("native ") + info->name + " threw");
-    }
-    s.gpr[3] = cpu.gpr[3];
-    s.gpr[4] = cpu.gpr[4];
-    return poyo::HookResult::Return;
-}
-
+template <bool HasFp>
 poyo::HookResult FastLeafTypedHook(State& s, void* user) noexcept {
     const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
-    CpuContext cpu;  // pure AbiTrampoline typed leaf only reads gpr[1], gpr[3..10], fpr[1..8]
+    CpuContext cpu;  // pure AbiTrampoline leaf only reads gpr[1], gpr[3..10] (and fpr[1..8] if HasFp)
     cpu.gpr[1] = s.gpr[1];
     std::memcpy(&cpu.gpr[3], &s.gpr[3], 8 * sizeof(uint32_t));
-    for (int i = 1; i <= 8; ++i) cpu.fpr[i].raw = s.fpr[i].ps0;
+    if constexpr (HasFp) {
+        for (int i = 1; i <= 8; ++i) cpu.fpr[i].raw = s.fpr[i].ps0;
+    }
     try {
         info->rawCpuInvoker(&cpu);
     } catch (const std::exception& e) {
@@ -570,7 +542,9 @@ poyo::HookResult FastLeafTypedHook(State& s, void* user) noexcept {
     }
     s.gpr[3] = cpu.gpr[3];
     s.gpr[4] = cpu.gpr[4];
-    if (s.fpr[1].ps0 != cpu.fpr[1].raw) s.fpr[1].ps0 = cpu.fpr[1].raw;
+    if constexpr (HasFp) {
+        if (s.fpr[1].ps0 != cpu.fpr[1].raw) s.fpr[1].ps0 = cpu.fpr[1].raw;
+    }
     return poyo::HookResult::Return;
 }
 
@@ -600,31 +574,11 @@ poyo::HookResult GeckoHandlerHook(State& s, void*) noexcept {
     return poyo::HookResult::Return;
 }
 
+// AfterPrologue=true (0x801A64B4): Syringe/PPOnline wraps 0x801A64B0, runs the displaced `stwu r1, -0x50(r1)` in its
+// trampoline, and jumps to 0x801A64B4; restoring r1 preserves PPOnline's projection hook while running natively.
+template <uint32_t Addr, bool AfterPrologue>
 poyo::HookResult G3dNativeHook(State& s, void* user) noexcept {
-    if (t_bypass == 0x801A64B0u) {
-        t_bypass = 0;
-        return poyo::HookResult::RunOriginal;
-    }
-    const auto* guard = static_cast<const CodeGuard*>(user);
-    EnsureCodeGuardsFresh();
-    if ((guard && guard->intact.load(std::memory_order_acquire) == 0) || g_mkwNativeHook[0] == nullptr)
-        return poyo::HookResult::RunOriginal;
-    try {
-        HookScope scope(s);
-        if (g_mkwNativeHook[0](&GetPersistentCpuContext())) return poyo::HookResult::Return;
-    } catch (const std::exception& e) {
-        Fatal(std::string("DrawResMdlDirectlyHook threw: ") + e.what());
-    } catch (...) {
-        Fatal("DrawResMdlDirectlyHook threw");
-    }
-    return poyo::HookResult::RunOriginal;
-}
-
-// Syringe/PPOnline (local_aspect.cpp) wraps 0x801A64B0, runs the displaced `stwu r1, -0x50(r1)` in its trampoline,
-// and jumps to 0x801A64B4. Hooking 0x801A64B4 (guarded against patches in 0x801A64B4..end) preserves PPOnline's
-// projection hook while still running DrawResMdlDirectlyHook natively.
-poyo::HookResult G3dNativeAfterPrologueHook(State& s, void* user) noexcept {
-    if (t_bypass == 0x801A64B4u) {
+    if (t_bypass == Addr) {
         t_bypass = 0;
         return poyo::HookResult::RunOriginal;
     }
@@ -633,7 +587,7 @@ poyo::HookResult G3dNativeAfterPrologueHook(State& s, void* user) noexcept {
     if ((guard && guard->intact.load(std::memory_order_acquire) == 0) || g_mkwNativeHook[0] == nullptr)
         return poyo::HookResult::RunOriginal;
     const uint32_t spAfterStwu = s.gpr[1];
-    s.gpr[1] = spAfterStwu + 0x50u;
+    if constexpr (AfterPrologue) s.gpr[1] = spAfterStwu + 0x50u;
     bool handled = false;
     try {
         HookScope scope(s);
@@ -644,7 +598,7 @@ poyo::HookResult G3dNativeAfterPrologueHook(State& s, void* user) noexcept {
         Fatal("DrawResMdlDirectlyHook threw");
     }
     if (handled) return poyo::HookResult::Return;
-    s.gpr[1] = spAfterStwu;
+    if constexpr (AfterPrologue) s.gpr[1] = spAfterStwu;
     return poyo::HookResult::RunOriginal;
 }
 
@@ -715,41 +669,15 @@ poyo::HookResult DirectMtxInverseHook(State& s, void* user) noexcept {
     return poyo::HookResult::Return;
 }
 
-poyo::HookResult DirectKeyFVS32Hook(State& s, void* user) noexcept {
-    if (DirectGuardBlocked(static_cast<const CodeGuard*>(user), 0x801943DCu)) [[unlikely]]
+template <uint32_t Addr, bool (*Fn)(uint32_t, uint32_t, double, const uint32_t*, double*)>
+poyo::HookResult DirectKeyFVSHook(State& s, void* user) noexcept {
+    if (DirectGuardBlocked(static_cast<const CodeGuard*>(user), Addr)) [[unlikely]]
         return poyo::HookResult::RunOriginal;
     SyncHostNiMirror(s.fpscr);
     double outF1 = 0.0;
     double frame;
     std::memcpy(&frame, &s.fpr[1].ps0, sizeof frame);
-    if (!G3dCalc_PoyoKeyFVS32(s.gpr[2], s.gpr[3], frame, s.gqr, &outF1)) return poyo::HookResult::RunOriginal;
-    uint64_t bits;
-    std::memcpy(&bits, &outF1, sizeof bits);
-    s.fpr[1].ps0 = s.fpr[1].ps1 = bits;
-    return poyo::HookResult::Return;
-}
-poyo::HookResult DirectKeyFVS48Hook(State& s, void* user) noexcept {
-    if (DirectGuardBlocked(static_cast<const CodeGuard*>(user), 0x8019426Cu)) [[unlikely]]
-        return poyo::HookResult::RunOriginal;
-    SyncHostNiMirror(s.fpscr);
-    double outF1 = 0.0;
-    double frame;
-    std::memcpy(&frame, &s.fpr[1].ps0, sizeof frame);
-    if (!G3dCalc_PoyoKeyFVS48(s.gpr[2], s.gpr[3], frame, s.gqr, &outF1)) return poyo::HookResult::RunOriginal;
-    uint64_t bits;
-    std::memcpy(&bits, &outF1, sizeof bits);
-    s.fpr[1].ps0 = s.fpr[1].ps1 = bits;
-    return poyo::HookResult::Return;
-}
-
-poyo::HookResult DirectKeyFVS96Hook(State& s, void* user) noexcept {
-    if (DirectGuardBlocked(static_cast<const CodeGuard*>(user), 0x80194140u)) [[unlikely]]
-        return poyo::HookResult::RunOriginal;
-    SyncHostNiMirror(s.fpscr);
-    double outF1 = 0.0;
-    double frame;
-    std::memcpy(&frame, &s.fpr[1].ps0, sizeof frame);
-    if (!G3dCalc_PoyoKeyFVS96(s.gpr[2], s.gpr[3], frame, s.gqr, &outF1)) return poyo::HookResult::RunOriginal;
+    if (!Fn(s.gpr[2], s.gpr[3], frame, s.gqr, &outF1)) return poyo::HookResult::RunOriginal;
     uint64_t bits;
     std::memcpy(&bits, &outF1, sizeof bits);
     s.fpr[1].ps0 = s.fpr[1].ps1 = bits;
@@ -1194,35 +1122,25 @@ void InstallHooks() {
     for (const TranslatedFunctionInfo* info : TranslatedFunctionRegistry::PublishedWinners()) {
         if (info->kind != FunctionKind::Native || info->rawCpuInvoker == nullptr) continue;
         if (std::find(std::begin(kGuestOwned), std::end(kGuestOwned), info->address) != std::end(kGuestOwned)) continue;
-        if (info->address == 0x801DCF10u) {
-            g_engine->SetLeafHook(info->address, &FastDisableInterrupts, nullptr);
+        switch (info->address) {
+        case 0x801DCF10u: g_engine->SetLeafHook(info->address, &FastDisableInterrupts, nullptr); ++natives; continue;
+        case 0x801DCF24u: g_engine->SetLeafHook(info->address, &FastEnableInterrupts, nullptr); ++natives; continue;
+        case 0x801DCF38u: g_engine->SetLeafHook(info->address, &FastRestoreInterrupts, nullptr); ++natives; continue;
+        case 0x801DEBB4u:
+            g_engine->SetLeafHook(0x801DEBB4u, &FastLeafMutexHook<&PoyoTryLockMutex, 0x801DEBB8u>, nullptr);
+            g_engine->SetHook(0x801DEBB8u, &FastSlowMutexHook<&OSLockMutex_HLE>, nullptr);
             ++natives;
             continue;
-        }
-        if (info->address == 0x801DCF24u) {
-            g_engine->SetLeafHook(info->address, &FastEnableInterrupts, nullptr);
+        case 0x801DEC90u:
+            g_engine->SetLeafHook(0x801DEC90u, &FastLeafMutexHook<&PoyoTryUnlockMutex, 0x801DEC94u>, nullptr);
+            g_engine->SetHook(0x801DEC94u, &FastSlowMutexHook<&OSUnlockMutex_HLE>, nullptr);
             ++natives;
             continue;
-        }
-        if (info->address == 0x801DCF38u) {
-            g_engine->SetLeafHook(info->address, &FastRestoreInterrupts, nullptr);
-            ++natives;
-            continue;
-        }
-        if (info->address == 0x801DEBB4u) {
-            g_engine->SetLeafHook(0x801DEBB4u, &FastLeafLockMutex, nullptr);
-            g_engine->SetHook(0x801DEBB8u, &FastLockMutex, nullptr);
-            ++natives;
-            continue;
-        }
-        if (info->address == 0x801DEC90u) {
-            g_engine->SetLeafHook(0x801DEC90u, &FastLeafUnlockMutex, nullptr);
-            g_engine->SetHook(0x801DEC94u, &FastUnlockMutex, nullptr);
-            ++natives;
-            continue;
+        default: break;
         }
         if (IsPureLeafTypedNative(info)) {
-            g_engine->SetLeafHook(info->address, PureLeafUsesFp(info->address) ? &FastLeafTypedHook : &FastLeafIntHook,
+            g_engine->SetLeafHook(info->address,
+                                  PureLeafUsesFp(info->address) ? &FastLeafTypedHook<true> : &FastLeafTypedHook<false>,
                                   const_cast<TranslatedFunctionInfo*>(info));
             ++natives;
             continue;
@@ -1290,8 +1208,8 @@ void InstallHooks() {
             ++bodyHooks;
         }
         if (EnvU32("BRAWL_POYO_G3D_NATIVE", 1) != 0) {
-            g_engine->SetHook(0x801A64B0u, &G3dNativeHook, RegisterCodeGuard(0x801A64B0u));
-            g_engine->SetHook(0x801A64B4u, &G3dNativeAfterPrologueHook, RegisterCodeGuard(0x801A64B4u));
+            g_engine->SetHook(0x801A64B0u, &G3dNativeHook<0x801A64B0u, false>, RegisterCodeGuard(0x801A64B0u));
+            g_engine->SetHook(0x801A64B4u, &G3dNativeHook<0x801A64B4u, true>, RegisterCodeGuard(0x801A64B4u));
             bodyHooks += 2;
         }
         if (EnvU32("BRAWL_POYO_MTX_NATIVE", 1) != 0) {
@@ -1313,9 +1231,12 @@ void InstallHooks() {
                 g_engine->SetLeafHook(0x801A7DBCu, &DirectCameraMtxHook, RegisterCodeGuard(0x801A7DBCu));
                 ++bodyHooks;
             }
-            g_engine->SetLeafHook(0x801943DCu, &DirectKeyFVS32Hook, RegisterCodeGuard(0x801943DCu));
-            g_engine->SetLeafHook(0x8019426Cu, &DirectKeyFVS48Hook, RegisterCodeGuard(0x8019426Cu));
-            g_engine->SetLeafHook(0x80194140u, &DirectKeyFVS96Hook, RegisterCodeGuard(0x80194140u));
+            g_engine->SetLeafHook(0x801943DCu, &DirectKeyFVSHook<0x801943DCu, &G3dCalc_PoyoKeyFVS32>,
+                                  RegisterCodeGuard(0x801943DCu));
+            g_engine->SetLeafHook(0x8019426Cu, &DirectKeyFVSHook<0x8019426Cu, &G3dCalc_PoyoKeyFVS48>,
+                                  RegisterCodeGuard(0x8019426Cu));
+            g_engine->SetLeafHook(0x80194140u, &DirectKeyFVSHook<0x80194140u, &G3dCalc_PoyoKeyFVS96>,
+                                  RegisterCodeGuard(0x80194140u));
             bodyHooks += 3;
             if (hookSmall) addLeaf(0x80162C04u, &LeafG3dHook, &G3dCalc_TryMtx44Copy);
             addLeaf(0x801B6708u, &LeafG3dHook, &G3dCalc_TryLightSettingCopy);
@@ -1450,10 +1371,10 @@ void LogStats(const char* when) {
     if (!g_engine) return;
     const poyo::CompileStats st = g_engine->GetCompileStats();
     RT_LOGF(RT_TAG_RUNTIME,
-            "[poyo] %s: %llu regions compiled (%llu ahead of time, %llu Dragoon, %llu promoted), %llu from the disk "
+            "[poyo] %s: %llu regions compiled (%llu ahead of time, %llu Dragoon), %llu from the disk "
             "cache (%llu rejected, %llu stored, %llu known), %llu unportable\n",
             when, (unsigned long long)st.compiled, (unsigned long long)st.precompiled,
-            (unsigned long long)st.dragoonCompiled, (unsigned long long)st.dragoonPromoted,
+            (unsigned long long)st.dragoonCompiled,
             (unsigned long long)st.diskLoaded, (unsigned long long)st.diskRejected, (unsigned long long)st.diskStored,
             (unsigned long long)st.diskEntries, (unsigned long long)st.unportable);
 }

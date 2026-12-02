@@ -281,9 +281,9 @@ inline F4 LoadUnit(const uint8_t* host)
 
 constexpr uint32_t kConcatUnit = 0x8059EA60u;  // f31 = {0.0f, 1.0f}: lis r6, 0x805A; subi r6, r6, 5536
 
-// PSMTXConcat's loads, product, stores and register file. The fast pass (Exact = false) returns false before any
-// store when a result lane is NaN; the exact pass then redoes it from the unchanged inputs.
-template <bool Exact>
+// PSMTXConcat's loads, product, stores and (when WriteRegs) register file. The fast pass (Exact = false) returns false
+// before any store when a result lane is NaN; the exact pass then redoes it from the unchanged inputs.
+template <bool Exact, bool WriteRegs>
 [[gnu::always_inline]] inline bool ConcatRun(CpuContext* ctx, uint8_t* m, uint8_t* dirty, uint32_t a, uint32_t b,
                                              uint32_t ab)
 {
@@ -305,42 +305,54 @@ template <bool Exact>
     StoreRow(m + ab + 32, r2);
     MarkMatrixStores(dirty, ab);
 
-    // The original's register file: f0-f13 as left by its schedule, f14, f15, f31 restored, r6 the unit's address.
-    ctx->gpr[6] = kConcatUnit;
-    SetPairHigh(ctx->fpr[0], r2);
-    SetPairHigh(ctx->fpr[1], a0);
-    SetPairLow(ctx->fpr[2], r2);
-    SetPairHigh(ctx->fpr[3], a1);
-    SetPairs(&ctx->fpr[4], a2);
-    SetPairs(&ctx->fpr[6], b0);
-    SetPairs(&ctx->fpr[8], b1);
-    SetPairs(&ctx->fpr[10], b2);
-    SetPairs(&ctx->fpr[12], r0);
+    if constexpr (WriteRegs) {
+        // The original's register file: f0-f13 as left by its schedule, f14, f15, f31 restored, r6 the unit's address.
+        ctx->gpr[6] = kConcatUnit;
+        SetPairHigh(ctx->fpr[0], r2);
+        SetPairHigh(ctx->fpr[1], a0);
+        SetPairLow(ctx->fpr[2], r2);
+        SetPairHigh(ctx->fpr[3], a1);
+        SetPairs(&ctx->fpr[4], a2);
+        SetPairs(&ctx->fpr[6], b0);
+        SetPairs(&ctx->fpr[8], b1);
+        SetPairs(&ctx->fpr[10], b2);
+        SetPairs(&ctx->fpr[12], r0);
+    }
     return true;
 }
 
+template <bool WriteRegs>
 [[gnu::noinline, gnu::cold]] void ConcatExact(CpuContext* ctx, uint8_t* m, uint8_t* dirty, uint32_t a, uint32_t b,
                                               uint32_t ab)
 {
-    ConcatRun<true>(ctx, m, dirty, a, b, ab);
+    ConcatRun<true, WriteRegs>(ctx, m, dirty, a, b, ab);
 }
 
 // PSMTXConcat(a = r3, b = r4, ab = r5).
-[[gnu::always_inline]] inline bool ConcatNative(CpuContext* ctx)
+template <bool WriteRegs>
+[[gnu::always_inline]] inline bool ConcatKernel(CpuContext* ctx, uint32_t aAddr, uint32_t bAddr, uint32_t abAddr,
+                                                uint32_t gqr0)
 {
     uint8_t* const m = Window();
     uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
-    if (ctx->gqr[0] != 0 || BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
-    const uint32_t a = Canonical(ctx->gpr[3]);
-    const uint32_t b = Canonical(ctx->gpr[4]);
-    const uint32_t ab = Canonical(ctx->gpr[5]);
+    if (gqr0 != 0 || BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
+    const uint32_t a = Canonical(aAddr);
+    const uint32_t b = Canonical(bAddr);
+    const uint32_t ab = Canonical(abAddr);
     if (!Fits(a, 48) || !Fits(b, 48) || !Fits(ab, 48) || !PlainStores48(m, ab)) return false;
 
-    // stwu r1, -64(r1) first, as in the original (its f14, f15, f31 saves are host locals in the translation).
-    const uint32_t r1 = ctx->gpr[1];
-    MemoryInline::FlatWriteRam32(r1 - 64u, r1);
-    if (!ConcatRun<false>(ctx, m, dirty, a, b, ab)) [[unlikely]] ConcatExact(ctx, m, dirty, a, b, ab);
+    if constexpr (WriteRegs) {
+        // stwu r1, -64(r1) first, as in the original (its f14, f15, f31 saves are host locals in the translation).
+        const uint32_t r1 = ctx->gpr[1];
+        MemoryInline::FlatWriteRam32(r1 - 64u, r1);
+    }
+    if (!ConcatRun<false, WriteRegs>(ctx, m, dirty, a, b, ab)) [[unlikely]] ConcatExact<WriteRegs>(ctx, m, dirty, a, b, ab);
     return true;
+}
+
+[[gnu::always_inline]] inline bool ConcatNative(CpuContext* ctx)
+{
+    return ConcatKernel<true>(ctx, ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gqr[0]);
 }
 
 // One matrix of PSMTXConcatArray: dst = a·src. The fast pass returns false before storing when a result lane is
@@ -373,17 +385,18 @@ template <bool Exact>
 }
 
 // PSMTXConcatArray(a = r3, srcBase = r4, dstBase = r5, count = r6): dst[i] = a·src[i].
-[[gnu::always_inline]] inline bool ConcatArrayNative(CpuContext* ctx)
+template <bool WriteRegs>
+[[gnu::always_inline]] inline bool ConcatArrayKernel(CpuContext* ctx, uint32_t aAddr, uint32_t srcAddr,
+                                                     uint32_t dstAddr, uint32_t count, uint32_t r13, uint32_t gqr0)
 {
     uint8_t* const m = Window();
     uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
-    const uint32_t count = ctx->gpr[6];
     // count < 2 leaves ctr at 0 for the loop's bdnz, which then runs 2^32 more times: the original's business.
-    if (ctx->gqr[0] != 0 || BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m) || count < 2) return false;
-    const uint32_t a = Canonical(ctx->gpr[3]);
-    const uint32_t src = Canonical(ctx->gpr[4]);
-    const uint32_t dst = Canonical(ctx->gpr[5]);
-    const uint32_t unitAddress = ctx->gpr[13] - 22976u;  // f27 = {0, 1}: addi r6, r13, -22976
+    if (gqr0 != 0 || BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m) || count < 2) return false;
+    const uint32_t a = Canonical(aAddr);
+    const uint32_t src = Canonical(srcAddr);
+    const uint32_t dst = Canonical(dstAddr);
+    const uint32_t unitAddress = r13 - 22976u;  // f27 = {0, 1}: addi r6, r13, -22976
     const uint32_t unitCanonical = Canonical(unitAddress);
     const uint64_t size = 48ull * count;
     if (!Fits(a, 48) || !Fits(src, size) || !Fits(dst, size) || !Fits(unitCanonical, 8) || !PlainStores(dst, size))
@@ -393,8 +406,10 @@ template <bool Exact>
     const int64_t shift = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
     if (shift > 0 && shift < 96) return false;
 
-    const uint32_t r1 = ctx->gpr[1];
-    MemoryInline::FlatWriteRam32(r1 - 96u, r1);
+    if constexpr (WriteRegs) {
+        const uint32_t r1 = ctx->gpr[1];
+        MemoryInline::FlatWriteRam32(r1 - 96u, r1);
+    }
 
     // a and the unit are loaded once, before any store; quieting them up front is what psq_l did.
     const F4 rows[3] = {Quiet(LoadRow(m + a)), Quiet(LoadRow(m + a + 16)), Quiet(LoadRow(m + a + 32))};
@@ -406,45 +421,62 @@ template <bool Exact>
             ConcatArrayMatrixExact(dirty, rows, unit, m + src + 48u * i, m + d, d, s, r0);
     }
 
-    const uint32_t advance = 48u * (count - 1u);
-    ctx->gpr[0] = count - 1u;
-    ctx->gpr[4] += advance;
-    ctx->gpr[5] += advance;
-    ctx->gpr[6] = unitAddress;
-    ctx->ctr = 0;
-    SetPairs(&ctx->fpr[0], rows[0]);
-    SetPairs(&ctx->fpr[2], rows[1]);
-    SetPairs(&ctx->fpr[4], rows[2]);
-    SetPairs(&ctx->fpr[6], s[0]);  // the last source matrix
-    SetPairs(&ctx->fpr[8], s[1]);
-    SetPairs(&ctx->fpr[10], s[2]);
-    SetPairs(&ctx->fpr[12], r0);  // the last product's row 0; f27-f31 restored
+    if constexpr (WriteRegs) {
+        const uint32_t advance = 48u * (count - 1u);
+        ctx->gpr[0] = count - 1u;
+        ctx->gpr[4] += advance;
+        ctx->gpr[5] += advance;
+        ctx->gpr[6] = unitAddress;
+        ctx->ctr = 0;
+        SetPairs(&ctx->fpr[0], rows[0]);
+        SetPairs(&ctx->fpr[2], rows[1]);
+        SetPairs(&ctx->fpr[4], rows[2]);
+        SetPairs(&ctx->fpr[6], s[0]);  // the last source matrix
+        SetPairs(&ctx->fpr[8], s[1]);
+        SetPairs(&ctx->fpr[10], s[2]);
+        SetPairs(&ctx->fpr[12], r0);  // the last product's row 0; f27-f31 restored
+    }
     return true;
+}
+
+[[gnu::always_inline]] inline bool ConcatArrayNative(CpuContext* ctx)
+{
+    return ConcatArrayKernel<true>(ctx, ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6], ctx->gpr[13], ctx->gqr[0]);
 }
 
 // PSMTXCopy(src = r3, dst = r4): six psq_l/psq_st pairs, so the stored floats get psq_st's rule, the registers
 // psq_l's.
-[[gnu::always_inline]] inline bool CopyNative(CpuContext* ctx)
+template <bool WriteRegs>
+[[gnu::always_inline]] inline bool CopyKernel(CpuContext* ctx, uint32_t srcAddr, uint32_t dstAddr, uint32_t gqr0)
 {
     uint8_t* const m = Window();
     uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
-    if (ctx->gqr[0] != 0 || BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
-    const uint32_t src = Canonical(ctx->gpr[3]);
-    const uint32_t dst = Canonical(ctx->gpr[4]);
+    if (gqr0 != 0 || BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
+    const uint32_t src = Canonical(srcAddr);
+    const uint32_t dst = Canonical(dstAddr);
     if (!Fits(src, 48) || !Fits(dst, 48) || !PlainStores48(m, dst)) return false;
     // The original interleaves loads and stores; loading all first agrees unless a store lands on a later load.
     const int64_t shift = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
     if (shift > 0 && shift < 48) return false;
 
-    const F4 v0 = Quiet(LoadRow(m + src)), v1 = Quiet(LoadRow(m + src + 16)), v2 = Quiet(LoadRow(m + src + 32));
+    const F4 v0 = WriteRegs ? Quiet(LoadRow(m + src)) : LoadRow(m + src);
+    const F4 v1 = WriteRegs ? Quiet(LoadRow(m + src + 16)) : LoadRow(m + src + 16);
+    const F4 v2 = WriteRegs ? Quiet(LoadRow(m + src + 32)) : LoadRow(m + src + 32);
     StoreRow(m + dst, v0);
     StoreRow(m + dst + 16, v1);
     StoreRow(m + dst + 32, v2);
     MarkMatrixStores(dirty, dst);
-    SetPairs(&ctx->fpr[0], v0);
-    SetPairs(&ctx->fpr[2], v1);
-    SetPairs(&ctx->fpr[4], v2);
+    if constexpr (WriteRegs) {
+        SetPairs(&ctx->fpr[0], v0);
+        SetPairs(&ctx->fpr[2], v1);
+        SetPairs(&ctx->fpr[4], v2);
+    }
     return true;
+}
+
+[[gnu::always_inline]] inline bool CopyNative(CpuContext* ctx)
+{
+    return CopyKernel<true>(ctx, ctx->gpr[3], ctx->gpr[4], ctx->gqr[0]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -564,13 +596,15 @@ inline void MarkStores(uint8_t* dirty, uint32_t canonical, uint32_t last)
 
 // PSMTXInverse(src = r3, inv = r4): r3 = 0 for a singular matrix (nothing stored), else 1. The original's schedule
 // with the Pair* ops; a NaN anywhere in its results goes to the original.
-[[gnu::always_inline]] inline bool InverseNative(CpuContext* ctx)
+template <bool WriteRegs>
+[[gnu::always_inline]] inline bool InverseKernel(CpuContext* ctx, uint32_t srcAddr, uint32_t invAddr, uint32_t gqr0,
+                                                 uint32_t* outR3)
 {
     uint8_t* const m = Window();
     uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
-    if (ctx->gqr[0] != 0 || BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
-    const uint32_t src = Canonical(ctx->gpr[3]);
-    const uint32_t dst = Canonical(ctx->gpr[4]);
+    if (gqr0 != 0 || BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
+    const uint32_t src = Canonical(srcAddr);
+    const uint32_t dst = Canonical(invAddr);
     if (!Fits(src, 48) || !Fits(dst, 48) || !PlainStores48(m, dst)) return false;
     // Every load precedes every store, so inv may alias src.
     const uint8_t* const s = m + src;
@@ -639,11 +673,20 @@ inline void MarkStores(uint8_t* dirty, uint32_t canonical, uint32_t last)
         StoreSingle(d + 44, f7);
         MarkStores(dirty, dst, 44);
     }
-    ctx->gpr[3] = singular ? 0u : 1u;
-    ctx->crv[0] = cr0;
-    const double out[14] = {f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13};
-    for (int i = 0; i < 14; ++i) ctx->fpr[i].d = out[i];
+    if constexpr (WriteRegs) {
+        ctx->gpr[3] = singular ? 0u : 1u;
+        ctx->crv[0] = cr0;
+        const double out[14] = {f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13};
+        for (int i = 0; i < 14; ++i) ctx->fpr[i].d = out[i];
+    } else {
+        *outR3 = singular ? 0u : 1u;
+    }
     return true;
+}
+
+[[gnu::always_inline]] inline bool InverseNative(CpuContext* ctx)
+{
+    return InverseKernel<true>(ctx, ctx->gpr[3], ctx->gpr[4], ctx->gqr[0], nullptr);
 }
 
 int32_t GuardIndex(uint32_t address)
@@ -1492,26 +1535,12 @@ extern "C" void BrawlMtx_C_MTXLightPerspective(CpuContext* ctx)
 }
 
 #if MKW_POYO
-// Direct Poyo leaf-hook entry points: operate straight on State::gpr without CpuContext copies,
-// dead-stack stwu writes, or unused volatile FPR SetPairs shuffles.
+// Direct Poyo leaf-hook entry points: share the lean SIMD kernels above with WriteRegs=false so no CpuContext copies,
+// dead-stack stwu writes, or unused volatile FPR SetPairs shuffles run on the Poyo fast path.
 extern "C" bool BrawlMtx_PoyoPSMTXCopy(uint32_t srcAddr, uint32_t dstAddr, uint32_t gqr0)
 {
 #if MKW_LEAN_MEMORY
-    if (g_mode != 0 || gqr0 != 0) return false;
-    uint8_t* const m = Window();
-    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
-    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
-    const uint32_t src = Canonical(srcAddr);
-    const uint32_t dst = Canonical(dstAddr);
-    if (!Fits(src, 48) || !Fits(dst, 48) || !PlainStores48(m, dst)) return false;
-    const int64_t shift = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
-    if (shift > 0 && shift < 48) return false;
-    const F4 v0 = LoadRow(m + src), v1 = LoadRow(m + src + 16), v2 = LoadRow(m + src + 32);
-    StoreRow(m + dst, v0);
-    StoreRow(m + dst + 16, v1);
-    StoreRow(m + dst + 32, v2);
-    MarkMatrixStores(dirty, dst);
-    return true;
+    return g_mode == 0 && CopyKernel<false>(nullptr, srcAddr, dstAddr, gqr0);
 #else
     (void)srcAddr; (void)dstAddr; (void)gqr0;
     return false;
@@ -1521,33 +1550,7 @@ extern "C" bool BrawlMtx_PoyoPSMTXCopy(uint32_t srcAddr, uint32_t dstAddr, uint3
 extern "C" bool BrawlMtx_PoyoPSMTXConcat(uint32_t aAddr, uint32_t bAddr, uint32_t abAddr, uint32_t gqr0)
 {
 #if MKW_LEAN_MEMORY
-    if (g_mode != 0 || gqr0 != 0) return false;
-    uint8_t* const m = Window();
-    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
-    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
-    const uint32_t a = Canonical(aAddr);
-    const uint32_t b = Canonical(bAddr);
-    const uint32_t ab = Canonical(abAddr);
-    if (!Fits(a, 48) || !Fits(b, 48) || !Fits(ab, 48) || !PlainStores48(m, ab)) return false;
-    F4 a0 = LoadRow(m + a), a1 = LoadRow(m + a + 16), a2 = LoadRow(m + a + 32);
-    F4 b0 = LoadRow(m + b), b1 = LoadRow(m + b + 16), b2 = LoadRow(m + b + 32);
-    F4 unit = LoadUnit(m + Canonical(kConcatUnit));
-    F4 r0 = ConcatRow<false>(a0, b0, b1, b2, unit);
-    F4 r1 = ConcatRow<false>(a1, b0, b1, b2, unit);
-    F4 r2 = ConcatRow<false>(a2, b0, b1, b2, unit);
-    if (AnyLane((r0 != r0) | (r1 != r1) | (r2 != r2))) [[unlikely]] {
-        a0 = Quiet(a0); a1 = Quiet(a1); a2 = Quiet(a2);
-        b0 = Quiet(b0); b1 = Quiet(b1); b2 = Quiet(b2);
-        unit = Quiet(unit);
-        r0 = ConcatRow<true>(a0, b0, b1, b2, unit);
-        r1 = ConcatRow<true>(a1, b0, b1, b2, unit);
-        r2 = ConcatRow<true>(a2, b0, b1, b2, unit);
-    }
-    StoreRow(m + ab, r0);
-    StoreRow(m + ab + 16, r1);
-    StoreRow(m + ab + 32, r2);
-    MarkMatrixStores(dirty, ab);
-    return true;
+    return g_mode == 0 && ConcatKernel<false>(nullptr, aAddr, bAddr, abAddr, gqr0);
 #else
     (void)aAddr; (void)bAddr; (void)abAddr; (void)gqr0;
     return false;
@@ -1558,28 +1561,7 @@ extern "C" bool BrawlMtx_PoyoPSMTXConcatArray(uint32_t aAddr, uint32_t srcAddr, 
                                               uint32_t r13, uint32_t gqr0)
 {
 #if MKW_LEAN_MEMORY
-    if (g_mode != 0 || gqr0 != 0 || count < 2) return false;
-    uint8_t* const m = Window();
-    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
-    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
-    const uint32_t a = Canonical(aAddr);
-    const uint32_t src = Canonical(srcAddr);
-    const uint32_t dst = Canonical(dstAddr);
-    const uint32_t unitCanonical = Canonical(r13 - 22976u);
-    const uint64_t size = 48ull * count;
-    if (!Fits(a, 48) || !Fits(src, size) || !Fits(dst, size) || !Fits(unitCanonical, 8) || !PlainStores(dst, size))
-        return false;
-    const int64_t shift = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
-    if (shift > 0 && shift < 96) return false;
-    const F4 rows[3] = {Quiet(LoadRow(m + a)), Quiet(LoadRow(m + a + 16)), Quiet(LoadRow(m + a + 32))};
-    const F4 unit = Quiet(LoadUnit(m + unitCanonical));
-    F4 s[3], r0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t d = dst + 48u * i;
-        if (!ConcatArrayMatrix<false>(dirty, rows, unit, m + src + 48u * i, m + d, d, s, r0)) [[unlikely]]
-            ConcatArrayMatrixExact(dirty, rows, unit, m + src + 48u * i, m + d, d, s, r0);
-    }
-    return true;
+    return g_mode == 0 && ConcatArrayKernel<false>(nullptr, aAddr, srcAddr, dstAddr, count, r13, gqr0);
 #else
     (void)aAddr; (void)srcAddr; (void)dstAddr; (void)count; (void)r13; (void)gqr0;
     return false;
@@ -1589,80 +1571,7 @@ extern "C" bool BrawlMtx_PoyoPSMTXConcatArray(uint32_t aAddr, uint32_t srcAddr, 
 extern "C" bool BrawlMtx_PoyoPSMTXInverse(uint32_t srcAddr, uint32_t invAddr, uint32_t gqr0, uint32_t* outR3)
 {
 #if MKW_LEAN_MEMORY
-    if (g_mode != 0 || gqr0 != 0) return false;
-    uint8_t* const m = Window();
-    uint8_t* const dirty = BrawlDirtyMemory::leanBlocks;
-    if (BrawlDirtyMemory::flatBase != reinterpret_cast<uintptr_t>(m)) return false;
-    const uint32_t src = Canonical(srcAddr);
-    const uint32_t dst = Canonical(invAddr);
-    if (!Fits(src, 48) || !Fits(dst, 48) || !PlainStores48(m, dst)) return false;
-    const uint8_t* const s = m + src;
-    double f0 = LoadSingleOne(s), f1 = LoadPair(s + 4), f2 = LoadSingleOne(s + 16);
-    double f6 = PPC_PsMerge10Inline(f1, f0);
-    double f3 = LoadPair(s + 20), f4 = LoadSingleOne(s + 32);
-    double f7 = PPC_PsMerge10Inline(f3, f2);
-    double f5 = LoadPair(s + 36);
-    double f11 = PairMul(f3, f6);
-    double f13 = PairMul(f5, f7);
-    double f8 = PPC_PsMerge10Inline(f5, f4);
-    f11 = PairMsub(f1, f7, f11);
-    double f12 = PairMul(f1, f8);
-    f13 = PairMsub(f3, f8, f13);
-    double f10 = PairMul(f3, f4);
-    f12 = PairMsub(f5, f6, f12);
-    double f9 = PairMul(f0, f5);
-    f8 = PairMul(f1, f2);
-    f6 = PairSub(f6, f6);
-    f10 = PairMsub(f2, f5, f10);
-    f7 = PairMul(f0, f13);
-    f9 = PairMsub(f1, f4, f9);
-    f7 = PairMadd(f2, f12, f7);
-    f8 = PairMsub(f0, f3, f8);
-    f7 = PairMadd(f4, f11, f7);
-    const bool singular = PpcCrvEq(PpcCrvCompareFloat(PpcGetPs0Inline(f7), PpcGetPs0Inline(f6)));
-    double stored0 = 0.0, stored1 = 0.0;
-    if (!singular) {
-        f0 = PPC_Fres(f7);
-        f6 = PairAdd(f0, f0);
-        f5 = PairMul(f0, f0);
-        f0 = PairNmsub(f7, f5, f6);
-        f1 = LoadFloat(s + 12);
-        f13 = PairMuls0(f13, f0);
-        f2 = LoadFloat(s + 28);
-        f12 = PairMuls0(f12, f0);
-        f3 = LoadFloat(s + 44);
-        f11 = PairMuls0(f11, f0);
-        stored0 = PPC_PsMerge00Inline(f13, f12);
-        f10 = PairMuls0(f10, f0);
-        stored1 = PPC_PsMerge11Inline(f13, f12);
-        f9 = PairMuls0(f9, f0);
-        f6 = PairMul(f13, PPC_PsFromScalarInline(f1));
-        f8 = PairMuls0(f8, f0);
-        f6 = PairMadd(f12, PPC_PsFromScalarInline(f2), f6);
-        f6 = PairNmadd(f11, PPC_PsFromScalarInline(f3), f6);
-        f7 = PairMul(f10, PPC_PsFromScalarInline(f1));
-        f5 = PPC_PsMerge00Inline(f11, f6);
-        f4 = PPC_PsMerge11Inline(f11, f6);
-        f7 = PairMadd(f9, PPC_PsFromScalarInline(f2), f7);
-        f7 = PairNmadd(f8, PPC_PsFromScalarInline(f3), f7);
-    }
-    if (AnyLane(NanIn(f0, f1) | NanIn(f2, f3) | NanIn(f4, f5) | NanIn(f6, f7) | NanIn(f8, f9) | NanIn(f10, f11) |
-                NanIn(f12, f13) | NanIn(stored0, stored1))) [[unlikely]]
-        return false;
-    if (!singular) {
-        uint8_t* const d = m + dst;
-        StorePair(d, stored0);
-        StorePair(d + 16, stored1);
-        StoreSingle(d + 32, f10);
-        StoreSingle(d + 36, f9);
-        StoreSingle(d + 40, f8);
-        StorePair(d + 8, f5);
-        StorePair(d + 24, f4);
-        StoreSingle(d + 44, f7);
-        MarkStores(dirty, dst, 44);
-    }
-    *outR3 = singular ? 0u : 1u;
-    return true;
+    return g_mode == 0 && InverseKernel<false>(nullptr, srcAddr, invAddr, gqr0, outR3);
 #else
     (void)srcAddr; (void)invAddr; (void)gqr0; (void)outR3;
     return false;

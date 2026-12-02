@@ -906,15 +906,12 @@ TEST(RuntimeGqr_SpecializePass) {
     }
 }
 
-TEST(Runtime_DragoonPromotionAndSda) {
-    // End-to-end Baseline -> Dragoon background promotion with multi-level non-leaf inlining, SDA r2/r13
-    // specialization, .sdata2 float constant folding, direct dispatch publication, and live invalidation when r2 or
-    // .sdata2 changes.
+TEST(Runtime_DragoonSdaAndInvalidation) {
+    // End-to-end Direct Dragoon with multi-level non-leaf inlining, SDA r2/r13 specialization, .sdata2 float
+    // constant folding, direct dispatch publication, and live invalidation when r2 or .sdata2 changes.
     poyo::EngineOptions opt;
     opt.jit = true;
     opt.dragoon = true;
-    opt.dragoonThreshold = 16;
-    opt.compileThreads = 2;
     auto m = Machine::Create(Mode::Native, opt);
     if (!m || !Native(*m)) return;
 
@@ -923,6 +920,7 @@ TEST(Runtime_DragoonPromotionAndSda) {
     constexpr uint32_t kLeaf = 0x80004400u;
     constexpr uint32_t kMutateR2 = 0x80004600u;
     constexpr uint32_t kR2Base = 0x80028000u;
+    constexpr uint32_t kR13Base = 0x80020000u;
     constexpr uint32_t kSdata2Slot = kR2Base - 0x10u;  // 0x80027FF0 (clean page)
 
     // Write float 2.5f (0x40200000) into .sdata2 slot.
@@ -978,22 +976,17 @@ TEST(Runtime_DragoonPromotionAndSda) {
     auto initState = [&](uint32_t r2Val) {
         State s = NewState();
         s.gpr[2] = r2Val;
+        s.gpr[13] = kR13Base;
         s.fpr[1].ps0 = 1.0;
         s.fpr[1].ps1 = 1.0;
         return s;
     };
 
-    // Call 24 times (> dragoonThreshold = 16) to trigger background Dragoon promotion.
-    for (int i = 0; i < 24; ++i) CallAndCompare(*m, initState(kR2Base), kMain, "dragoon warmup");
-    m->engine->WaitForPrecompile();
+    // First call compiles directly through Dragoon with SDA r2/r13 specialized and .sdata2 folded (1.0 + 2.5 + 2.5).
+    for (int i = 0; i < 8; ++i) CallAndCompare(*m, initState(kR2Base), kMain, "dragoon direct");
     const poyo::CompileStats cs = m->engine->GetCompileStats();
-    CHECK(cs.dragoonPromoted >= 1u);
     CHECK(cs.dragoonCompiled >= 1u);
-    // Promoted region must already be published in the dispatch table (no cold trap on next call).
     CHECK(__atomic_load_n(m->engine->memory().DispatchEntry(kMain), __ATOMIC_ACQUIRE) != 0u);
-
-    // Run promoted Dragoon code (should add 2.5f + 2.5f to 1.0 -> 6.0).
-    for (int i = 0; i < 8; ++i) CallAndCompare(*m, initState(kR2Base), kMain, "dragoon promoted");
 
     // Patch the folded .sdata2 float constant to 10.0f (0x41200000): must invalidate Dragoon region immediately!
     m->Write32(kSdata2Slot, 0x41200000u);
@@ -1009,13 +1002,12 @@ TEST(Runtime_DragoonPromotionAndSda) {
 }
 
 TEST(Runtime_ParkedRegionRevivalAndDirectDragoon) {
-    // Verifies default zero-counter direct Dragoon (dragoon=true, dragoonThreshold=0), ParkedRegion revival on toggled
+    // Verifies default Direct Dragoon (dragoon=true), ParkedRegion revival on toggled
     // guest code (no unbounded recompiles), and EliminateDeadCallStores caller invalidation when a callee prologue
     // changes from overwriting r0 to reading r0.
     poyo::EngineOptions opt;
     opt.jit = true;
     opt.dragoon = true;
-    opt.dragoonThreshold = 0;
     auto m = Machine::Create(Mode::Native, opt);
     if (!m || !Native(*m)) return;
 

@@ -93,12 +93,6 @@ struct ParkedRegion {
     std::vector<ir::CodeRange> ranges;
 };
 
-enum class DragoonMode : uint8_t {
-    Off = 0,      // Dragoon disabled (Baseline only)
-    Direct = 1,   // On-demand regions compile directly with Dragoon once SDA initializes (threshold == 0)
-    Promote = 2,  // Baseline regions count down and promote to Dragoon in background (threshold > 0)
-};
-
 // Why an entry left compiled code through the exit stub at the runtime's request.
 enum class Pending : uint8_t {
     None,
@@ -153,8 +147,7 @@ struct EngineCounters {
     uint64_t framesRewritten = 0;  // host-return slots pointed at the stale-return stub
     uint64_t lastWorldStopNs = 0;  // the last such reclaim: waiting for the activations, walking, resetting
     uint64_t maxWorldStopNs = 0;
-    uint64_t dragoonCompiled = 0;  // regions compiled with Dragoon (direct + promoted)
-    uint64_t dragoonPromoted = 0;  // hot Baseline regions promoted to Dragoon
+    uint64_t dragoonCompiled = 0;  // regions compiled with Dragoon
 };
 
 class Runtime final : public Engine {
@@ -189,7 +182,6 @@ public:
     uint32_t HookFromCode(Entry& e, State& s, uint32_t pc) noexcept;    // PoyoRtHook
     uint32_t LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint32_t hookResult) noexcept;  // PoyoRtHookFallback
     void GqrWrite(State& s, uint32_t n) noexcept;  // PoyoRtGqrWrite (gqr.cpp)
-    void PromoteFromCode(State& s, uint32_t pc) noexcept;  // PoyoRtPromote (precompile.cpp)
     GqrStats GqrStatsSnapshot() const noexcept;
 
     // Rollback helper: invalidates [offset, offset + granule) for each canonical offset, under one lock.
@@ -348,21 +340,15 @@ private:
     ir::SdaAssumption SdaAssumptionLocked() const noexcept;
     bool SdaHoldsLocked(uint8_t mask, const uint32_t* values) const noexcept;
     void SdaDependLocked(Region& r, uint8_t mask) noexcept;
-    DragoonMode GetDragoonMode() const noexcept {
-        if (!options_.dragoon) return DragoonMode::Off;
-        return options_.dragoonThreshold == 0 ? DragoonMode::Direct : DragoonMode::Promote;
-    }
     bool DirectDragoonActiveLocked() const noexcept;
     backend::RuntimeSymbols MakeRuntimeSymbols() const noexcept;
 
-    // ---- ahead of time / disk cache / Dragoon promotion (precompile.cpp)
+    // ---- ahead of time / disk cache (precompile.cpp)
     struct Snapshot;  // a private copy of a region's guest bytes (precompile.cpp)
     void OpenDiskCache() noexcept;
     // Installs a portable region whose words still match memory. Null when the pc already has code or a hook, the
     // words changed, or (with *full) the arena is full.
     Region* InstallLocked(const RegionRecord& rec, bool* full) noexcept;
-    // Installs a Dragoon record, replacing any live Baseline region at rec.entryPc and publishing it immediately.
-    Region* InstallDragoonLocked(const RegionRecord& rec, bool* full) noexcept;
     // Reads and parses the disk records for pc (file I/O only: no guest memory, no engine lock needed).
     void ReadCandidates(uint32_t pc, std::vector<RegionRecord>& out) noexcept;
     // Under mutex_: the candidate whose words match guest memory now (null: none).
@@ -376,19 +362,17 @@ private:
                     const backend::CompiledCode& code, ExecMemory& exec, const backend::StubOffsets& stubs,
                     uint32_t validity, frontend::RegionShape&& shape, RegionRecord& out,
                     uint32_t (*linkSlot)(void*, uint32_t) noexcept = nullptr, void* linkSlotUser = nullptr,
-                    uint32_t promoteCounter = 0, Tier tier = Tier::Baseline, bool hasLoop = false) noexcept;
+                    Tier tier = Tier::Baseline) noexcept;
     void Persist(const RegionRecord& rec) noexcept;
     void StartWorkersLocked() noexcept;  // under poolMu_
     void WorkerLoop(Worker* w) noexcept;
     void PrecompileOne(Worker& w, uint32_t pc) noexcept;
-    void PromoteOne(Worker& w, uint32_t pc) noexcept;
     bool EnsureWorkerExec(Worker& w) noexcept;
     // 1: compiled into `out`; 0: pc already has code / a hook; -1: failed (not portable, words changed ...).
     int CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept;
-    int CompileDragoonToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept;
-    // Under mutex_: false when the pc has code (or Dragoon when allowBaseline) or a hook; else discovers & snapshots.
+    // Under mutex_: false when the pc has code or a hook; else discovers & snapshots.
     bool SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, frontend::RegionShape& shape,
-                        Snapshot& snap, bool* present, bool allowBaseline = false) noexcept;
+                        Snapshot& snap, bool* present) noexcept;
     void StopWorkers() noexcept;
 
     // ---- Bus hooks (user = Entry* or Runtime*)
@@ -477,16 +461,11 @@ private:
     std::mutex poolMu_;
     std::condition_variable poolWake_, poolIdle_;
     std::deque<uint32_t> jobs_;
-    std::deque<uint32_t> dragoonJobs_;
-    FlatMap dragoonQueued_;
-    uint32_t dragoonGen_ = 0;
     uint32_t busy_ = 0;
-    uint32_t dragoonBusy_ = 0;
     bool poolStop_ = false;
     std::vector<std::unique_ptr<Worker>> workerState_;
     std::vector<std::thread> workers_;
 
-    std::atomic<uint32_t> reclaimGen_{0};
     std::atomic<uint32_t> stopEpoch_{0};
     std::atomic<uint32_t> active_{0};  // Run / Call activations on all threads (nested ones included)
 };

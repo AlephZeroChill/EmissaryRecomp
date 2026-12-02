@@ -62,7 +62,6 @@ enum class PClass : uint8_t {
     LinkSlot = 5,
     ColdCode = 6,
     HotCode = 7,
-    PromoteCounter = 8,
 };
 
 struct PortableReloc {
@@ -88,7 +87,6 @@ struct Placement {
     uint32_t (*linkSlot)(void* user, uint32_t canon) noexcept = nullptr;
     void* linkSlotUser = nullptr;
     Tier tier = Tier::Baseline;   // Dragoon: place hot code in ExecMemory::AllocDragoon
-    uint32_t promoteCounter = 0;  // data-arena offset of Baseline entry countdown (0 = none)
 };
 
 // Field width in bytes of a relocation kind (0: not a kind of this host).
@@ -119,7 +117,6 @@ struct RegionRecord {
     uint8_t sdaMask = 0;
     uint32_t sdaAssumed[2] = {};
     Tier tier = Tier::Baseline;
-    bool hasLoop = false;
     uint8_t unspecGqrMask = 0;  // in-memory only (not serialized): GQRs read unspecialized at Precompile time
     uint8_t unspecSdaMask = 0;  // in-memory only (not serialized): r2/r13 read unspecialized at Precompile time
     PortableCode native;

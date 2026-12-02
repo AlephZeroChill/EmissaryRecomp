@@ -311,7 +311,7 @@ void Runtime::SdaDependLocked(Region& r, uint8_t mask) noexcept {
 }
 
 bool Runtime::DirectDragoonActiveLocked() const noexcept {
-    if (!backend_ || !options_.dragoon || options_.dragoonThreshold != 0) return false;
+    if (!backend_ || !options_.dragoon) return false;
     const ir::SdaAssumption sda = SdaAssumptionLocked();
     return (sda.usable & 3u) == 3u && sda.value[0] != 0 && sda.value[1] != 0;
 }

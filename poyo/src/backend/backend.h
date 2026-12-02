@@ -26,8 +26,6 @@ struct RuntimeSymbols {
     // PoyoRtGqrWrite: a compiled StoreReg of GQRn wrote a value the GQR table says the runtime must hear about
     // (jit_abi.h "GQR table"). Null: the stubs skip the call (backend tests without a runtime).
     void (*gqrWrite)(State* s, uint32_t n) noexcept = nullptr;
-    // PoyoRtPromote: a Tier 1 region's entry countdown expired; enqueue background Tier 2 promotion for `pc`.
-    void (*promote)(State* s, uint32_t pc) noexcept = nullptr;
     // Write-gather pipe guest address (EngineOptions::gatherPipeAddress; 0: none): shared store stubs append
     // computed-address stores matching this canonical address directly to the activation's pipe buffer.
     uint32_t gatherPipe = 0;
@@ -80,8 +78,6 @@ struct RegionEnv {
     bool isOriginal = false;
     // Compilation tier (Dragoon hot code is placed in ExecMemory::AllocDragoon).
     Tier tier = Tier::Baseline;
-    // Data-arena offset of a Baseline region's 4-byte entry countdown counter (0 = no promotion countdown emitted).
-    uint32_t promoteCounter = 0;
     // Per-target data-arena uint64_t link slot for direct calls (returns data-arena offset or ExecMemory::kNoSpace).
     // Null in standalone backend tests without a runtime (falls back to dispatch-table lookup).
     uint32_t (*linkSlot)(void* user, uint32_t canon) noexcept = nullptr;

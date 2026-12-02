@@ -92,11 +92,9 @@ struct EngineOptions {
     uint32_t gatherPipeAddress = 0;
     // Dragoon (Tier 2 optimizing compiler): applies SDA (r2/r13) specialization, interprocedural dead-on-call StoreReg
     // elimination, software byte-swap folding, loop-aware block layout, and contiguous hugepage zone placement.
-    // When dragoonThreshold == 0 (default), on-demand regions compile directly through Dragoon with zero per-call
-    // Baseline countdown overhead, and boot-precompiled SDA regions upgrade once when r2/r13 initialize.
-    // Setting dragoonThreshold > 0 enables per-region countdown promotion from Baseline to Dragoon.
+    // On-demand regions compile directly through Dragoon once SDA (r2/r13) initializes, and boot-precompiled SDA
+    // regions upgrade once when r2/r13 initialize.
     bool dragoon = true;
-    uint32_t dragoonThreshold = 0;
 };
 
 // Counters of the code cache, ahead-of-time compilation and the disk cache.
@@ -110,8 +108,7 @@ struct CompileStats {
     uint64_t diskEntries = 0;        // records the disk cache index knows (this and other processes)
     uint64_t unportable = 0;         // compiled regions that cannot be stored (they still run)
     uint64_t precompileSkipped = 0;  // Precompile pcs that already had code (or a hook) or changed meanwhile
-    uint64_t dragoonCompiled = 0;    // regions compiled with Dragoon (direct + promoted)
-    uint64_t dragoonPromoted = 0;    // hot Baseline regions promoted to Dragoon
+    uint64_t dragoonCompiled = 0;    // regions compiled with Dragoon
     uint64_t dragoonCodeBytes = 0;   // bytes currently occupied in the Dragoon hot zone
 };
 

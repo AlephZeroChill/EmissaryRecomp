@@ -92,7 +92,6 @@ private:
         PsqSlowStore,  // aux = size; the value in x16
         PsqThunk,      // the whole psq op through its thunk
         GqrWrite,      // aux = n
-        Promote,       // Tier 1 -> Tier 2 promotion countdown expired
     };
     struct Cold {
         ColdKind kind;
@@ -2686,16 +2685,6 @@ void Compiler::EmitCold(const Cold& c) {
             BlStub(kStubGqrWrite);
             e_.B(c.back);
             return;
-        case ColdKind::Promote:
-            out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), env_.promoteCounter});
-            e_.Adrp(16, 0);
-            e_.AddImm(true, 16, 16, 0);
-            e_.MovImm32(17, 0x7FFFFFFFu);
-            e_.LdSt(LS::STR_W, 17, 16, 0);
-            e_.MovImm32(16, f_.entryPc);
-            BlStub(kStubPromote);
-            e_.B(c.back);
-            return;
         case ColdKind::FpSlow: {
             Pool p;
             EmitFpThunkCall(c.v, c.reg, p);
@@ -2742,8 +2731,6 @@ bool Compiler::Run(std::string* error) {
     for (BlockId b : a_.order)
         for (ValueId v : f_.blocks[b].insts)
             if (CallsHost(f_.insts[v])) needX30_ = true;
-    const bool emitPromote = env_.promoteCounter != 0 && env_.tier == Tier::Baseline && !env_.isOriginal;
-    if (emitPromote) needX30_ = true;
 
     // Region entry (jit_abi.h): every region may be entered by a guest call.
     e_.LdSt(LS::STR_X, 30, SP, 8);
@@ -2763,17 +2750,6 @@ bool Compiler::Run(std::string* error) {
             e_.CmpExt(true, SP, 16, Ext::UXTX);
             JCond(Cond::LS, NewCold(ColdKind::CallReset, 0, Label{}, 1));
         }
-    }
-    if (emitPromote) {
-        out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), env_.promoteCounter});
-        e_.Adrp(16, 0);
-        e_.AddImm(true, 16, 16, 0);
-        e_.LdSt(LS::LDR_W, 17, 16, 0);
-        e_.SubsImm(false, 17, 17, 1);
-        e_.LdSt(LS::STR_W, 17, 16, 0);
-        const Label back = e_.NewLabel();
-        JCond(Cond::LE, NewCold(ColdKind::Promote, 0, back, 0));
-        e_.Bind(back);
     }
     for (size_t i = 0; i < a_.order.size(); ++i) {
         const BlockId b = a_.order[i];

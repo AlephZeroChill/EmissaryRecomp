@@ -78,7 +78,6 @@ backend::RuntimeSymbols Runtime::MakeRuntimeSymbols() const noexcept {
     symbols.hook = &PoyoRtHook;
     symbols.hookFallback = &PoyoRtHookFallback;
     symbols.gqrWrite = &PoyoRtGqrWrite;
-    symbols.promote = &PoyoRtPromote;
     symbols.gatherPipe = pipe_;
     symbols.skipUnchangedCodeStores = true;
     return symbols;
@@ -277,35 +276,6 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
             return nullptr;
         }
         __atomic_store_n(exec_->Data(validity), uint8_t{1}, __ATOMIC_RELEASE);
-        uint32_t promoteCounter = 0;
-        bool hasLoop = false;
-        if (GetDragoonMode() == DragoonMode::Promote && !original) {
-            bool hasCall = false;
-            std::vector<uint32_t> rpoIdx(f.blocks.size(), ~0u);
-            for (uint32_t i = 0; i < alloc.order.size(); ++i) rpoIdx[alloc.order[i]] = i;
-            for (ir::BlockId b : alloc.order) {
-                ir::BlockId succ[2];
-                const uint32_t ns = ir::Successors(f, b, succ);
-                for (uint32_t k = 0; k < ns; ++k)
-                    if (rpoIdx[succ[k]] <= rpoIdx[b]) hasLoop = true;
-                for (ir::ValueId v : f.blocks[b].insts) {
-                    const ir::Inst& in = f.insts[v];
-                    if (in.op == ir::Op::Call || in.op == ir::Op::CallIndirect) hasCall = true;
-                }
-            }
-            const bool trivialGetter =
-                !hasLoop && !hasCall && pres.rawSdaMask == 0 && f.blocks.size() == 1 && f.insts.size() < 24;
-            if (!trivialGetter) {
-                promoteCounter = exec_->AllocData(4, 4);
-                if (promoteCounter == ExecMemory::kNoSpace) {
-                    *exhausted = true;
-                    return nullptr;
-                }
-                const uint32_t initThr =
-                    hasLoop ? std::max<uint32_t>(16u, options_.dragoonThreshold / 8u) : options_.dragoonThreshold;
-                __atomic_store_n(reinterpret_cast<uint32_t*>(exec_->Data(promoteCounter)), initThr, __ATOMIC_RELEASE);
-            }
-        }
         backend::RegionEnv env;
         env.exec = exec_.get();
         env.stubs = stubs_;
@@ -313,7 +283,6 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         env.gatherPipe = pipe_;
         env.isOriginal = original;
         env.tier = tier;
-        env.promoteCounter = promoteCounter;
         env.linkSlot = &LinkSlotCallback;
         env.linkSlotUser = this;
         backend::CompiledCode code;
@@ -376,7 +345,7 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
                 for (uint32_t a = cr.start; a != cr.end; a += 4) shape.words.push_back(BusRead32(bus_, a));
             }
             if (rangesOk && MakeRecord(f, opt, requestHash, code, *exec_, stubs_, validity, std::move(shape), rec,
-                                       &LinkSlotCallback, this, promoteCounter, tier, hasLoop))
+                                       &LinkSlotCallback, this, tier))
                 Persist(rec);
             else
                 ++counters_.unportable;
@@ -751,7 +720,6 @@ void Runtime::ReclaimLocked() noexcept {
     arenaFull_ = false;
     reclaimPending_ = false;
     ++counters_.reclaims;
-    reclaimGen_.fetch_add(1, std::memory_order_release);
     if (backend_) {
         hooks_.ForEach([&](uint32_t canon, uint32_t idx) { (void)PublishHookLocked(canon, hookFns_[idx]); });
     }

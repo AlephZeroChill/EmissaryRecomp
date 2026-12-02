@@ -38,7 +38,7 @@
 namespace poyo::rt {
 namespace {
 
-constexpr uint32_t kCacheFormat = 5;
+constexpr uint32_t kCacheFormat = 6;
 // Each worker compiles one region at a time into a small reusable scratch arena and passes the engine arena's full
 // capacity through RegionEnv::targetArenaCapacity (so AArch64 picks identical branch forms without allocating 256 MiB
 // per worker). The scratch arena is reset before every compile, so only the stubs plus one region's pages are touched.
@@ -105,7 +105,7 @@ const char* HostTag() noexcept {
 
 // Everything compiled code depends on besides the guest words it was compiled from.
 uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& exec, const io::ModuleIdentity& module,
-                          uint32_t gatherPipe, DragoonMode dragoonMode) noexcept {
+                          uint32_t gatherPipe, bool dragoon) noexcept {
     Hasher h(0x504F594F43414348ull);  // "POYOCACH"
     h.Add32(kCacheFormat);
     for (const char* t = HostTag(); *t; ++t) h.Add32(static_cast<uint8_t>(*t));
@@ -152,8 +152,8 @@ uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& e
     h.Add32(mask);
     // The write-gather pipe: stores to its constant address compile to inline appends (backend.h RegionEnv).
     h.Add32(gatherPipe & layout::kWindowMask);
-    // Dragoon tiering mode (Off / Direct / Promote).
-    h.Add32(static_cast<uint32_t>(dragoonMode));
+    // Dragoon tiering enabled (Direct) vs Baseline-only.
+    h.Add32(dragoon ? 1u : 0u);
     return h.Finish();
 }
 
@@ -165,7 +165,7 @@ uint64_t CacheFingerprint(const backend::StubOffsets& stubs, const ExecMemory& e
 void Runtime::OpenDiskCache() noexcept {
     const io::ModuleIdentity module = io::CurrentModuleIdentity();
     if (!module.ok) return;  // no way to tell engine builds apart: no cache
-    const uint64_t fp = CacheFingerprint(stubs_, *exec_, module, pipe_, GetDragoonMode());
+    const uint64_t fp = CacheFingerprint(stubs_, *exec_, module, pipe_, options_.dragoon);
     char dir[64];
     std::snprintf(dir, sizeof dir, "%s-%016" PRIx64, HostTag(), fp);
     disk_ = DiskCache::Open(options_.diskCacheDir, dir, fp, nullptr);
@@ -257,26 +257,6 @@ Region* Runtime::InstallLocked(const RegionRecord& rec, bool* full) noexcept {
         return nullptr;
     }
     __atomic_store_n(exec_->Data(validity), uint8_t{1}, __ATOMIC_RELEASE);
-    uint32_t promoteCounter = 0;
-    if (rec.tier == Tier::Baseline && GetDragoonMode() == DragoonMode::Promote) {
-        bool needsCounter = false;
-        for (const PortableReloc& pr : rec.native.relocs) {
-            if (pr.cls == PClass::PromoteCounter) {
-                needsCounter = true;
-                break;
-            }
-        }
-        if (needsCounter) {
-            promoteCounter = exec_->AllocData(4, 4);
-            if (promoteCounter == ExecMemory::kNoSpace) {
-                *full = true;
-                return nullptr;
-            }
-            const uint32_t initThr =
-                rec.hasLoop ? std::max<uint32_t>(16u, options_.dragoonThreshold / 8u) : options_.dragoonThreshold;
-            __atomic_store_n(reinterpret_cast<uint32_t*>(exec_->Data(promoteCounter)), initThr, __ATOMIC_RELEASE);
-        }
-    }
     Placement at;
     at.exec = exec_.get();
     at.stubs = stubs_;
@@ -284,7 +264,6 @@ Region* Runtime::InstallLocked(const RegionRecord& rec, bool* full) noexcept {
     at.linkSlot = &LinkSlotCallback;
     at.linkSlotUser = this;
     at.tier = rec.tier;
-    at.promoteCounter = promoteCounter;
     uint32_t offset = 0;
     uint32_t coldOffset = 0;
     if (!Place(rec.native, at, &offset, full, nullptr, &coldOffset)) return nullptr;
@@ -309,61 +288,6 @@ Region* Runtime::InstallLocked(const RegionRecord& rec, bool* full) noexcept {
     return &r;
 }
 
-Region* Runtime::InstallDragoonLocked(const RegionRecord& rec, bool* full) noexcept {
-    *full = false;
-    if (rec.tier != Tier::Dragoon) return nullptr;
-    const uint32_t canon = guest::Canonical(rec.entryPc);
-    if (FindHookLocked(canon)) return nullptr;
-    const uint32_t existingId = pcMap_.Find(canon);
-    if (existingId != FlatMap::kNone && regions_[existingId]->tier == Tier::Dragoon) return nullptr;
-    if (arenaFull_) {
-        *full = true;
-        return nullptr;
-    }
-    if (!RecordMatches(bus_, rec) || !GqrHoldsLocked(rec.gqrMask, rec.gqrAssumed) ||
-        !SdaHoldsLocked(rec.sdaMask, rec.sdaAssumed))
-        return nullptr;
-    if (HookInRangesLocked(rec.code)) return nullptr;
-    const uint32_t validity = exec_->AllocData(1, 1);
-    if (validity == ExecMemory::kNoSpace) {
-        *full = true;
-        return nullptr;
-    }
-    __atomic_store_n(exec_->Data(validity), uint8_t{1}, __ATOMIC_RELEASE);
-    Placement at;
-    at.exec = exec_.get();
-    at.stubs = stubs_;
-    at.validity = validity;
-    at.linkSlot = &LinkSlotCallback;
-    at.linkSlotUser = this;
-    at.tier = Tier::Dragoon;
-    at.promoteCounter = 0;
-    uint32_t offset = 0;
-    uint32_t coldOffset = 0;
-    if (!Place(rec.native, at, &offset, full, nullptr, &coldOffset)) return nullptr;
-    if (existingId != FlatMap::kNone) KillLocked(existingId);
-    const uint32_t id = NewRegionLocked();
-    Region& r = *regions_[id];
-    r.entryPc = rec.entryPc;
-    r.canon = canon;
-    r.codeOffset = offset;
-    r.validity = validity;
-    r.tier = Tier::Dragoon;
-    r.unspecGqrMask = rec.unspecGqrMask;
-    r.unspecSdaMask = rec.unspecSdaMask;
-    GqrDependLocked(r, rec.gqrMask);
-    SdaDependLocked(r, rec.sdaMask);
-    RegisterLocked(id, rec.code);
-    PublishLocked(canon, offset);  // publish immediately so dispatch table & link slots route straight to Dragoon
-    ++counters_.dragoonCompiled;
-    ++counters_.dragoonPromoted;
-    ++counters_.nativeRegions;
-    PerfMapAdd(exec_->Executable(offset), rec.native.bytes.size(), "poyo_dragoon", rec.entryPc);
-    if (!rec.native.coldBytes.empty())
-        PerfMapAdd(exec_->Executable(coldOffset), rec.native.coldBytes.size(), "poyo_dragoon_cold", rec.entryPc);
-    return &r;
-}
-
 Region* Runtime::LoadFromDiskLocked(uint32_t pc, bool* full) noexcept {
     *full = false;
     if (!disk_->HasPc(pc)) return nullptr;
@@ -382,8 +306,7 @@ Region* Runtime::LoadFromDiskLocked(uint32_t pc, bool* full) noexcept {
 bool Runtime::MakeRecord(const ir::Function& f, const frontend::RegionOptions& opt, uint64_t requestHash,
                          const backend::CompiledCode& code, ExecMemory& exec, const backend::StubOffsets& stubs,
                          uint32_t validity, frontend::RegionShape&& shape, RegionRecord& out,
-                         uint32_t (*linkSlot)(void*, uint32_t) noexcept, void* linkSlotUser, uint32_t promoteCounter,
-                         Tier tier, bool hasLoop) noexcept {
+                         uint32_t (*linkSlot)(void*, uint32_t) noexcept, void* linkSlotUser, Tier tier) noexcept {
     if (shape.contentHash != f.contentHash || !SameRanges(shape.code, f.code) || shape.code.empty()) return false;
     for (const ir::CodeRange& c : shape.code)
         if (c.end <= c.start) return false;  // wraps the address space
@@ -394,7 +317,6 @@ bool Runtime::MakeRecord(const ir::Function& f, const frontend::RegionOptions& o
     at.linkSlot = linkSlot;
     at.linkSlotUser = linkSlotUser;
     at.tier = tier;
-    at.promoteCounter = promoteCounter;
     if (!MakePortable(code, at, out.native)) return false;
     out.entryPc = f.entryPc;
     out.gqrMask = f.gqrMask;
@@ -402,7 +324,6 @@ bool Runtime::MakeRecord(const ir::Function& f, const frontend::RegionOptions& o
     out.sdaMask = f.sdaMask;
     for (uint32_t k = 0; k < 2; ++k) out.sdaAssumed[k] = (f.sdaMask >> k) & 1u ? f.sdaAssumed[k] : 0u;
     out.tier = tier;
-    out.hasLoop = hasLoop;
     uint64_t req = f.gqrMask ? GqrRequestHash(requestHash, f.gqrMask, f.gqrAssumed) : requestHash;
     if (tier == Tier::Dragoon) req = DragoonRequestHash(req, out.sdaMask, out.sdaAssumed);
     out.requestHash = req;
@@ -436,7 +357,6 @@ CompileStats Runtime::GetCompileStats() const noexcept {
         s.unportable = counters_.unportable;
         s.precompileSkipped = counters_.precompileSkipped;
         s.dragoonCompiled = counters_.dragoonCompiled;
-        s.dragoonPromoted = counters_.dragoonPromoted;
         if (exec_) s.dragoonCodeBytes = exec_->dragoonUsed();
     }
     {
@@ -465,24 +385,7 @@ void Runtime::Precompile(const uint32_t* pcs, size_t count) noexcept {
 
 void Runtime::WaitForPrecompile() noexcept {
     std::unique_lock<std::mutex> lock(poolMu_);
-    poolIdle_.wait(lock, [&] { return (jobs_.empty() && dragoonJobs_.empty() && busy_ == 0) || workers_.empty(); });
-}
-
-void Runtime::PromoteFromCode(State&, uint32_t pc) noexcept {
-    if (!options_.dragoon || !backend_) return;
-    const uint32_t canon = guest::Canonical(pc) & ~3u;
-    std::lock_guard<std::mutex> lock(poolMu_);
-    if (poolStop_) return;
-    const uint32_t gen = reclaimGen_.load(std::memory_order_acquire);
-    if (gen != dragoonGen_) {
-        dragoonQueued_.Clear();
-        dragoonGen_ = gen;
-    }
-    if (dragoonQueued_.Find(canon) != FlatMap::kNone) return;
-    dragoonQueued_.Set(canon, 1);
-    dragoonJobs_.push_back(pc);
-    StartWorkersLocked();
-    poolWake_.notify_one();
+    poolIdle_.wait(lock, [&] { return (jobs_.empty() && busy_ == 0) || workers_.empty(); });
 }
 
 void Runtime::StartWorkersLocked() noexcept {
@@ -505,8 +408,6 @@ void Runtime::StopWorkers() noexcept {
         std::lock_guard<std::mutex> lock(poolMu_);
         poolStop_ = true;
         jobs_.clear();
-        dragoonJobs_.clear();
-        dragoonQueued_.Clear();
     }
     poolWake_.notify_all();
     for (std::thread& t : workers_) t.join();
@@ -518,35 +419,17 @@ void Runtime::StopWorkers() noexcept {
 
 void Runtime::WorkerLoop(Worker* w) noexcept {
     std::unique_lock<std::mutex> lock(poolMu_);
-    constexpr uint32_t kMaxDragoonWorkers = 2;
     for (;;) {
-        poolWake_.wait(lock, [&] {
-            return poolStop_ || !jobs_.empty() || (!dragoonJobs_.empty() && dragoonBusy_ < kMaxDragoonWorkers);
-        });
+        poolWake_.wait(lock, [&] { return poolStop_ || !jobs_.empty(); });
         if (poolStop_) break;
-        const bool isDragoon = !dragoonJobs_.empty() && dragoonBusy_ < kMaxDragoonWorkers;
-        uint32_t pc = 0;
-        if (isDragoon) {
-            pc = dragoonJobs_.front();
-            dragoonJobs_.pop_front();
-            ++dragoonBusy_;
-        } else {
-            pc = jobs_.front();
-            jobs_.pop_front();
-        }
+        const uint32_t pc = jobs_.front();
+        jobs_.pop_front();
         ++busy_;
         lock.unlock();
-        if (isDragoon)
-            PromoteOne(*w, pc);
-        else
-            PrecompileOne(*w, pc);
+        PrecompileOne(*w, pc);
         lock.lock();
-        if (isDragoon) {
-            --dragoonBusy_;
-            if (!dragoonJobs_.empty()) poolWake_.notify_one();
-        }
         --busy_;
-        if (jobs_.empty() && dragoonJobs_.empty() && busy_ == 0) poolIdle_.notify_all();
+        if (jobs_.empty() && busy_ == 0) poolIdle_.notify_all();
     }
 }
 
@@ -584,12 +467,10 @@ struct Runtime::Snapshot {
 };
 
 bool Runtime::SnapshotLocked(uint32_t pc, const frontend::RegionOptions& opt, frontend::RegionShape& shape,
-                             Snapshot& snap, bool* present, bool allowBaseline) noexcept {
+                             Snapshot& snap, bool* present) noexcept {
     const uint32_t canon = guest::Canonical(pc);
-    const uint32_t id = pcMap_.Find(canon);
-    *present = FindHookLocked(canon) != nullptr ||
-               (!allowBaseline && stagedMap_.Find(canon) != FlatMap::kNone) ||
-               (id != FlatMap::kNone && (!allowBaseline || regions_[id]->tier == Tier::Dragoon));
+    *present = FindHookLocked(canon) != nullptr || stagedMap_.Find(canon) != FlatMap::kNone ||
+               pcMap_.Find(canon) != FlatMap::kNone;
     if (*present) return false;
     snap.hooks = hookPcs_;
     if (!frontend::DiscoverRegion(bus_, pc, WithHooks(opt, snap.hooks), shape) || shape.code.empty()) return false;
@@ -711,29 +592,7 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         w.exec->ResetData(w.stubs.dataEnd);
         uint32_t validity = w.exec->AllocData(1, 1);
         uint32_t scratchLinkSlot = w.exec->AllocData(8, 8);
-        bool hasLoop = false;
-        uint32_t scratchPromote = 0;
-        if (GetDragoonMode() == DragoonMode::Promote && tier == Tier::Baseline) {
-            bool hasCall = false;
-            std::vector<uint32_t> rpoIdx(f.blocks.size(), ~0u);
-            for (uint32_t i = 0; i < alloc.order.size(); ++i) rpoIdx[alloc.order[i]] = i;
-            for (ir::BlockId b : alloc.order) {
-                ir::BlockId succ[2];
-                const uint32_t ns = ir::Successors(f, b, succ);
-                for (uint32_t k = 0; k < ns; ++k)
-                    if (rpoIdx[succ[k]] <= rpoIdx[b]) hasLoop = true;
-                for (ir::ValueId v : f.blocks[b].insts) {
-                    const ir::Inst& in = f.insts[v];
-                    if (in.op == ir::Op::Call || in.op == ir::Op::CallIndirect) hasCall = true;
-                }
-            }
-            const bool trivialGetter =
-                !hasLoop && !hasCall && pres.rawSdaMask == 0 && f.blocks.size() == 1 && f.insts.size() < 24;
-            if (!trivialGetter) scratchPromote = w.exec->AllocData(4, 4);
-        }
-        if (validity == ExecMemory::kNoSpace || scratchLinkSlot == ExecMemory::kNoSpace ||
-            scratchPromote == ExecMemory::kNoSpace)
-            return -1;
+        if (validity == ExecMemory::kNoSpace || scratchLinkSlot == ExecMemory::kNoSpace) return -1;
         *w.exec->Data(validity) = 1;
         auto scratchSlotFn = [](void* u, uint32_t) noexcept -> uint32_t {
             return *static_cast<const uint32_t*>(u);
@@ -745,7 +604,6 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         env.gatherPipe = pipe_;  // as the engine's own compiles (records stay identical)
         env.targetArenaCapacity = exec_->codeCapacity();  // same branch forms as the engine's arena
         env.tier = tier;
-        env.promoteCounter = scratchPromote;
         env.linkSlot = scratchSlotFn;
         env.linkSlotUser = &scratchLinkSlot;
         backend::CompiledCode code;
@@ -765,7 +623,7 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
             }
         }
         if (!MakeRecord(f, opt, requestHash, code, *w.exec, w.stubs, validity, std::move(shape), out, scratchSlotFn,
-                        &scratchLinkSlot, scratchPromote, tier, hasLoop)) {
+                        &scratchLinkSlot, tier)) {
             std::lock_guard<std::mutex> lock(statsMu_);
             ++unportableWorker_;
             return -1;
@@ -789,153 +647,6 @@ bool Runtime::EnsureWorkerExec(Worker& w) noexcept {
         }
     }
     return w.exec != nullptr;
-}
-
-int Runtime::CompileDragoonToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept {
-    frontend::RegionOptions opt;
-    const ir::TargetRegs& target = backend_->Target();
-    std::string error;
-    uint64_t requestHash = 0;
-    for (bool first = true;; first = false) {
-        frontend::RegionShape shape;
-        Snapshot snap;
-        ir::GqrAssumption assume;
-        ir::SdaAssumption sdaAssume;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            bool present = false;
-            if (!SnapshotLocked(pc, opt, shape, snap, &present, /*allowBaseline=*/true)) return present ? 0 : -1;
-            assume = GqrAssumptionLocked();
-            sdaAssume = SdaAssumptionLocked();
-        }
-        ir::Function f;
-        if (!frontend::BuildRegion(snap.bus, pc, WithHooks(BuildOptions(opt, shape), snap.hooks), f, &error)) return -1;
-        if (f.contentHash != shape.contentHash || !SameRanges(f.code, shape.code)) return -1;
-        if (first) requestHash = f.contentHash;
-#if !defined(NDEBUG)
-        if (!ir::Verify(f, &error)) Fatal("Poyo: Dragoon region at %08X does not verify: %s", pc, error.c_str());
-#endif
-        ir::PipelineContext pctx;
-        pctx.gqr = assume;
-        pctx.sda = sdaAssume;
-        pctx.readWord = &Snapshot::ReadWord;
-        pctx.readUser = &snap;
-        pctx.isHooked = snap.hooks.empty() ? nullptr : &InSortedHooks;
-        pctx.hookUser = snap.hooks.empty() ? nullptr : &snap.hooks;
-        const ir::PipelineResult pres = ir::RunPipeline(f, Tier::Dragoon, pctx);
-#if !defined(NDEBUG)
-        if (!ir::Verify(f, &error))
-            Fatal("Poyo: Dragoon optimized region at %08X does not verify: %s", pc, error.c_str());
-#endif
-        ir::Allocation alloc;
-        if (!ir::Allocate(f, target, alloc, &error)) {
-            if (!Shrink(opt)) return -1;
-            continue;
-        }
-        w.exec->Reset(w.stubs.end);
-        w.exec->ResetData(w.stubs.dataEnd);
-        uint32_t validity = w.exec->AllocData(1, 1);
-        uint32_t scratchLinkSlot = w.exec->AllocData(8, 8);
-        if (validity == ExecMemory::kNoSpace || scratchLinkSlot == ExecMemory::kNoSpace) return -1;
-        *w.exec->Data(validity) = 1;
-        auto scratchSlotFn = [](void* u, uint32_t) noexcept -> uint32_t {
-            return *static_cast<const uint32_t*>(u);
-        };
-        backend::RegionEnv env;
-        env.exec = w.exec.get();
-        env.stubs = w.stubs;
-        env.validityData = validity;
-        env.gatherPipe = pipe_;
-        env.targetArenaCapacity = exec_->codeCapacity();
-        env.tier = Tier::Dragoon;
-        env.promoteCounter = 0;
-        env.linkSlot = scratchSlotFn;
-        env.linkSlotUser = &scratchLinkSlot;
-        backend::CompiledCode code;
-        if (!backend_->Compile(f, alloc, env, code, &error)) {
-            if (!Shrink(opt)) return -1;
-            continue;
-        }
-        if (!SameRanges(shape.code, f.code)) {
-            shape.code = f.code;
-            shape.words.clear();
-            for (const ir::CodeRange& cr : shape.code) {
-                for (uint32_t a = cr.start; a != cr.end; a += 4) {
-                    uint32_t wWord = 0;
-                    if (!Snapshot::ReadWord(&snap, a, &wWord)) return -1;
-                    shape.words.push_back(wWord);
-                }
-            }
-        }
-        if (!MakeRecord(f, opt, requestHash, code, *w.exec, w.stubs, validity, std::move(shape), out, scratchSlotFn,
-                        &scratchLinkSlot, 0, Tier::Dragoon)) {
-            std::lock_guard<std::mutex> lock(statsMu_);
-            ++unportableWorker_;
-            return -1;
-        }
-        out.unspecGqrMask = static_cast<uint8_t>(pres.rawGqrMask & ~f.gqrMask);
-        out.unspecSdaMask = static_cast<uint8_t>(pres.rawSdaMask & ~f.sdaMask);
-        return 1;
-    }
-}
-
-void Runtime::PromoteOne(Worker& w, uint32_t pc) noexcept {
-    if (!backend_ || !options_.dragoon) return;
-    const uint32_t canon = guest::Canonical(pc);
-    auto releaseQueueKey = [&] {
-        std::lock_guard<std::mutex> lock(poolMu_);
-        dragoonQueued_.Erase(canon);
-    };
-    auto tryInstall = [&](const RegionRecord& rec) -> bool {
-        bool full = false;
-        Region* r = InstallDragoonLocked(rec, &full);
-        if (!r && full && active_.load(std::memory_order_seq_cst) == 0) {
-            ReclaimLocked();
-            r = InstallDragoonLocked(rec, &full);
-        }
-        if (!r && full) {
-            arenaFull_ = true;
-            reclaimPending_ = true;
-        }
-        return r != nullptr;
-    };
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (FindHookLocked(canon)) return;
-        const uint32_t id = pcMap_.Find(canon);
-        if (id != FlatMap::kNone && regions_[id]->tier == Tier::Dragoon) return;
-    }
-    // Check disk cache for an already-persisted Dragoon record first.
-    std::vector<RegionRecord> cands;
-    if (disk_ && disk_->HasPc(pc)) ReadCandidates(pc, cands);
-    if (!cands.empty()) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (const RegionRecord* rec = PickLocked(pc, cands, /*dragoonOnly=*/true)) {
-            if (tryInstall(*rec)) {
-                ++counters_.diskLoaded;
-                return;
-            }
-        }
-    }
-    if (!EnsureWorkerExec(w)) {
-        releaseQueueKey();
-        return;
-    }
-    RegionRecord rec;
-    const int compiled = CompileDragoonToRecord(w, pc, rec);
-    if (compiled <= 0) {
-        if (compiled < 0) releaseQueueKey();
-        return;
-    }
-    bool installed = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        installed = tryInstall(rec);
-    }
-    if (installed)
-        Persist(rec);
-    else
-        releaseQueueKey();
 }
 
 void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
@@ -1026,7 +737,7 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
                                        : (wantDragoon && compiledRec.tier != Tier::Dragoon ? nullptr : &compiledRec);
             shouldPersist = compiled && (!wantDragoon || compiledRec.tier == Tier::Dragoon);
             if (rec) {
-                if (GetDragoonMode() == DragoonMode::Direct) {
+                if (options_.dragoon) {
                     // Stage in RAM until first execution so only executed regions enter the executable arena, packed
                     // contiguously in execution order without cold Precompile scatter.
                     if (RecordMatches(bus_, *rec) && GqrHoldsLocked(rec->gqrMask, rec->gqrAssumed) &&
@@ -1080,8 +791,3 @@ uint64_t DiskCacheFingerprint(const Engine& engine) noexcept {
 }
 
 }  // namespace poyo::rt
-
-extern "C" void PoyoRtPromote(poyo::State* s, uint32_t pc) noexcept {
-    auto* e = reinterpret_cast<poyo::rt::Entry*>(s->scratch[poyo::abi::kSlotRuntime]);
-    e->rt->PromoteFromCode(*s, pc);
-}

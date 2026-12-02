@@ -2859,8 +2859,7 @@ bool Emitter::Run(std::string* error) {
     g.setDefaultJmpNEAR(true);
     labels_.resize(f_.blocks.size());
     const std::vector<BlockId>& order = a_.order;
-    // Check host stack headroom before running any entry promotion call (matching AArch64), so a deeply nested guest
-    // call never calls PoyoRtPromote on an almost-exhausted host stack.
+    // Check host stack headroom once at region entry when the region has >= 2 call sites, amortizing per-call checks.
     if (!env_.isOriginal && guest::IsFetchable(f_.entryPc)) {
         uint32_t callSites = 0;
         for (BlockId b : order) {
@@ -2885,24 +2884,6 @@ bool Emitter::Run(std::string* error) {
                 JmpCode(Helper(kStubReset));
             });
         }
-    }
-    if (env_.promoteCounter != 0 && env_.tier == Tier::Baseline && !env_.isOriginal) {
-        // Baseline entry countdown (before block 0, which has no incoming edges): 2 hot instructions, zero cold
-        // execution after firing once.
-        g.sub(dword[rip], 1);
-        FixData(env_.promoteCounter, 1);
-        Label& cold = NewLabel();
-        Label& done = NewLabel();
-        JccCold(kLe, cold);
-        g.L(done);
-        Cold([this, &cold, &done] {
-            g.L(cold);
-            g.mov(dword[rip], 0x7FFFFFFFu);
-            FixData(env_.promoteCounter, 4);
-            g.mov(ecx, f_.entryPc);
-            CallCode(Helper(kStubPromote));
-            JmpHot(done);
-        });
     }
     for (size_t i = 0; i < order.size() && !failed_; ++i) {
         const BlockId b = order[i];
