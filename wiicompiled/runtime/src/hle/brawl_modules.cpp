@@ -22,6 +22,7 @@
 
 #include "abi_bridge.h"
 #include "guest_code_patch.h"
+#include "module_function_match.h"
 #include "hle/gecko.h"
 #include "memory.h"
 #include "runtime_log.h"
@@ -122,30 +123,64 @@ std::vector<std::pair<uint32_t, uint32_t>> HomeCodeSections(size_t index) {
 }
 
 // A module the game linked in place (a mod's, or any while codes are active) is still reached at its home by
-// translated callers: sora_scene creates Project+'s menus through the disc's sora_menu_main, so its My Music never
-// loaded a stage's tracklist. Calls into the home run the in-place code instead, section by section where the
-// layout is the disc's (Project+ patches code in place and appends a section).
+// translated callers: sora_scene creates Project+'s menus through the disc's sora_menu_main, and sora_melee calls
+// sora_enemy and sora_adv_stage where it imports them (Classic's Master Hand, Boss Battles, every Subspace Emissary
+// level with enemies). Calls into the home run the in-place code instead, section by section where the section starts
+// where the disc's does. Mods keep the disc's code there and patch it: Project+'s sora_enemy branches to hooks it
+// appends to the section, its sora_adv_stage rewrites a few functions in place, longer or shorter. So each home
+// function is looked for in place: at its own offset, else nearby; one not found keeps running the disc's code.
+// The home's own code is no stand-in for the mod's: its data and bss never saw the module's prolog run (the in-place
+// copy's did), so an enemy's home code read a manager that was never made and the game crashed (Brawl Online bug
+// report #440).
 void RedirectHome(uint32_t header) {
     size_t index = 0;
     const BrawlModule* m = FindModule(Memory::Read32(header), &index);
     if (m == nullptr || m->resident || g_pristine[index].empty()) return;
     const uint32_t sections = Memory::Read32(header + 0x10u);  // absolute after Link
     const uint32_t count = Memory::Read32(header + 0x0Cu);
+    const PristineImage& pristine = g_pristine[index];
     for (const auto& [offset, size] : HomeCodeSections(index)) {
-        bool same = false;
-        uint32_t target = 0;
-        for (uint32_t i = 1; i < count && !same; ++i) {
+        uint32_t target = 0, placeSize = 0;
+        for (uint32_t i = 1; i < count && target == 0; ++i) {
             const uint32_t value = Memory::Read32(sections + i * 8u);
-            same = (value & 1u) != 0 && (value & ~1u) - header == offset && Memory::Read32(sections + i * 8u + 4u) == size;
-            target = value & ~1u;
+            if ((value & 1u) != 0 && (value & ~1u) - header == offset) {
+                target = value & ~1u;
+                placeSize = Memory::Read32(sections + i * 8u + 4u) & ~3u;
+            }
         }
-        if (same) {
-            GuestCodePatch::RedirectModule(m->image + offset, m->image + offset + size, target, m->name);
-        } else {
-            GuestCodePatch::ClearRedirect(m->image + offset);
-            RT_LOGF(RT_TAG_OS, "REL module %s at 0x%08X: code layout differs from the disc's, calls into its home "
-                    "0x%08X run the disc's code\n", m->name, header, m->image + offset);
+        const uint32_t homeStart = m->image + offset, homeEnd = homeStart + size;
+        if (target == 0 || placeSize == 0 || offset + size > pristine.size()) {
+            GuestCodePatch::ClearRedirect(homeStart);
+            RT_LOGF(RT_TAG_OS, "REL module %s at 0x%08X: no code section where the disc's starts, calls into its home "
+                    "0x%08X run the disc's code\n", m->name, header, homeStart);
+            continue;
         }
+        const uint8_t* home = pristine.data() + offset;
+        const auto* place = static_cast<const uint8_t*>(Memory::GetPointer(target, placeSize));
+        std::vector<uint32_t> functions = GuestCodePatch::TranslatedFunctionsIn(homeStart, homeEnd);
+        for (uint32_t& function : functions) function -= homeStart;
+        const auto found = ModuleFunctionMatch::Match(home, size, place, placeSize, functions);
+        const uint32_t same = found.same, moved = found.moved;
+        const size_t missing = found.missing;
+        std::vector<GuestCodePatch::RedirectMove> moves;
+        moves.reserve(found.moves.size());
+        for (const auto& move : found.moves) {
+            moves.push_back({move.homeOffset, move.placeOffset == ModuleFunctionMatch::kNotFound
+                                                  ? GuestCodePatch::kRunHome
+                                                  : move.placeOffset});
+        }
+        if (functions.empty() || same + moved < functions.size() / 2) {
+            GuestCodePatch::ClearRedirect(homeStart);
+            RT_LOGF(RT_TAG_OS, "REL module %s at 0x%08X: code layout differs from the disc's (%u of %zu functions "
+                    "found), calls into its home 0x%08X run the disc's code\n", m->name, header, same + moved,
+                    functions.size(), homeStart);
+            continue;
+        }
+        if (!moves.empty()) {
+            RT_LOGF(RT_TAG_OS, "REL module %s at 0x%08X: of the home's %zu functions %u are at another offset in place, "
+                    "%zu not found (they run the disc's code)\n", m->name, header, functions.size(), moved, missing);
+        }
+        GuestCodePatch::RedirectModule(homeStart, homeEnd, target, m->name, std::move(moves));
     }
 }
 
@@ -296,7 +331,6 @@ void LinkModule(CpuContext* ctx, bool fixed) {
             ctx->gpr[3] ? "ok" : "FAILED");
     if (ctx->gpr[3]) {
         FixKnownModBugs(header);
-        RedirectHome(header);
         // Code variants of a mod's in-place code (guest_code_patch.cpp) are keyed by address: whatever was linked here
         // before, the module's sections (absolute after Link) are checked again before a variant runs there.
         uint32_t lo = header, hi = header + 0x4Cu;
@@ -308,6 +342,9 @@ void LinkModule(CpuContext* ctx, bool fixed) {
             hi = std::max(hi, offset + size);
         }
         GuestCodePatch::ModuleLinkedInPlace(lo, hi);
+        // What was linked over [lo, hi) before is gone: its redirects free their slots for this one.
+        GuestCodePatch::ForgetRedirectsInto(lo, hi);
+        RedirectHome(header);
     }
 }
 

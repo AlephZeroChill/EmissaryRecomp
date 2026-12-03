@@ -583,6 +583,12 @@ target_include_directories(mkw_cr_field_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}
 target_compile_features(mkw_cr_field_tests PRIVATE cxx_std_20)
 add_test(NAME mkw_cr_field_tests COMMAND mkw_cr_field_tests)
 
+# Where a mod's copy of a module holds the disc's functions (include/module_function_match.h, bug report #440).
+add_executable(mkw_module_function_match_tests EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/tests/module_function_match_tests.cpp")
+target_include_directories(mkw_module_function_match_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
+target_compile_features(mkw_module_function_match_tests PRIVATE cxx_std_20)
+add_test(NAME mkw_module_function_match_tests COMMAND mkw_module_function_match_tests)
+
 # DetClock's frame pacing (src/det_clock.cpp): where a match's frames wait for real time. Sleeps for ~0.2 s.
 add_executable(mkw_det_clock_tests EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/tests/det_clock_tests.cpp")
 target_include_directories(mkw_det_clock_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")

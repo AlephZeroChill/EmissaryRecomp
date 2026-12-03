@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 struct CpuContext;
 
@@ -73,11 +74,24 @@ void InterpretReplacedModule(uint32_t start, uint32_t end, const char* name);
 // inside it (ppc_interpreter.cpp; Brawl Online's sound hooks, which act in the middle of the game's functions as
 // Dolphin's HLE hooks do). `why` is logged.
 void InterpretForHooks(uint32_t address, const char* why);
+// A home function the module linked in place does not hold at the same offset from its start: where it is there
+// instead (offsets from homeStart and from target), or kRunHome when it was not found (the home's translation runs).
+struct RedirectMove {
+    uint32_t homeOffset;
+    uint32_t targetOffset;
+};
+constexpr uint32_t kRunHome = UINT32_MAX;
 // A module the game linked in place instead of at its translated home (a mod's, or any loaded on demand while codes
-// are active) is still reached at the home by translated callers (scene tables in sora_scene): every translated
-// function in [homeStart, homeEnd) runs the code at the same offset from `target` in the interpreter, until
-// ClearRedirect(homeStart) (the module linked at its home again).
-void RedirectModule(uint32_t homeStart, uint32_t homeEnd, uint32_t target, const char* name);
+// are active) is still reached at the home by translated callers (scene tables in sora_scene, sora_melee's imports of
+// sora_enemy): every translated function in [homeStart, homeEnd) runs the code at the same offset from `target` in the
+// interpreter (or where `moves`, sorted by homeOffset, puts it), until ClearRedirect(homeStart) (the module linked at
+// its home again) or another module is linked in place over the target.
+void RedirectModule(uint32_t homeStart, uint32_t homeEnd, uint32_t target, const char* name,
+                    std::vector<RedirectMove> moves = {});
 void ClearRedirect(uint32_t homeStart);
+// A module was linked in place over [start, end): redirects into what was there before end.
+void ForgetRedirectsInto(uint32_t start, uint32_t end);
+// The translated functions starting in [start, end), in address order.
+std::vector<uint32_t> TranslatedFunctionsIn(uint32_t start, uint32_t end);
 
 } // namespace GuestCodePatch

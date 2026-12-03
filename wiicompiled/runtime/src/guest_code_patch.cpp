@@ -81,8 +81,15 @@ std::vector<uint32_t> g_forced;                                                 
 // RedirectModule's home ranges, read without the lock by every patched call (start 0: a free slot).
 struct Redirect {
     std::atomic<uint32_t> start{0}, end{0}, target{0};
+    // The home functions not at their own offset in place (RedirectModule's moves), or null. Owned by g_redirectMoves.
+    std::atomic<const std::vector<GuestCodePatch::RedirectMove>*> moves{nullptr};
 };
-Redirect g_redirects[16];
+// A slot is freed when the module is linked at its home again or another module is linked in place over its target
+// (ForgetRedirectsInto); a match loads two fighters, a stage, the enemies and menus on top of what came before.
+Redirect g_redirects[32];
+// Every distinct moves list a redirect used, kept for good: a call may still read one after its slot changed. They are
+// offsets, the same each time a module is linked, so the list stays as long as the mods' modules are few.
+std::vector<std::unique_ptr<const std::vector<GuestCodePatch::RedirectMove>>> g_redirectMoves;
 // The lowest start of any active redirect (or UINT32_MAX): a patched call below it skips the slot scan. Redirects
 // cover module homes in MEM2; the patched calls are mostly main.dol and resident code in MEM1.
 std::atomic<uint32_t> g_lowestRedirect{UINT32_MAX};
@@ -1145,21 +1152,74 @@ void Reapply(uint32_t start, uint32_t end) {
     Sync();
 }
 
-void RedirectModule(uint32_t homeStart, uint32_t homeEnd, uint32_t target, const char* name) {
+namespace {
+
+// A slot off, its home functions back to their translations (g_mutex held). The epoch and the lowest start are the
+// caller's to update.
+void ClearSlotLocked(Redirect& r) {
+    const uint32_t homeStart = r.start.load(std::memory_order_relaxed);
+    if (homeStart == 0) return;
+    const uint32_t end = r.end.load(std::memory_order_relaxed);
+    r.start.store(0, std::memory_order_release);
+    for (int64_t index = std::max<int64_t>(FunctionIndex(homeStart), 0);
+         index < static_cast<int64_t>(g_mkwGuardedFunctionCount); ++index) {
+        const uint32_t function = g_mkwGuardedFunctionStarts[index];
+        if (function >= end) break;
+        if (function >= homeStart) g_mkwGuestCodePatched[index] = 0;
+    }
+    for (const uint32_t index : g_forced) {
+        const uint32_t function = g_mkwGuardedFunctionStarts[index];
+        if (function >= homeStart && function < end) g_mkwGuestCodePatched[index] = 1;
+    }
+    RemarkInliningCallersIn(homeStart, end);
+}
+
+const std::vector<RedirectMove>* KeepMoves(std::vector<RedirectMove> moves) {
+    if (moves.empty()) return nullptr;
+    const auto same = [](const RedirectMove& a, const RedirectMove& b) {
+        return a.homeOffset == b.homeOffset && a.targetOffset == b.targetOffset;
+    };
+    for (const auto& kept : g_redirectMoves) {
+        if (std::equal(kept->begin(), kept->end(), moves.begin(), moves.end(), same)) return kept.get();
+    }
+    g_redirectMoves.push_back(std::make_unique<const std::vector<RedirectMove>>(std::move(moves)));
+    return g_redirectMoves.back().get();
+}
+
+// The move for the home function at `offset` from the slot's start, or null.
+inline const RedirectMove* FindMove(const std::vector<RedirectMove>* moves, uint32_t offset) {
+    if (moves == nullptr) return nullptr;
+    const auto it = std::lower_bound(moves->begin(), moves->end(), offset,
+                                     [](const RedirectMove& m, uint32_t value) { return m.homeOffset < value; });
+    return it != moves->end() && it->homeOffset == offset ? &*it : nullptr;
+}
+
+}  // namespace
+
+void RedirectModule(uint32_t homeStart, uint32_t homeEnd, uint32_t target, const char* name,
+                    std::vector<RedirectMove> moves) {
     std::lock_guard<std::mutex> lock(g_mutex);
     Redirect* slot = nullptr;
     for (Redirect& r : g_redirects) {
         const uint32_t start = r.start.load(std::memory_order_relaxed);
-        if (start == homeStart || (slot == nullptr && start == 0)) slot = &r;
+        if (start == homeStart) {
+            slot = &r;
+            break;
+        }
+        if (slot == nullptr && start == 0) slot = &r;
     }
     if (slot == nullptr) {
         RT_LOGF(RT_TAG_MOD, "[mods] module %s: no free redirect slot, its home code keeps running\n", name);
         return;
     }
-    // Disabled while it changes, so a call never pairs the old target with the new range.
-    slot->start.store(0, std::memory_order_release);
+    const size_t moved = moves.size();
+    const auto* kept = KeepMoves(std::move(moves));
+    // Disabled while it changes, so a call never pairs the old target with the new range; its functions start over
+    // from their translations (the last link's moves may have kept some of them home).
+    ClearSlotLocked(*slot);
     slot->end.store(homeEnd, std::memory_order_relaxed);
     slot->target.store(target, std::memory_order_relaxed);
+    slot->moves.store(kept, std::memory_order_relaxed);
     if (homeStart < g_lowestRedirect.load(std::memory_order_relaxed)) {  // lowered before the slot is live
         g_lowestRedirect.store(homeStart, std::memory_order_release);
     }
@@ -1173,35 +1233,53 @@ void RedirectModule(uint32_t homeStart, uint32_t homeEnd, uint32_t target, const
         const uint32_t function = g_mkwGuardedFunctionStarts[index];
         if (function >= homeEnd) break;
         if (function < homeStart || g_mkwGuestCodePatched[index]) continue;
+        const RedirectMove* move = FindMove(kept, function - homeStart);
+        if (move != nullptr && move->targetOffset == kRunHome) continue;
         g_mkwGuestCodePatched[index] = 1;
         MarkInliningCallers(static_cast<uint32_t>(index));
         ++count;
     }
-    RT_LOGF(RT_TAG_MOD, "[mods] module %s linked at 0x%08X: calls into its home 0x%08X-0x%08X (%u function(s)) run it "
-            "there\n", name, target, homeStart, homeEnd, count);
+    RT_LOGF(RT_TAG_MOD, "[mods] module %s linked at 0x%08X: calls into its home 0x%08X-0x%08X (%u function(s), %zu "
+            "elsewhere or kept home) run it there\n", name, target, homeStart, homeEnd, count, moved);
 }
 
 void ClearRedirect(uint32_t homeStart) {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (Redirect& r : g_redirects) {
-        if (r.start.load(std::memory_order_relaxed) != homeStart) continue;
-        const uint32_t end = r.end.load(std::memory_order_relaxed);
-        r.start.store(0, std::memory_order_release);
-        for (int64_t index = std::max<int64_t>(FunctionIndex(homeStart), 0);
-             index < static_cast<int64_t>(g_mkwGuardedFunctionCount); ++index) {
-            const uint32_t function = g_mkwGuardedFunctionStarts[index];
-            if (function >= end) break;
-            if (function >= homeStart) g_mkwGuestCodePatched[index] = 0;
-        }
-        for (const uint32_t index : g_forced) {
-            const uint32_t function = g_mkwGuardedFunctionStarts[index];
-            if (function >= homeStart && function < end) g_mkwGuestCodePatched[index] = 1;
-        }
-        RemarkInliningCallersIn(homeStart, end);
+        if (r.start.load(std::memory_order_relaxed) == homeStart) ClearSlotLocked(r);
     }
     UpdateLowestRedirectLocked();  // raised only once the slot is off
     BumpVariantCallEpoch();
     NotePatchedCallsChanged();
+}
+
+void ForgetRedirectsInto(uint32_t start, uint32_t end) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    bool cleared = false;
+    for (Redirect& r : g_redirects) {
+        const uint32_t homeStart = r.start.load(std::memory_order_relaxed);
+        if (homeStart == 0) continue;
+        const uint32_t target = r.target.load(std::memory_order_relaxed);
+        const uint32_t targetEnd = target + (r.end.load(std::memory_order_relaxed) - homeStart);
+        if (target >= end || targetEnd <= start) continue;
+        ClearSlotLocked(r);
+        cleared = true;
+    }
+    if (!cleared) return;
+    UpdateLowestRedirectLocked();
+    BumpVariantCallEpoch();
+    NotePatchedCallsChanged();
+}
+
+std::vector<uint32_t> TranslatedFunctionsIn(uint32_t start, uint32_t end) {
+    std::vector<uint32_t> out;
+    for (int64_t index = std::max<int64_t>(FunctionIndex(start), 0);
+         index < static_cast<int64_t>(g_mkwGuardedFunctionCount); ++index) {
+        const uint32_t function = g_mkwGuardedFunctionStarts[index];
+        if (function >= end) break;
+        if (function >= start) out.push_back(function);
+    }
+    return out;
 }
 
 namespace {
@@ -1255,8 +1333,13 @@ MKW_PPC_NO_INLINE uint32_t ResolveRedirect(uint32_t address, bool* redirected = 
     for (const Redirect& r : g_redirects) {
         const uint32_t start = r.start.load(std::memory_order_acquire);
         if (start != 0 && address >= start && address < r.end.load(std::memory_order_relaxed)) {
+            uint32_t offset = address - start;
+            if (const RedirectMove* move = FindMove(r.moves.load(std::memory_order_relaxed), offset)) {
+                if (move->targetOffset == kRunHome) return address;
+                offset = move->targetOffset;
+            }
             if (redirected) *redirected = true;
-            return address - start + r.target.load(std::memory_order_relaxed);
+            return offset + r.target.load(std::memory_order_relaxed);
         }
     }
     return address;
