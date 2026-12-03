@@ -2,7 +2,7 @@
 
 **Poyo** is a clean-slate, bit-exact PowerPC 750CL (Broadway) recompilation engine written in C++20 for x86-64 (Linux, Windows) and AArch64 (macOS Apple Silicon, Linux).
 
-It powers both ahead-of-time lifting (`Precompile` into a content-hashed local disk cache) and on-demand just-in-time compilation through a single optimizing SSA IR pipeline.
+It powers both background ahead-of-time lifting (`Precompile` into RAM-staged relocatable records) and on-demand just-in-time compilation through a single optimizing SSA IR pipeline — with no machine-code disk cache required.
 
 ## Architecture
 
@@ -15,8 +15,8 @@ Guest PPC words (0x80000000..0x9FFFFFFF)
                          memory forwarding/coalescing, loop-aware layout, branch fusion)
    ▼  src/ir/regalloc    Linear-scan allocator with State-homed rematerialization & edge moves
    ▼  src/backend/{x64,a64}  Native machine-code emission (hugepage-advised hot/cold split)
-   ▼  src/runtime/       Dispatch table, write-tracked invalidation, stop-the-world reclaim,
-                         lock-free HLE hooks, gather-pipe buffering, portable disk cache
+   ▼  src/runtime/       Lock-free dispatch, write-tracked invalidation, stop-the-world reclaim,
+                         lock-free HLE hooks, gather-pipe buffering, two-lane background Precompile
 ```
 
 ### Core Guarantees
@@ -39,7 +39,7 @@ Guest PPC words (0x80000000..0x9FFFFFFF)
 | `src/ir/` | SSA IR, verifier, IR interpreter, simplification passes, unified `pipeline.*`, register allocator |
 | `src/frontend/` | Region discovery and PPC-to-IR lowering |
 | `src/backend/{common,x64,a64}/` | Shared runtime thunks, native x86-64 (`TextWriter` + `CodeWriter`) and AArch64 encoders |
-| `src/runtime/` | `Engine` runtime, dispatch, GQR/SDA tracking, HLE hooks, background `Precompile` workers, portable disk cache |
+| `src/runtime/` | `Engine` runtime, lock-free dispatch, GQR/SDA tracking, HLE hooks, two-lane `Precompile` workers & in-RAM staged relocation |
 | `src/loader/` | DOL / REL parsing and entry discovery |
 | `tests/` | Unit, differential, fuzz, multithreaded, and reclaim test suites |
 | `tools/` | `poyo_dump` IR/codegen inspector |
@@ -70,7 +70,7 @@ Link against `poyo_runtime` (and optionally `poyo_loader`), include `poyo/engine
 
 poyo::EngineOptions opts;
 opts.gatherPipeAddress = 0xCC008000u;  // optional write-gather pipe (e.g. GX FIFO)
-opts.precompileThreads = 2;            // optional background precompilation workers
+opts.compileThreads = 2;               // optional background precompilation workers (0 = auto 1..4)
 
 std::string error;
 auto engine = poyo::Engine::Create(opts, &error);

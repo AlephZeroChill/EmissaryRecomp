@@ -1,11 +1,11 @@
 # Poyo design
 
 Poyo is a clean-slate PowerPC 750CL (Broadway) recompilation engine: one pipeline (PPC -> SSA IR -> passes ->
-register allocation -> native code) used both ahead of time (lifting `main.dol`, `.rel` modules and Gecko-patched
-code into a content-hashed disk cache) and just in time (whatever the cache does not have). It replaces three things
-in `wiicompiled/`: the C#->C++ transpiler's generated game code, the build-time P+ code variants, and the block-only
-PoyoJIT. This file records the design, every decision with its evidence, deviations from the starting brief, and
-benchmark numbers. Newest decisions are appended to the log at the end.
+register allocation -> native code) used both ahead of time (background `Precompile` of `main.dol`, `.rel` modules
+and Gecko-patched code into RAM-staged relocatable records) and just in time (whatever is not staged yet). It replaces
+three things in `wiicompiled/`: the C#->C++ transpiler's generated game code, the build-time P+ code variants, and the
+block-only PoyoJIT. This file records the design, every decision with its evidence, deviations from the starting brief,
+and benchmark numbers. Newest decisions are appended to the log at the end.
 
 ## Contracts (non-negotiable)
 
@@ -13,7 +13,7 @@ benchmark numbers. Newest decisions are appended to the log at the end.
 |---|---|
 | Hosts | x86-64 (Linux, Windows) and AArch64 (macOS Apple Silicon, Linux) are equal targets. One binary per architecture; x86-64 newer instructions only behind run-time CPUID checks (baseline `-march=x86-64`). |
 | W^X | No page is ever writable and executable at once. Linux/Windows: the code arena is one shared object mapped twice (RX view executed, RW view written). macOS: `MAP_JIT` + per-thread `pthread_jit_write_protect_np` + `sys_icache_invalidate`. No mutable data in code pages: link targets, inline caches, region validity flags live in a separate data arena. Code is immutable once published. 16 KiB host pages are assumed everywhere (all granules are multiples of 64 KiB, page size is queried, never hard-coded). |
-| Game bytes | Zero C++ game-code emission and zero embedded retail bytes. Code is lifted from guest memory at run time; the disk cache holds host code keyed by content hash and is local only. Tests that want `main.dol` read it from `Disc/` at run time and skip without it. |
+| Game bytes | Zero C++ game-code emission, zero embedded retail bytes, and zero compiled machine code cached on disk. Code is lifted from guest memory at run time; the embedder optionally persists only a ~84 KB relocation-invariant hot-PC offset profile (`hot_pcs.bin`). Tests that want `main.dol` read it from `Disc/` at run time and skip without it. |
 | Bit exactness | Results equal Brawl Online's Dolphin (`brawlonline-test-all/dolphin`, Jit64 on an FMA3 host, P+ session settings: FPRF off, AccurateNaNs off) for every non-NaN result, on both hosts. NaN results: see "NaN policy". |
 | Concurrency | Cross-thread invalidation is data-race free under the AArch64 memory model (`std::atomic`, release on publish / acquire on observe); TSan-clean. |
 | Mods / rollback | No build-time knowledge of any mod. Code changes are found by write tracking (store policy + code map), not by trusting software to `icbi`. Rollback saves / loads use a 64-byte dirty map; targets ~0.04 ms save / ~0.10 ms load. Performance target: beat EmissaryRecomp v0.7.7 (4.15 ms per distance-4 rollback update) and Dolphin (4.96 ms). |
@@ -25,18 +25,18 @@ benchmark numbers. Newest decisions are appended to the log at the end.
 poyo/
   CMakeLists.txt  CMakePresets.json  cmake/ (toolchains, zig wrappers, target helpers)
   include/poyo/   public API: state.h (guest State), engine.h (Engine)
-  src/base/         attributes, arena, hashing, CPU feature detection
+  src/base/         attributes, hashing, CPU feature detection
   src/isa/          decoder and the exact semantics of every instruction (integer, CR, FP, paired single, quantized)
   src/interp/       reference interpreter (the executable spec; also the fallback for any instruction)
-  src/mem/          address-space layout, guest memory window, executable memory, dirty map, snapshots
-  src/ir/           IR, SSA builder, verifier, IR interpreter, passes, register allocation
+  src/mem/          address-space layout, guest memory window, executable memory, dirty map
+  src/ir/           IR, SSA builder, verifier, IR interpreter, unified pipeline/passes, register allocation
   src/frontend/     region discovery and PPC -> IR lowering
   src/backend/x64/  x86-64 emitter (own TPDE-style TextWriter + CodeWriter, zero third-party deps)
   src/backend/a64/  AArch64 emitter (own encoder)
-  src/runtime/      engine: dispatch, code cache, invalidation, hooks, disk cache
-  src/loader/       DOL / REL parsing, Gecko code handling, AOT lifting
-  tests/            harness and module tests
-  tools/            poyo_dump IR/codegen inspector and microbenchmarks
+  src/runtime/      engine: lock-free dispatch, code cache, invalidation, hooks, two-lane Precompile & staged reloc
+  src/loader/       DOL / REL parsing and entry/data-pointer discovery
+  tests/            harness and module tests (27 x64 suites, 26 a64 suites)
+  tools/            poyo_dump IR/codegen inspector
 ```
 
 Build: `cmake --preset x64 && cmake --build --preset x64 && ctest --preset x64` (also `x64-asan`, `x64-tsan`,
@@ -94,7 +94,7 @@ lands only on stores to code pages.
 
 - **Regions.** The compilation unit is a region: from an entry pc, follow conditional branches and short unconditional
   branches, treat `bl`/`bctrl`/`blrl` as calls whose continuation stays in the region, stop at `blr`/`bctr`/`rfi`/`sc`,
-  invalid words, a size cap. The shape depends only on the entry pc and the words (needed for the content hash).
+  invalid words, a size cap. The shape depends only on the entry pc, the words, options, and hook boundaries.
 - **Calls use the host return stack** (Dolphin's BLR optimization): a guest call pushes the guest return address and
   makes a host `call` through the dispatch table; `blr` compares LR with the pushed value and `ret`s when equal, else
   dispatches on LR. A depth guard resets the host stack. After a call returns, the caller re-checks its validity byte.
@@ -137,20 +137,23 @@ of dirty marks and policy checks, small-leaf inlining.
 
 ## Verification
 
-- Every module has tests; all run on x64 (native, ASan/UBSan, TSan), AArch64 (qemu) and Win64 (wine).
-- `src/interp` is checked against `tools/dolphin_oracle` (Brawl Online's Dolphin Jit64 and interpreter running the same
-  instruction sequences) for every instruction, over special-value tables and random states.
+- Every module has tests; all run on x64 (native, ASan/UBSan, TSan), AArch64 (QEMU) and Win64 (Wine).
+- `src/interp` was validated against Brawl Online's Dolphin Jit64 and interpreter (now retired after 0-diff parity was
+  reached and frozen into cross-host FP digests and directed/randomized suites) for every instruction, over
+  special-value tables and random states.
 - Frontend: IR interpreter == reference interpreter on directed and random programs. Backends: native == IR interpreter.
-- Whole-engine differential: random and real code (main.dol functions run on synthetic inputs) under the interpreter and
+- Whole-engine differential: random and real code (`main.dol` functions run on synthetic inputs) under the interpreter and
   the compiled engine; guest memory and State equal.
+- End-to-end replay verification: `ab.py check` on headless Brawl / Project+ ranked replays matches Dolphin per-frame
+  checksums bit-for-bit (`valid 1/1`).
 
 ## Milestones
 
 1. Foundation: build, toolchains, state, memory window, executable memory, decoder, exact semantics, reference
-   interpreter, Dolphin oracle.
+   interpreter, Dolphin oracle verification.
 2. IR, builder, IR interpreter, frontend, x86-64 and AArch64 backends, differential tests.
-3. Runtime: dispatch, invalidation, hooks, threads, disk cache, DOL/REL/Gecko lifting, snapshots; benchmarks.
-4. Integration into `wiicompiled/` and the rollback benchmark.
+3. Runtime: lock-free dispatch, invalidation, hooks, threads, background `Precompile`, DOL/REL lifting; benchmarks.
+4. Integration into `wiicompiled/` and the rollback / tail-latency benchmarks.
 
 ## Decision log
 
@@ -573,3 +576,48 @@ core, rollback and the benchmark: ~10 s per replay run, valid only when replay c
      eliminating the 8-attempt buffer-retry loop, thread-local `Xbyak::GetError()` state, `Xbyak::LabelManager` hash
      maps, and `Xbyak::Operand` slicing hazards; verified 249/249 instruction/addressing cases bit-for-bit against
      GNU `as` (`poyo_backend_x64_encoder_tests`).
+
+- 2026-12-01..02: **Single-tier collapse, cleanup, and unified execution tests (`1998c30`..`5ec8c4a`):**
+  1. Collapsed Baseline and Dragoon into a single optimizing tier (`ir::RunPipeline` everywhere; dropped countdown
+     promotion, `Tier::Dragoon`, `AllocDragoon`, `InstallDragoonLocked`, unused `SnapshotStore`, `fpThunksOnly`,
+     standalone bench tools, and the Dolphin oracle after 0-diff parity was locked in).
+  2. Merged `GLoad`/`GStore` via `kFlagGuarded`, unified the x86-64 and AArch64 backend execution suites into shared
+     `backend_exec_{ops,fp,flow,fuzz}_tests.cpp` (-1,851 LoC), and added `EngineOptions::mapLowBranchesToMem1` so Wii
+     IBAT1 mods (Project+, Cobalt, BrawlEx) targeting `[0, 32 MiB)` with `ba`/`bla`/`bca` work natively.
+
+- 2026-12-02: **Tail-latency elimination, complete `DiskCache` removal, Windows polish & test deduplication (`f7a7d3f`..`5c239e1`):**
+  1. *Lock-free dispatch & compiler speedups (`f7a7d3f`)*: split `activations_` onto `activeMu_`, added lock-free
+     `DriveLookup`, prioritized foreground threads over background workers (`fgWaiters_` + brief contention backoff),
+     reused worker `Snapshot` buffers, flattened IR `Builder`/`Liveness`/`StateValues`/`RegAlloc`/`LaneCse`, and added
+     `DolDataSpans`/`RelDataSpans`/`FindDataCodePointers` + 4-arg `FindCallTargets`. `main.dol` single-threaded
+     precompile dropped to **1.45 s** (**156.6 µs/region**, **338.5 ms** across 16 threads).
+  2. *Why `DiskCache` was removed (`04f169c`)*: benchmarking 60 fps paced gameplay (Cobalt 1.34 & Project+) under 4-core,
+     2-core, and simulated HDD I/O showed that multi-megabyte on-disk machine-code caches hurt HDD/cold-OS-cache tail
+     latency, risked cross-version staleness, and added ~3,000 lines of serialization/ASLR machinery — whereas Poyo's
+     in-RAM compiler (~157 µs/region) paired with a tiny **~84 KB** relocation-invariant hot-PC profile
+     (`Cache/poyo/hot_pcs.bin`), two-lane hot/cold `Precompile` with small-batch preemption, 128-bit hash-validated
+     RAM staging, Gecko C2/04 branch precompile, and truncated-exit precompile (`precompileTruncatedExits`) matches or
+     beats warm disk caches on both SSDs and HDDs with zero code cached on disk. Deleted `cache_io.{h,cpp}`,
+     `disk_cache.{h,cpp}`, `HostSymbols`, `RelocKind::Abs64` (`kSym*` / `a64::Sym`), `MakePortable` + round-trip
+     self-check, `PortableReloc`/`PKind`/`PClass`, `CompileStats::unportable` (+ `statsMu_`), and frontend
+     `contentHash`/`kFrontendVersion` (**-2,748 net LoC** in `poyo/`). `Place()` now relocates `backend::Reloc`
+     directly from worker scratch arenas into the engine arena.
+  3. *Steady-state & Windows tail-latency polish (`5094c69`)*: defaulted cold-entry precompile off for already-profiled
+     modules (`BRAWL_POYO_PRECOMPILE_COLD=0`), scaled default workers conservatively via `clamp(avail/4, 1, 4)`
+     (respecting `sched_getaffinity` / `GetProcessAffinityMask`), skipped `WriteDeferred` on non-code writes, added
+     non-executable `ExecMemory::CreateScratch()` for workers (eliminating Windows worker `FlushInstructionCache`
+     syscalls and macOS `MAP_JIT` toggles), raised Windows arena commit chunks to 1 MiB code / 256 KiB data, replaced
+     sub-ms `sleep_for` on `_WIN32` with `yield()`, made `Place()` relocate in-place with single-pass 128-bit
+     `RecordMatches` (`0.60 -> 0.34 µs/region`), and switched Windows `HotProfile` writes to atomic `MoveFileExW`.
+  4. *Test deduplication (`5c239e1`)*: unified `ppc_enc.h`, `state_test_util.h`, `test_fiber.h`, `dol_test_util.h`, and
+     `poyo_test::{Rng, EnvU64}`, deleted legacy `oracle_protocol.h` + 4 benchmark-only tests + subsumed tests + 4 dead
+     `HelperId`s, and fixed truncated directed sweeps in `case_gen.cpp` (**-2,392 net LoC**; `x64` ctest **27/27** in
+     `3.77s`, `x64-asan` **27/27**, `x64-tsan` **27/27**, `a64-linux`/QEMU **26/26**, `win64` `-Werror` + 10/10 `.exe`
+     suites under Wine 11.0).
+  5. *Final verified numbers*:
+     - **Project+ `8175b1` (`ab.py check`):** **`2.965 ms/update`** (`shown` 1.084 ms, `resim` 0.573 ms, `save` 0.025 ms,
+       `load` 0.040 ms, `valid 1/1`) — **-9.6%** faster than static recompilation (`3.280 ms/update`).
+     - **Project+ Fox vs. Falco @ Battlefield (`cobalt_bench.py`, warm profile):** **`2.851 ms/update`** (`shown`
+       1.082 ms, `resim` 0.534 ms, `0` desyncs) vs. Static `3.503 ms/update` (**-18.6% update, -14.7% resim**).
+     - **60 fps paced tail latency (Run 2, ~84 KB `hot_pcs.bin`, 4c + HDD sim):** Cobalt `scMelee` 36.8–38.0 ms game
+       (33.0 ms HDD), Project+ `scMelee` 31.6 ms game (31.9 ms HDD), `0` audio skips.
