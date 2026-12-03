@@ -1,12 +1,10 @@
 // gx_copy.cpp - Framebuffer Copy Operations
+#include "gpu_backend.h"
 #include "gx_internal.h"
 #include "runtime_log.h"
 
 #include "settings_overlay.h"
 #include "det_clock.h"
-
-#include <aurora/aurora.h>
-#include <dolphin/gx/GXAurora.h>
 
 #include <algorithm>
 #include <array>
@@ -20,15 +18,6 @@
 #include <mutex>
 #include <vector>
 #include "hz_perf.h"
-
-extern "C" void aurora_gx_order_point();  // aurora.cpp: drain GX work in order without waiting for the GX thread
-// GXFrameBuffer.cpp: the next GXCopyDisp clears the EFB but keeps the image already in the display copy.
-extern "C" void aurora_gx_keep_display_copy_once();
-// GXFrameBuffer.cpp, the early present: the EFB as it is now to the display copy with the last GXCopyDisp's settings,
-// and a GXCopyDisp that only does the copy's clear (its picture was presented early).
-extern "C" void aurora_gx_early_display_copy();
-extern "C" void aurora_gx_keep_efb_once();
-extern "C" void aurora_gx_copy_disp_clear_only(GXBool clear);
 
 namespace {
 // Copy destinations stay GPU-only until an explicit/lazy readback. Track the
@@ -117,7 +106,7 @@ void DownloadEfbCopiesForRange(uint32_t addr, uint32_t size) {
         GX_HLE_FlushDirectFifo();
     }
     for (const uint32_t copyAddr : overlapping) {
-        aurora_flush_efb_copy_to_ram(GuestToHostPtr(copyAddr));  // no-op unless still pending
+        GetGpuBackend().FlushEfbCopyToRam(copyAddr);  // no-op unless still pending
     }
 }
 
@@ -176,64 +165,25 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size) {
         GX_HLE_FlushDirectFifo();
     }
     for (const uint32_t copyAddr : retired) {
-        GXDestroyCopyTex(GuestToHostPtr(copyAddr));
+        GetGpuBackend().DestroyCopyTex(copyAddr);
     }
 }
 
-// ============================================================================
-// Display Copy Source/Destination
-// ============================================================================
-
-extern "C" void GX__SetDispCopySrc_HLE(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
-    GX_HLE_FlushDirectFifo();
-    GXSetDispCopySrc((u16)l, (u16)t, (u16)w, (u16)h);
+namespace {
+void OnHardwareCopyTex(uint32_t physAddr, uint32_t sizeBytes) {
+    RememberEfbCopyDestination(physAddr, sizeBytes);
 }
-PPC_NATIVE_OVERRIDE_VOID(801f1524, GX__SetDispCopySrc_HLE, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
+}  // namespace
 
-extern "C" void GX__SetDispCopyDst_HLE(uint32_t w, uint32_t h) {
-    GX_HLE_FlushDirectFifo();
-    GXSetDispCopyDst((u16)w, (u16)h);
+void GX_HLE_InitCopyCallbacks() {
+    static bool s_inited = false;
+    if (!s_inited) {
+        s_inited = true;
+        GetGpuBackend().SetCopyTexCallback(OnHardwareCopyTex);
+    }
 }
-PPC_NATIVE_OVERRIDE_VOID(801f15a4, GX__SetDispCopyDst_HLE, (uint32_t w, uint32_t h), (w, h));
 
-// ============================================================================
-// Texture Copy Source/Destination
-// ============================================================================
-
-extern "C" void GX__SetTexCopySrc_HLE(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
-    GX_HLE_FlushDirectFifo();
-    GXSetTexCopySrc((u16)l, (u16)t, (u16)w, (u16)h);
-    g_texCopyState.srcLeft=(u16)l; g_texCopyState.srcTop=(u16)t;
-    g_texCopyState.srcWidth=(u16)w; g_texCopyState.srcHeight=(u16)h;
-}
-PPC_NATIVE_OVERRIDE_VOID(801f1564, GX__SetTexCopySrc_HLE, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
-
-extern "C" void GX__SetTexCopyDst_HLE(uint32_t w, uint32_t h, uint32_t f, uint32_t m) {
-    GX_HLE_FlushDirectFifo();
-    GXSetTexCopyDst((u16)w, (u16)h, (GXTexFmt)f, (GXBool)m);
-    g_texCopyState.dstWidth=(u16)w; g_texCopyState.dstHeight=(u16)h;
-    g_texCopyState.dstFormat=f; g_texCopyState.dstMipmap=m;
-}
-PPC_NATIVE_OVERRIDE_VOID(801f15c8, GX__SetTexCopyDst_HLE, (uint32_t w, uint32_t h, uint32_t f, uint32_t m), (w, h, f, m));
-
-extern "C" void GX__SetCopyFilter_HLE(uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa) {
-    GX_HLE_FlushDirectFifo();
-    uint8_t sp[12][2]={}, vfb[7]={};
-    if(spa) std::memcpy(sp, GuestToHostPtr(spa, 24), 24);
-    if(vfa) std::memcpy(vfb, GuestToHostPtr(vfa, 7), 7);
-    GXSetCopyFilter((GXBool)aa, sp, (GXBool)vf, vfb);
-}
-PPC_NATIVE_OVERRIDE_VOID(801f1b2c, GX__SetCopyFilter_HLE, (uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa), (aa, spa, vf, vfa));
-
-extern "C" void GX__SetDispCopyGamma_HLE(uint32_t g) {
-    GX_HLE_FlushDirectFifo();
-    GXSetDispCopyGamma((GXGamma)g);
-}
-PPC_NATIVE_OVERRIDE_VOID(801f1d10, GX__SetDispCopyGamma_HLE, (uint32_t g), (g));
-
-// ============================================================================
-// Copy Execution
-// ============================================================================
+extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
 
 // ============================================================================
 // Early present
@@ -281,7 +231,7 @@ void PresentFrame(bool atDisplayCopy) {
     // Hidden rollback resimulation frames are discarded by VI_HLE_PresentFrame; don't stall on the
     // frame worker or build the ImGui overlay just to throw them away.
     if (!VI_HLE_PresentSuppressed()) {
-        aurora_wait_for_frame_worker();
+        GetGpuBackend().WaitForFrameWorker();
         settings_overlay::Draw();
     }
     // At the copy: seal, pace to the VI retrace boundary (not under deterministic timing, where a match's frame is held
@@ -304,29 +254,82 @@ void GX_HLE_FrameEndFlush() {
     if (!s_copyAwaitsFrameEnd) return;
     s_copyAwaitsFrameEnd = false;
     HZ_PHASE(kHzCopyDispTicks);
+    if (GetGpuBackend().IsDiscardingDraws()) {
+        PresentFrame(/*atDisplayCopy=*/false);
+        return;
+    }
     EnsureAuroraFrameActive();
     GX_HLE_FlushDirectFifo();
-    if (!VI_HLE_PresentSuppressed()) aurora_gx_early_display_copy();  // a re-run's frame is not shown: no copy
-    aurora_gx_keep_efb_once();  // the game's own copies of this picture come after the frame ends here
+    if (!VI_HLE_PresentSuppressed()) GetGpuBackend().EarlyDisplayCopy();  // a re-run's frame is not shown: no copy
+    GetGpuBackend().KeepEfbOnce();  // the game's own copies of this picture come after the frame ends here
     // Flush after queueing the copy so aurora-gx decodes the resolve in parallel with PresentFrame's
     // frame-worker wait and overlay draw.
-    aurora_gx_order_point();
+    GetGpuBackend().OrderPoint();
     PresentFrame(/*atDisplayCopy=*/false);
 }
+
+namespace {
+inline void AppendBpPacket(uint8_t*& dst, uint32_t bpWord) noexcept {
+    dst[0] = 0x61u;
+    dst[1] = static_cast<uint8_t>(bpWord >> 24);
+    dst[2] = static_cast<uint8_t>(bpWord >> 16);
+    dst[3] = static_cast<uint8_t>(bpWord >> 8);
+    dst[4] = static_cast<uint8_t>(bpWord);
+    dst += 5;
+}
+}  // namespace
 
 extern "C" void GX__CopyDisp_HLE(uint32_t da, uint32_t c) {
     HZ_PHASE(kHzCopyDispTicks);
     EnsureAuroraFrameActive();
-    GX_HLE_FlushDirectFifo();
+    GX_HLE_InitCopyCallbacks();
+
     // Its picture was presented at the frame end before it (early present): only the copy's clear.
+    const bool discarding = GetGpuBackend().IsDiscardingDraws();
     const bool presentedEarly = EarlyPresentOn() && !s_copyAwaitsFrameEnd;
-    if (presentedEarly) {
-        aurora_gx_copy_disp_clear_only((GXBool)c);
-    } else {
-        if (VI_HLE_KeepDisplayCopy()) aurora_gx_keep_display_copy_once();  // rollback: show the previous image again
-        GXCopyDisp(GuestToHostPtr(da), (GXBool)c);
+    if (!discarding) {
+        if (presentedEarly) {
+            GetGpuBackend().CopyDispClearOnlyOnce();
+        } else if (VI_HLE_KeepDisplayCopy()) {
+            GetGpuBackend().KeepDisplayCopyOnce();  // rollback: show the previous image again
+        }
     }
-    aurora_gx_order_point();
+
+    // Emit the real hardware BP sequence from translated Revolution SDK's __gx shadow state so
+    // Aurora executes BP 0x52 natively and .dff recordings capture authentic hardware FIFO bytes.
+    uint32_t gd = 0;
+    try { gd = Memory::Read32(kGXDataPtrAddr); } catch (...) {}
+    if (gd != 0) {
+        try {
+            uint8_t pkts[5 * 10];
+            uint8_t* p = pkts;
+            const uint32_t cmode0 = Memory::Read32(gd + 0x220u);
+            const uint32_t zmode = Memory::Read32(gd + 0x228u);
+            if (c != 0) {
+                AppendBpPacket(p, zmode | 0x0000000Fu);
+                AppendBpPacket(p, cmode0 & ~0x00000003u);
+            }
+            AppendBpPacket(p, Memory::Read32(gd + 0x230u));  // BP 0x49: cpDispSrc
+            AppendBpPacket(p, Memory::Read32(gd + 0x234u));  // BP 0x4A: cpDispSize
+            AppendBpPacket(p, Memory::Read32(gd + 0x238u));  // BP 0x4D: cpDispStride
+            AppendBpPacket(p, 0x4B000000u | ((da & 0x1FFFFFFFu) >> 5));
+            const uint32_t bp52 =
+                (Memory::Read32(gd + 0x23Cu) & ~0xFF000800u) | 0x52004000u | (c ? 0x00000800u : 0u);
+            Memory::Write32(gd + 0x23Cu, bp52);
+            AppendBpPacket(p, bp52);
+            if (c != 0) {
+                AppendBpPacket(p, zmode);
+                AppendBpPacket(p, cmode0);
+            }
+            Memory::Write16(gd + 2u, 0);
+            GX_HLE_FIFO_WriteBurst(pkts, static_cast<uint32_t>(p - pkts));
+        } catch (...) {}
+    }
+    if (!discarding) {
+        GX_HLE_FlushDirectFifo();
+        GetGpuBackend().OnFrameBoundary();
+        GetGpuBackend().OrderPoint();
+    }
     ++g_gxFrameCount;
     VI_HLE_SetXfbReady(da);
     if (presentedEarly) {
@@ -339,90 +342,3 @@ extern "C" void GX__CopyDisp_HLE(uint32_t da, uint32_t c) {
 }
 
 PPC_NATIVE_OVERRIDE_VOID(801f1d24, GX__CopyDisp_HLE, (uint32_t da, uint32_t c), (da, c));
-
-
-extern "C" void GX__CopyTex_HLE(uint32_t da, uint32_t c) {
-    HZ_PHASE(kHzCopyTexTicks);
-    EnsureAuroraFrameActive();
-    GX_HLE_FlushDirectFifo();
-    const uint16_t rawSrcLeft = g_texCopyState.srcLeft;
-    const uint16_t rawSrcTop = g_texCopyState.srcTop;
-    const uint16_t rawSrcWidth = g_texCopyState.srcWidth;
-    const uint16_t rawSrcHeight = g_texCopyState.srcHeight;
-
-    // EFB copies stay GPU-only except probe-sized ones (e.g. the 4x4 lens-flare depth probe),
-    // which Aurora reads back asynchronously via efb_ram::schedule and land in guest RAM a frame
-    // later. RISK: copies above the probe threshold, or on the offscreen list, are not
-    // auto-downloaded, so guest reads see stale RAM; call aurora_flush_efb_copies_to_ram if a
-    // copy needs reading back.
-    // NSMBW_LOG_COPY_FRAMES: per frame, the texture copies made (size, format, source, destination),
-    // logged with the time whenever that list changes from the previous frame's.
-    if (static const bool logFrames = std::getenv("NSMBW_LOG_COPY_FRAMES") != nullptr; logFrames) {
-        static uint32_t frame = ~0u;
-        static std::string current, previous;
-        if (frame != static_cast<uint32_t>(g_gxFrameCount)) {
-            if (current != previous) {
-                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                std::fprintf(stderr, "[copyframe] t=%lld frame %u:%s\n", static_cast<long long>(ms), frame,
-                             current.c_str());
-                previous = current;
-            }
-            current.clear();
-            frame = static_cast<uint32_t>(g_gxFrameCount);
-        }
-        char item[96];
-        std::snprintf(item, sizeof(item), " %ux%u/%u@%u,%u>%08X", g_texCopyState.dstWidth, g_texCopyState.dstHeight,
-                      g_texCopyState.dstFormat, rawSrcLeft, rawSrcTop, da);
-        current += item;
-    }
-    // NSMBW_LOG_COPIES: each distinct texture copy (destination size, format, source rectangle) once,
-    // with the guest code that asked for it (profiling).
-    if (static const bool logCopies = std::getenv("NSMBW_LOG_COPIES") != nullptr; logCopies) {
-        static std::vector<uint64_t> seen;
-        const uint64_t key = (uint64_t(g_texCopyState.dstWidth) << 48) | (uint64_t(g_texCopyState.dstHeight) << 32) |
-                             (uint64_t(rawSrcWidth) << 16) | rawSrcHeight;
-        if (std::find(seen.begin(), seen.end(), key) == seen.end() && seen.size() < 64) {
-            seen.push_back(key);
-            uint32_t lr = 0, ra[4] = {};
-            if (const CpuContext* cpu = TryGetCpuContext()) {
-                lr = cpu->lr;
-                uint32_t sp = cpu->gpr[1];
-                for (int d = 0; d < 4 && sp != 0; ++d) {
-                    uint32_t back = 0;
-                    if (!Memory::TryRead32(sp, back) || back == 0) break;
-                    Memory::TryRead32(back + 4, ra[d]);
-                    sp = back;
-                }
-            }
-            std::fprintf(stderr, "[copytex] dst %ux%u fmt %u src %u,%u %ux%u dest %08X lr %08X %08X %08X %08X %08X\n",
-                         g_texCopyState.dstWidth, g_texCopyState.dstHeight, g_texCopyState.dstFormat, rawSrcLeft,
-                         rawSrcTop, rawSrcWidth, rawSrcHeight, da, lr, ra[0], ra[1], ra[2], ra[3]);
-        }
-    }
-    GXCopyTex(GuestToHostPtr(da), (GXBool)c);
-    // The extent the copy writes: a destination bigger than the source is a patch into a larger
-    // texture (aurora sizes its copy the same way), not a claim on that whole texture's memory.
-    const uint32_t copiedWidth = std::max<uint32_t>(rawSrcWidth >> (g_texCopyState.dstMipmap ? 1 : 0), 1);
-    const uint32_t copiedHeight = std::max<uint32_t>(rawSrcHeight >> (g_texCopyState.dstMipmap ? 1 : 0), 1);
-    RememberEfbCopyDestination(
-        da, GXGetTexBufferSize(std::min<uint32_t>(g_texCopyState.dstWidth, copiedWidth),
-                               std::min<uint32_t>(g_texCopyState.dstHeight, copiedHeight),
-                               g_texCopyState.dstFormat, GX_FALSE, 0));
-}
-PPC_NATIVE_OVERRIDE_VOID(801f1e60, GX__CopyTex_HLE, (uint32_t da, uint32_t c), (da, c));
-
-// GXSetDispCopyYScale (SPM 0x8028DC64) / GXGetYScaleFactor (0x8028DA34): SPM calls these directly
-// (NSMBW's EGG inlined them). Translated, they read the SDK's own copy state, which the native copy
-// hooks never fill, and programmed a bogus vertical XFB scale (every column smeared top to bottom).
-extern "C" uint32_t GX__SetDispCopyYScale_HLE(float vscale) {
-    GX_HLE_FlushDirectFifo();
-    return GXSetDispCopyYScale(vscale);
-}
-PPC_NATIVE_OVERRIDE(801F19E8, GX__SetDispCopyYScale_HLE, uint32_t, (float vscale), (vscale));
-
-extern "C" float GX__GetYScaleFactor_HLE(uint32_t efbHeight, uint32_t xfbHeight) {
-    if (efbHeight == 0 || xfbHeight == 0 || xfbHeight > 1024) return 1.0f;
-    return GXGetYScaleFactor(static_cast<u16>(efbHeight), static_cast<u16>(xfbHeight));
-}
-PPC_NATIVE_OVERRIDE(801F17B8, GX__GetYScaleFactor_HLE, float, (uint32_t efbHeight, uint32_t xfbHeight), (efbHeight, xfbHeight));

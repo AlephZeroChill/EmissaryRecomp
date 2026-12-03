@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cstdlib>
+#include "gpu_backend.h"
 #include "gx_internal.h"
 #include "runtime_log.h"
 #include "hz_perf.h"
@@ -89,10 +90,10 @@ extern "C" void GX__DrawDone_HLE() {
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
     static const bool logSites = std::getenv("BRAWL_DRAWDONE_SITES") != nullptr;
     if (!logSites) [[likely]] {
-        GXDrawDone();
+        GetGpuBackend().DrawDone();
     } else {
         const auto start = std::chrono::steady_clock::now();
-        GXDrawDone();
+        GetGpuBackend().DrawDone();
         const CpuContext* cpu = TryGetCpuContext();
         NoteDrawDoneSite(__builtin_return_address(0), cpu ? cpu->lr : 0,
                          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -101,49 +102,3 @@ extern "C" void GX__DrawDone_HLE() {
     GX__FinishInterruptHandler_HLE();
 }
 PPC_NATIVE_OVERRIDE_VOID(801f0a30, GX__DrawDone_HLE, (), ());
-
-// ============================================================================
-// Copy Configuration & Bounding Box
-// ============================================================================
-
-extern "C" void GX__SetDispCopyFrame2Field_HLE(uint32_t f) {
-    GX_HLE_FlushDirectFifo();
-    GXSetDispCopyFrame2Field(f);
-    try {
-        const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
-        if (gd) {
-            Memory::Write32(gd + 0x23Cu, (Memory::Read32(gd + 0x23Cu) & 0xFFFFCFFFu) | ((f & 3u) << 12));
-            Memory::Write32(gd + 0x24Cu, Memory::Read32(gd + 0x24Cu) & 0xFFFFCFFFu);
-        }
-    } catch (...) {}
-}
-PPC_NATIVE_OVERRIDE_VOID(801f16e4, GX__SetDispCopyFrame2Field_HLE, (uint32_t f), (f));
-
-extern "C" void GX__SetCopyClamp_HLE(uint32_t c) {
-    GX_HLE_FlushDirectFifo();
-    GXSetCopyClamp(static_cast<GXFBClamp>(c));
-    try {
-        const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
-        if (gd) {
-            const uint32_t clamp = c & 3u;
-            Memory::Write32(gd + 0x23Cu, (Memory::Read32(gd + 0x23Cu) & 0xFFFFFFFCu) | clamp);
-            Memory::Write32(gd + 0x24Cu, (Memory::Read32(gd + 0x24Cu) & 0xFFFFFFFCu) | clamp);
-        }
-    } catch (...) {}
-}
-PPC_NATIVE_OVERRIDE_VOID(801f1704, GX__SetCopyClamp_HLE, (uint32_t c), (c));
-
-extern "C" void GX__ClearBoundingBox_HLE() {
-    GX_HLE_FlushDirectFifo();
-    GXClearBoundingBox();
-    try {
-        const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
-        if (gd) Memory::Write16(gd + 2, 0);
-    } catch (...) {}
-}
-PPC_NATIVE_OVERRIDE_VOID(801f1fb8, GX__ClearBoundingBox_HLE, (), ());
-
-extern "C" void GX__ResetWriteGatherPipe_HLE() {
-    // WPAR reset - not needed on host
-}
-PPC_NATIVE_OVERRIDE_VOID(801f058c, GX__ResetWriteGatherPipe_HLE, (), ());

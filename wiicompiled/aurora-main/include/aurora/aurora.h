@@ -184,6 +184,22 @@ bool aurora_flush_efb_copies_to_ram();
 bool aurora_flush_efb_copy_to_ram(void* dest);
 // The frame on screen (the last display copy), scaled to width x height RGBA8. False when there is none yet.
 bool aurora_read_display_copy(uint8_t* rgba, uint32_t width, uint32_t height);
+
+// Hardware-FIFO GpuBackend hooks & full register snapshot load/save (for .dff replay/recording).
+typedef void (*AuroraCopyTexCallback)(uint32_t physAddr, uint32_t sizeBytes);
+typedef void (*AuroraCopyDispCallback)(uint32_t physAddr, bool clear);
+void aurora_set_copy_tex_callback(AuroraCopyTexCallback cb);
+void aurora_set_copy_disp_callback(AuroraCopyDispCallback cb);
+void aurora_gx_copy_disp_clear_only_once();
+void aurora_gx_set_discard_draws(bool discard);
+uint16_t aurora_gx_read_pe_token();
+void aurora_gx_read_bounding_box(uint16_t out[4]);
+void aurora_gx_load_hardware_state(const uint32_t bpMem[256], const uint32_t cpMem[256],
+                                   const uint32_t xfMem[4096], const uint32_t xfRegs[88],
+                                   const uint8_t* texMem, uint32_t texMemSize);
+void aurora_gx_save_hardware_state(uint32_t bpMem[256], uint32_t cpMem[256],
+                                   uint32_t xfMem[4096], uint32_t xfRegs[88],
+                                   uint8_t* texMem, uint32_t texMemSize);
 // Button prompt textures for the controller in use: 0 xbox, 1 playstation, 2 nintendo, -1 the game's own.
 void aurora_set_button_icon_style(int style);
 // The icon set in use (-1 = the game's own), and whether a texture from button_icons/<style>/marker<id> was drawn

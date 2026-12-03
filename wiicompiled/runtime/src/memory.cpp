@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "gpu_backend.h"
 #include "hz_perf.h"
 
 #include <algorithm>
@@ -1072,8 +1073,18 @@ static inline bool IsGpuControlMmio(uint32_t addr) noexcept {
 }
 
 static inline uint32_t ReadGpuControlMmio(uint32_t addr) noexcept {
-    if (addr == 0xCC000000u) return 0x000Cu;  // CP_SR: cmd_idle | read_idle
-    return 0u;
+    if (addr < 0xCC000100u) return GetGpuBackend().ReadCp16(addr - 0xCC000000u);
+    return GetGpuBackend().ReadPe16(addr - 0xCC001000u);
+}
+
+static inline void WriteGpuControlMmio16(uint32_t addr, uint16_t val) noexcept {
+    if (addr < 0xCC000100u) GetGpuBackend().WriteCp16(addr - 0xCC000000u, val);
+    else GetGpuBackend().WritePe16(addr - 0xCC001000u, val);
+}
+
+static inline void WriteGpuControlMmio32(uint32_t addr, uint32_t val) noexcept {
+    WriteGpuControlMmio16(addr, static_cast<uint16_t>(val >> 16));
+    WriteGpuControlMmio16(addr + 2u, static_cast<uint16_t>(val & 0xFFFFu));
 }
 } // namespace
 
@@ -1154,7 +1165,11 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
+        if (!IsDeviceMmioAddress(addr)) return;
+        if (IsGpuControlMmio(addr)) {
+            WriteGpuControlMmio16(addr, val);
+            return;
+        }
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1166,7 +1181,11 @@ void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
+        if (!IsDeviceMmioAddress(addr)) return;
+        if (IsGpuControlMmio(addr)) {
+            WriteGpuControlMmio32(addr, val);
+            return;
+        }
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);

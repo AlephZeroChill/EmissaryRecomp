@@ -1072,8 +1072,8 @@ static void handle_bp(u32 value, bool bigEndian) {
     }
     const u32 merged = (g_gxState.bpRegCache[regId] & ~ssMask) | (value & ssMask);
     value = (regId << 24) | (merged & 0x00FFFFFF);
-    const bool isTriggerReg =
-        regId == 0x65 || regId == 0x66 || regId == 0x52 || regId == 0x45 || regId == 0x47 || regId == 0x48;
+    const bool isTriggerReg = regId == 0x65 || regId == 0x66 || regId == 0x52 || regId == 0x55 || regId == 0x56 ||
+                              regId == 0x45 || regId == 0x47 || regId == 0x48;
     if (!isTriggerReg && g_gxState.bpRegCache[regId] == value) return;
     g_gxState.bpRegCache[regId] = value;
   }
@@ -1383,6 +1383,14 @@ static void handle_bp(u32 value, bool bigEndian) {
   case 0x44:
     g_gxState.fieldMask = value & 0x3u;
     break;
+  case 0x45:
+    // PE_DONE (draw done marker)
+    break;
+  case 0x47:
+  case 0x48:
+    // PE_TOKEN_ID / PE_TOKEN_INT_ID
+    g_gxState.peToken = static_cast<u16>(value & 0xFFFFu);
+    break;
 
   // Bounding box clear/update registers (0x55, 0x56)
   case 0x55:
@@ -1422,6 +1430,14 @@ static void handle_bp(u32 value, bool bigEndian) {
         auto& tmemSlot = g_gxState.tmemTluts[tmemOff];
         tmemSlot.data = slice.ptr;
         tmemSlot.numEntries = static_cast<u16>(std::min<u32>(lineCount * 16u, slice.remaining / 2u));
+        if (g_gxState.tmemSnapshot) {
+          const u32 tmemByteOff = tmemOff << 9;
+          const u32 copyBytes = std::min<u32>(static_cast<u32>(tmemSlot.numEntries) * 2u,
+                                              tmemByteOff < (1024u * 1024u) ? (1024u * 1024u) - tmemByteOff : 0u);
+          if (copyBytes != 0) {
+            std::memcpy(g_gxState.tmemSnapshot.get() + tmemByteOff, slice.ptr, copyBytes);
+          }
+        }
         ++tmemSlot.revision;
         if (tmemSlot.revision == 0) tmemSlot.revision = 1;
         ++g_gxState.tlutLoadRevision;
@@ -1719,11 +1735,12 @@ static void handle_bp(u32 value, bool bigEndian) {
   }
   case 0x4D: {
     g_gxState.copyDstStride = static_cast<u16>(bp_get(value, 10, 0));
-    g_gxState.dispCopyDstWidth = static_cast<u16>(((bp_get(value, 10, 0) << 5) + 31u) >> 1);
+    g_gxState.dispCopyDstWidth = static_cast<u16>(bp_get(value, 10, 0) << 4);
     break;
   }
   case 0x4E: {
     const u32 iScale = bp_get(value, 9, 0);
+    g_gxState.dispCopyYScaleRaw = iScale;
     if (iScale != 0) {
       g_gxState.dispCopyYScale = 256.f / static_cast<float>(iScale);
     }
@@ -1763,10 +1780,16 @@ static void handle_bp(u32 value, bool bigEndian) {
   }
   case 0x52: {
     g_gxState.copyClamp = static_cast<GXFBClamp>(bp_get(value, 2, 0));
-    g_gxState.texCopyFmt = static_cast<GXTexFmt>(bp_get(value, 4, 3));
+    g_gxState.texCopyFmt = decode_bp52_tex_copy_fmt(value, g_gxState.pixelFmt);
     g_gxState.dispCopyGamma = static_cast<GXGamma>(bp_get(value, 2, 7));
     g_gxState.texCopyHalfScale = bp_get(value, 1, 9) != 0;
     g_gxState.dispCopyFrame2Field = bp_get(value, 2, 12);
+    const bool copyToXfb = bp_get(value, 1, 14) != 0;
+    if (copyToXfb) {
+      trigger_bp_copy_disp(g_gxState.copyDstPhys, value, g_gxState.dispCopyYScaleRaw);
+    } else {
+      trigger_bp_copy_tex(g_gxState.copyDstPhys, value);
+    }
     break;
   }
   case 0x53: {
@@ -3526,6 +3549,7 @@ bool submit_raw_draw_decoded(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vert
   ++s_drawDiagnosticIndex;
   spm_dump_draw("raw", static_cast<u8>(prim | fmt), fmt, vtxCount, vtxSize, vertices, false);
   if (g_spmBBoxArmed) spm_bbox_accumulate(fmt, vertices, vtxCount, vtxSize, true);  // the flag test it starts with
+  if (g_discardDraws) UNLIKELY return true;
   if (!has_complete_primitive(prim, vtxCount)) return true;
   if (!g_gxState.zFreeze) update_zfreeze_reference(prim, fmt, vertices, vtxCount, vtxSize, true);
 
@@ -3605,6 +3629,10 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
   ++s_drawDiagnosticIndex;
   spm_dump_draw("fifo", cmd, fmt, vtxCount, vtxSize, data + pos, bigEndian);
   if (g_spmBBoxArmed) spm_bbox_accumulate(fmt, data + pos, vtxCount, vtxSize, bigEndian);  // the flag test it starts with
+  if (g_discardDraws) UNLIKELY {
+    pos += totalVtxBytes;
+    return true;
+  }
   if (!has_complete_primitive(prim, vtxCount)) {
     pos += totalVtxBytes;
     return true;
@@ -4423,6 +4451,7 @@ static void execute_compiled_draw_list(std::unique_lock<std::recursive_mutex>& g
     if (run.numStrips == 0) continue;
     t_pendingDraws += run.numStrips;
     s_drawDiagnosticIndex += run.numStrips;
+    if (g_discardDraws) UNLIKELY continue;
     if (run.completeStrips == 0) continue;
     const u8* const runVertices = c.vertices.data() + run.vtxOffset;
     // The run's zfreeze captures: nothing a solve reads (matrices, projection, widening) changes between its draws,
@@ -4783,4 +4812,214 @@ extern "C" void aurora_spm_vtx_state(uint8_t* desc26, uint8_t* fmt8x26x3) {
 extern "C" void aurora_request_draw_dump(const char* name) {
   std::string fileName = name != nullptr ? name : "drawdump.txt";
   aurora::gx::worker::run_ordered([fileName] { aurora::gx::fifo::arm_draw_dump(fileName); });
+}
+
+extern "C" uint16_t aurora_gx_read_pe_token() {
+  aurora::gx::worker::sync();
+  return aurora::gx::g_gxState.peToken;
+}
+
+extern "C" void aurora_gx_read_bounding_box(uint16_t out[4]) {
+  if (!out) return;
+  aurora::gx::worker::sync();
+  for (int i = 0; i < 4; ++i) {
+    out[i] = aurora::gx::g_gxState.boundingBox[i];
+  }
+}
+
+extern "C" void aurora_gx_load_hardware_state(const uint32_t bpMem[256], const uint32_t cpMem[256],
+                                              const uint32_t xfMem[4096], const uint32_t xfRegs[88],
+                                              const uint8_t* texMem, uint32_t texMemSize) {
+  using namespace aurora::gx;
+  using namespace aurora::gx::fifo;
+  worker::sync();
+  reset_stream_carry();
+  reset_cp_register_cache();
+  g_gxState.xfRegCacheValid = {};
+  g_gxState.bpRegCache.fill(0xFFFFFFFFu);
+  g_gxState.bpRegCache[0xFE] = 0x00FFFFFFu;
+
+  // Load 1 MiB hardware TMEM snapshot so pre-loaded TLUTs resolve without a BP 0x65 in the frame.
+  if (texMem != nullptr && texMemSize > 0) {
+    constexpr uint32_t kTmemSize = 1024u * 1024u;
+    if (!g_gxState.tmemSnapshot) {
+      g_gxState.tmemSnapshot = std::shared_ptr<u8[]>(new u8[kTmemSize]());
+    }
+    const uint32_t copyBytes = std::min<uint32_t>(texMemSize, kTmemSize);
+    std::memcpy(g_gxState.tmemSnapshot.get(), texMem, copyBytes);
+    if (copyBytes < kTmemSize) {
+      std::memset(g_gxState.tmemSnapshot.get() + copyBytes, 0, kTmemSize - copyBytes);
+    }
+    ++g_gxState.tlutLoadRevision;
+    if (g_gxState.tlutLoadRevision == 0) g_gxState.tlutLoadRevision = 1;
+    for (u32 slot = 0; slot < g_gxState.tmemTluts.size(); ++slot) {
+      const u32 byteOff = slot << 9;
+      auto& t = g_gxState.tmemTluts[slot];
+      t.data = g_gxState.tmemSnapshot.get() + byteOff;
+      t.numEntries = static_cast<u16>(std::min<u32>(16384u, (kTmemSize - byteOff) / 2u));
+      t.revision = static_cast<u32>(g_gxState.tlutLoadRevision);
+    }
+    g_gxState.texMapDirtyMask = 0xFFu;
+  }
+
+  // Load BP registers (skip trigger registers and BP_MASK 0xFE, matching Dolphin FifoPlayer::ShouldLoadBP).
+  if (bpMem != nullptr) {
+    // Pre-seed PE control (0x43) before 0x42 (cmode1) queries pixel format.
+    g_gxState.bpRegCache[0x43] = bpMem[0x43] & 0x00FFFFFFu;
+    for (u32 reg = 0; reg < 256u; ++reg) {
+      switch (reg) {
+      case 0x45:
+      case 0x47:
+      case 0x48:
+      case 0x52:
+      case 0x55:
+      case 0x56:
+      case 0x57:
+      case 0x63:
+      case 0x65:
+      case 0x66:
+      case 0xFE:
+        continue;
+      default:
+        break;
+      }
+      handle_bp((reg << 24) | (bpMem[reg] & 0x00FFFFFFu), false);
+    }
+  }
+
+  // Load CP registers (matching Dolphin FifoPlayer::LoadRegisters).
+  if (cpMem != nullptr) {
+    handle_cp(0x30, cpMem[0x30], false);
+    handle_cp(0x40, cpMem[0x40], false);
+    handle_cp(0x50, cpMem[0x50], false);
+    handle_cp(0x60, cpMem[0x60], false);
+    for (u32 i = 0; i < 8; ++i) {
+      handle_cp(static_cast<u8>(0x70 + i), cpMem[0x70 + i], false);
+      handle_cp(static_cast<u8>(0x80 + i), cpMem[0x80 + i], false);
+      handle_cp(static_cast<u8>(0x90 + i), cpMem[0x90 + i], false);
+    }
+    for (u32 i = 0; i < 16; ++i) {
+      handle_cp(static_cast<u8>(0xA0 + i), cpMem[0xA0 + i], false);
+      handle_cp(static_cast<u8>(0xB0 + i), cpMem[0xB0 + i], false);
+    }
+  }
+
+  // Load XF memory (PosMtx, TexMtx, NrmMtx, PTTexMtx, Lights).
+  if (xfMem != nullptr) {
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      copy_xf_data(i * 12u, reinterpret_cast<const u8*>(&xfMem[i * 12u]), 12u, false);
+    }
+    for (u32 i = 0; i < MaxTexMtx; ++i) {
+      copy_xf_data(0x78u + i * 12u, reinterpret_cast<const u8*>(&xfMem[0x78u + i * 12u]), 12u, false);
+    }
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      copy_xf_data(0x400u + i * 9u, reinterpret_cast<const u8*>(&xfMem[0x400u + i * 9u]), 9u, false);
+    }
+    for (u32 i = 0; i < MaxPTTexMtx; ++i) {
+      copy_xf_data(0x500u + i * 12u, reinterpret_cast<const u8*>(&xfMem[0x500u + i * 12u]), 12u, false);
+    }
+    for (u32 i = 0; i < GX::MaxLights; ++i) {
+      copy_xf_data(0x600u + i * 16u, reinterpret_cast<const u8*>(&xfMem[0x600u + i * 16u]), 16u, false);
+    }
+  }
+
+  // Load XF registers (0x1000..0x1057).
+  if (xfRegs != nullptr) {
+    for (u32 reg = 0x08u; reg < 88u; ++reg) {
+      u32 pkt[2] = {0x1000u + reg, xfRegs[reg]};
+      u32 pos = 0;
+      handle_xf(reinterpret_cast<const u8*>(pkt), pos, sizeof(pkt), false);
+    }
+  }
+  mark_pipeline_state_dirty();
+  g_gxState.texMapDirtyMask = 0xFFu;
+  g_gxState.preparedLightsDirtyMask = 0xFFu;
+}
+
+extern "C" void aurora_gx_save_hardware_state(uint32_t bpMem[256], uint32_t cpMem[256],
+                                              uint32_t xfMem[4096], uint32_t xfRegs[88],
+                                              uint8_t* texMem, uint32_t texMemSize) {
+  using namespace aurora::gx;
+  using namespace aurora::gx::fifo;
+  worker::sync();
+
+  if (bpMem != nullptr) {
+    for (u32 i = 0; i < 256u; ++i) {
+      bpMem[i] = g_gxState.bpRegCache[i] & 0x00FFFFFFu;
+    }
+  }
+  if (cpMem != nullptr) {
+    for (u32 i = 0; i < 256u; ++i) {
+      cpMem[i] = s_cpRegisterCache[i];
+    }
+  }
+  if (xfMem != nullptr) {
+    std::memset(xfMem, 0, 4096u * sizeof(uint32_t));
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      std::memcpy(&xfMem[i * 12u], &g_gxState.pnMtx[i].pos, 12u * sizeof(float));
+    }
+    for (u32 i = 0; i < MaxTexMtx; ++i) {
+      std::memcpy(&xfMem[0x78u + i * 12u], &g_gxState.texMtxs[i], 12u * sizeof(float));
+    }
+    // Seed GX_IDENTITY (matrix 60 -> 0x00F0) and GX_PTIDENTITY (post-tex matrix 61 -> 0x05F4)
+    // which Revolution SDK GXInit uploads once at boot.
+    static constexpr float kIdentity3x4[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
+    std::memcpy(&xfMem[0x00F0u], kIdentity3x4, sizeof(kIdentity3x4));
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      const f32* flat = reinterpret_cast<const f32*>(&g_gxState.pnMtx[i].nrm);
+      f32 nrm9[9];
+      for (u32 r = 0; r < 3; ++r)
+        for (u32 c = 0; c < 3; ++c) nrm9[r * 3 + c] = flat[r * 4 + c];
+      std::memcpy(&xfMem[0x400u + i * 9u], nrm9, 9u * sizeof(float));
+    }
+    for (u32 i = 0; i < MaxPTTexMtx; ++i) {
+      std::memcpy(&xfMem[0x500u + i * 12u], &g_gxState.ptTexMtxs[i], 12u * sizeof(float));
+    }
+    std::memcpy(&xfMem[0x05F4u], kIdentity3x4, sizeof(kIdentity3x4));
+    for (u32 i = 0; i < GX::MaxLights; ++i) {
+      const auto& l = g_gxState.lights[i];
+      u32* dst = &xfMem[0x600u + i * 16u];
+      auto packC = [](const aurora::Vec4<float>& c) -> u32 {
+        auto cl = [](float v) -> u32 { return static_cast<u32>(std::clamp(std::lround(v * 255.0f), 0l, 255l)); };
+        return (cl(c.x()) << 24) | (cl(c.y()) << 16) | (cl(c.z()) << 8) | cl(c.w());
+      };
+      dst[3] = packC(l.color);
+      auto putF = [](u32& out, float v) { std::memcpy(&out, &v, sizeof(float)); };
+      putF(dst[4], l.cosAtt[0]); putF(dst[5], l.cosAtt[1]); putF(dst[6], l.cosAtt[2]);
+      putF(dst[7], l.distAtt[0]); putF(dst[8], l.distAtt[1]); putF(dst[9], l.distAtt[2]);
+      putF(dst[10], l.pos[0]); putF(dst[11], l.pos[1]); putF(dst[12], l.pos[2]);
+      putF(dst[13], l.dir[0]); putF(dst[14], l.dir[1]); putF(dst[15], l.dir[2]);
+    }
+  }
+  if (xfRegs != nullptr) {
+    for (u32 i = 0; i < 88u; ++i) {
+      xfRegs[i] = g_gxState.xfRegCache[i];
+    }
+    for (u32 i = 0; i < 6u; ++i) {
+      std::memcpy(&xfRegs[0x1Au + i], &g_gxState.xfViewport[i], sizeof(float));
+      std::memcpy(&xfRegs[0x20u + i], &g_gxState.xfProjection[i], sizeof(float));
+    }
+    xfRegs[0x26u] = static_cast<u32>(g_gxState.projType);
+  }
+  if (texMem != nullptr && texMemSize > 0) {
+    constexpr uint32_t kTmemSize = 1024u * 1024u;
+    const uint32_t copyBytes = std::min<uint32_t>(texMemSize, kTmemSize);
+    if (g_gxState.tmemSnapshot) {
+      std::memcpy(texMem, g_gxState.tmemSnapshot.get(), copyBytes);
+    } else {
+      std::memset(texMem, 0, copyBytes);
+      for (u32 slot = 0; slot < g_gxState.tmemTluts.size(); ++slot) {
+        const auto& t = g_gxState.tmemTluts[slot];
+        const u32 byteOff = slot << 9;
+        if (t.data != nullptr && t.numEntries != 0 && byteOff < copyBytes) {
+          const u32 n = std::min<u32>(static_cast<u32>(t.numEntries) * 2u, copyBytes - byteOff);
+          std::memcpy(texMem + byteOff, t.data, n);
+        }
+      }
+    }
+  }
 }

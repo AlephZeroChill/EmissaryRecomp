@@ -9,6 +9,7 @@
 #include "timebase_contract.h"
 #include "det_clock.h"
 #include "hle_stubs.h"
+#include "gpu_backend.h"
 #include "runtime_config.h"
 #include "dvd_root.h"
 #include "memory.h"
@@ -1023,6 +1024,18 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace, bool atDisplayCo
     // boundaries, frame-latent EFB readbacks and the VI/XFB state keep their schedule, but it is not shown, counted,
     // paced or captured.
     if (VI_HLE_PresentSuppressed()) {
+        if (GetGpuBackend().IsDiscardingDraws()) {
+            // Hidden rollback resimulation frame with GX draw/EFB discard active: no GPU work was
+            // queued, so keep the current Aurora frame open (no frame-worker stall, Vulkan submit,
+            // staging unmap/remap, or SDL event pump) and only clear guest VI XFB state.
+            if (presentedXfb) {
+                std::lock_guard<GuestThreadGuard> lock(g_viGuard);
+                g_vi.hasValidXfb = false;
+                g_vi.readyXfb = 0;
+            }
+            s_presentSequenceActive.store(false, std::memory_order_release);
+            return;
+        }
         aurora_end_frame_unpresented();
         FinishEndedFrame(presentedXfb);
         s_presentSequenceActive.store(false, std::memory_order_release);

@@ -1,3 +1,4 @@
+#include "gpu_backend.h"
 #include "gx_internal.h"
 #include "isa/big_endian.h"
 
@@ -52,7 +53,7 @@ inline void AppendDirectFifoBytes(const void* src, uint32_t len) {
     if (len >= kDirectFifoCap) {
         EnsureAuroraFrameActive();
         GXMarkFrameWork();
-        aurora_submit_guest_fifo(static_cast<const uint8_t*>(src), len);
+        GetGpuBackend().SubmitFifoBytes(static_cast<const uint8_t*>(src), len);
         return;
     }
     std::memcpy(t_directFifoBuf, src, len);
@@ -65,7 +66,7 @@ extern "C" void GX_HLE_FlushDirectFifo() {
     if (t_directFifoLen == 0) return;
     EnsureAuroraFrameActive();
     GXMarkFrameWork();
-    aurora_submit_guest_fifo(t_directFifoBuf, t_directFifoLen);
+    GetGpuBackend().SubmitFifoBytes(t_directFifoBuf, t_directFifoLen);
     t_directFifoLen = 0;
 }
 

@@ -4219,7 +4219,9 @@ TEST_F(GXFifoTest, DispCopyGamma_UpdatesCopyTriggerShadowBits) {
 }
 
 TEST_F(GXFifoTest, CopyTrigger_DecodesClampGammaFormatHalfScaleAndFrameMode) {
-  const u32 value = (static_cast<u32>(GX_CLAMP_TOP) << 0) | (static_cast<u32>(GX_TF_RGBA8) << 3) |
+  // Hardware UPE_Copy stores target_pixel_format rotated left by 1 bit: RGBA8 (0x6) -> 0xC.
+  const u32 hwRgba8 = ((static_cast<u32>(GX_TF_RGBA8) & 7u) << 1) | ((static_cast<u32>(GX_TF_RGBA8) >> 3) & 1u);
+  const u32 value = (static_cast<u32>(GX_CLAMP_TOP) << 0) | (hwRgba8 << 3) |
                     (static_cast<u32>(GX_GM_1_7) << 7) | (1u << 9) | (2u << 12);
   auto bytes = bp_cmd(0x52, value);
 

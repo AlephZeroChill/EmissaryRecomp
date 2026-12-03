@@ -497,3 +497,14 @@ extern "C" void aurora_submit_guest_fifo(const uint8_t* data, uint32_t size) {
 extern "C" void aurora_flush_guest_fifo() {
   aurora::gx::worker::flush_point();
 }
+
+namespace aurora::gx {
+bool g_discardDraws = false;
+}
+
+extern "C" void aurora_gx_set_discard_draws(bool discard) {
+  if (aurora::gx::fifo::get_buffer_size() != 0) {
+    aurora::gx::fifo::drain();
+  }
+  aurora::gx::worker::run_ordered([discard] { aurora::gx::g_discardDraws = discard; });
+}

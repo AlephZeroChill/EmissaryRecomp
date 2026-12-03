@@ -1,9 +1,8 @@
 #include "gx_guest_write.h"
 
+#include "gpu_backend.h"
 #include "memory.h"
 #include "runtime_log.h"
-
-#include <aurora/gfx.h>
 
 #include <array>
 #include <cstdio>
@@ -101,10 +100,12 @@ void InstallAuroraHooks() {
                 "disabled\n");
         return;
     }
-    aurora_set_guest_write_hooks(&GuestWriteGenerationHook, &GuestWriteNotifyHook);
-    aurora_set_guest_fine_write_hook(&GuestFineWriteGenerationHook);
-    aurora_set_guest_ram_banks(g_aliases[0].hostBase, static_cast<uint32_t>(g_aliases[0].size),
-                               g_aliases[1].hostBase, static_cast<uint32_t>(g_aliases[1].size));
+    GetGpuBackend().SetGuestWriteHooks(&GuestWriteGenerationHook, &GuestFineWriteGenerationHook,
+                                       &GuestWriteNotifyHook);
+    GetGpuBackend().SetGuestRam(const_cast<uint8_t*>(static_cast<const uint8_t*>(g_aliases[0].hostBase)),
+                                static_cast<uint32_t>(g_aliases[0].size),
+                                const_cast<uint8_t*>(static_cast<const uint8_t*>(g_aliases[1].hostBase)),
+                                static_cast<uint32_t>(g_aliases[1].size));
 }
 
 } // namespace GxGuestWrite
@@ -127,7 +128,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
     if (texTouched || GxGuestWrite::AnyTracked(addr, size)) {
         GxGuestWrite::NotifyWrite(addr, size);
         if (texTouched) {
-            aurora_notify_tex_ram_write();
+            GetGpuBackend().NotifyTexRamWrite();
         }
     } else {
         BrawlDirtyMemory::Mark(addr, size);

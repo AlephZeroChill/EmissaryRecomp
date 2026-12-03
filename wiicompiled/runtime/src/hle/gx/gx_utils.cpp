@@ -11,8 +11,6 @@ extern "C" {
 int g_gxFrameCount = 0;
 }
 
-TexCopyState g_texCopyState;
-
 uint32_t SpmPresentedFrames();
 namespace {
 std::string g_drawDumpScene;
@@ -38,15 +36,6 @@ void NoteDrawDumpScene(const std::string& scene) {
                                std::memory_order_relaxed);
         RT_LOGF(RT_TAG_GX, "[drawdump] %s entered: dumping frame %d\n", scene.c_str(), SpmDumpTarget());
     }
-}
-
-GXColor DecodeGxColor(uint32_t colorWord) {
-    GXColor color{};
-    color.r = static_cast<uint8_t>((colorWord >> 24) & 0xFF);
-    color.g = static_cast<uint8_t>((colorWord >> 16) & 0xFF);
-    color.b = static_cast<uint8_t>((colorWord >> 8) & 0xFF);
-    color.a = static_cast<uint8_t>(colorWord & 0xFF);
-    return color;
 }
 
 void* GuestToHostPtr(uint32_t addr, size_t len) {

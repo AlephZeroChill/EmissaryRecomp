@@ -12,12 +12,14 @@
 #include "brawl_online_ipc.h"
 #include "brawl_online_core.h"
 #include "memory.h"
+#include "gpu_backend.h"
 #include "gx_guest_write.h"
 #include "ppc_runtime.h"
 #include "save_states.h"
 #include "gekkonet.h"
 #include "hle_stubs.h"
 #include "g3d_native.h"
+extern "C" void GX_HLE_FlushDirectFifo();
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -835,6 +837,14 @@ bool LightLast() {
     static const bool on=Env("BRAWL_RESIM_LIGHT_LAST",0)!=0 && Env("BRAWL_RESIM_SKIP",1)!=0;
     return on;
 }
+// BRAWL_RESIM_GX_DISCARD=1 (default 0; needs BRAWL_RESIM_SKIP): during light/hidden rollback
+// resimulation advances, keep all BP/CP/XF/TMEM register writes live on the GPU backend while
+// discarding FIFO draw opcodes and EFB copies/clears. Opt-in for GPU-bound targets (e.g. mobile)
+// or games without CPU-side g3d draw suppression.
+bool GxDiscardOn() {
+    static const bool on=Env("BRAWL_RESIM_GX_DISCARD",0)!=0 && Env("BRAWL_RESIM_SKIP",1)!=0;
+    return on;
+}
 bool hiddenAdvance=false;  // the current advance is a hidden replay (RunLoop)
 bool inAdvance=false;      // RunLoop is running an advance's gameProc
 
@@ -998,6 +1008,16 @@ void RunLoop(CpuContext* ctx,GuestFunction gameProc) {
     unsigned advanceCount=0,advanceIndex=0;
     bool lightLastBefore=false;  // the previous advance was a light last replay (BRAWL_RESIM_LIGHT_LAST)
     for(int i=0;i<count;++i)if(events[i]->type==GekkoAdvanceEvent)++advanceCount;
+    struct GxDiscardScope {
+        bool active = false;
+        void set(bool on) {
+            if (on == active) return;
+            GX_HLE_FlushDirectFifo();
+            GetGpuBackend().SetDiscardDraws(on);
+            active = on;
+        }
+        ~GxDiscardScope() { set(false); }
+    } gxDiscard;
     for(int i=0;i<count;++i) {
         auto& e=*events[i];
         if(e.type==GekkoLoadEvent) {Phase(kPhaseLoad);Load(e.data.load.frame,ctx);resaveDiff.stateKind=3;}
@@ -1038,6 +1058,7 @@ void RunLoop(CpuContext* ctx,GuestFunction gameProc) {
             VI_HLE_SetKeepDisplayCopy(!session.resimulating && lightLastBefore);
             Phase(kPhaseAdvance|uint64_t(advanceIndex&0xff)<<8|uint64_t(advanceCount&0xff)<<16);
             inAdvance=true;AttribReset();
+            gxDiscard.set(light && GxDiscardOn());
             g3dn::SetDrawSuppressed(light);
             {
                 ResimHide hide(hiddenAdvance && HideLevel()==1);

@@ -362,9 +362,12 @@ struct GXState {
   bool anySpmMarkerBound = false;
   std::array<GXTlutObj_, MaxTluts> loadedTluts;
   std::array<TmemTlutSlot, 1024> tmemTluts;
+  std::shared_ptr<u8[]> tmemSnapshot;  // 1 MiB hardware TMEM backing for .dff Load/SaveHardwareState
   u64 tlutLoadRevision = 1;
   u32 copyDstPhys = 0;
   u32 copyDstStride = 0;
+  u32 dispCopyYScaleRaw = 256;
+  u16 peToken = 0;
   AuroraViewportPolicy viewportPolicy = AURORA_VIEWPORT_FIT;
   gfx::Viewport logicalViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::Viewport renderViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
@@ -468,6 +471,7 @@ struct GXState {
   // Covers XF 0x00-0x5F: the scalar bank, viewport/projection, and the TexGen and post-transform registers that every material's display list re-emits.
   std::array<u32, 0x60> xfRegCache{};
   std::array<u64, 2> xfRegCacheValid{};
+  std::array<u32, 0x100> cpRegCache{};
 
   [[nodiscard]] bool xfRegMatches(u32 reg, u32 val) const {
     return (xfRegCacheValid[reg >> 6] >> (reg & 63) & 1) != 0 && xfRegCache[reg] == val;
@@ -488,6 +492,9 @@ struct GXState {
   }
 };
 extern GXState g_gxState;
+// Rollback resimulation discard mode (GX thread): keep all BP/CP/XF/TMEM register state live,
+// but skip GPU draw submission and EFB copies/clears. Toggled in FIFO order via aurora_gx_set_discard_draws.
+extern bool g_discardDraws;
 // Brings g_gxState.zFreezePlane up to date with the draws captured since the last call (command_processor.cpp).
 void resolve_zfreeze_plane() noexcept;
 struct ShaderInfo;
@@ -524,6 +531,9 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept;
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept;
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
 void resolve_sampled_textures(const ShaderInfo& info) noexcept;
+GXTexFmt decode_bp52_tex_copy_fmt(u32 bp52, GXPixelFmt pixelFmt) noexcept;
+void trigger_bp_copy_disp(u32 physAddr, u32 bp52, u32 yScaleRaw);
+void trigger_bp_copy_tex(u32 physAddr, u32 bp52);
 
 inline float clear_depth_value() {
   // g_gxState.clearDepth is in GX's own distance terms (0 = near, larger = farther), independent of

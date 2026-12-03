@@ -1,10 +1,8 @@
 // gx_init.cpp - GX Initialization, FIFO Management, and Display List Recording
 #include "brawl_dirty_memory.h"
+#include "gpu_backend.h"
 #include "gx_internal.h"
 #include "runtime_log.h"
-
-extern "C" GXFifoObj* GXInit(void* base, u32 size);
-extern "C" void aurora_gx_flush_point(); // aurora.cpp
 
 // ============================================================================
 // FIFO Management (translated GXInit at 0x801ed908 calls into these)
@@ -14,34 +12,33 @@ extern "C" void GX__InitFifoBase_8016c7c8(uint32_t fa, uint32_t ba, uint32_t s) 
     constexpr uint32_t kMainFifoObjAddr = 0x804DE6E0u;
     if (fa == kMainFifoObjAddr) {
         GX_HLE_FlushDirectFifo();
-        ::GXInit(GuestToHostPtr(ba, s), s);
+        GetGpuBackend().InitFifo(GuestToHostPtr(ba, s), s);
+        GX_HLE_InitCopyCallbacks();
         BeginDisplayListRecording(0, 0);
         RT_LOGF(RT_TAG_GX, "GX direct-FIFO initialized via translated GXInit (FIFO=0x%08X base=0x%08X size=0x%08X)\n",
                 fa, ba, s);
     }
-    BrawlDirtyMemory::Mark(fa, sizeof(GXFifoObj));
-    GXInitFifoBase((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj)), GuestToHostPtr(ba, s), s);
+    BrawlDirtyMemory::Mark(fa, kGxFifoObjSize);
+    GetGpuBackend().InitFifoBase(GuestToHostPtr(fa, kGxFifoObjSize), GuestToHostPtr(ba, s), s);
 }
 PPC_NATIVE_OVERRIDE_VOID(801ee880, GX__InitFifoBase_8016c7c8, (uint32_t fa, uint32_t ba, uint32_t s), (fa, ba, s));
 
-extern "C" void GX__SetCPUFifo_HLE(uint32_t fa) { GXSetCPUFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
+extern "C" void GX__SetCPUFifo_HLE(uint32_t fa) { GetGpuBackend().SetCpuFifo(GuestToHostPtr(fa, kGxFifoObjSize)); }
 PPC_NATIVE_OVERRIDE_VOID(801eea04, GX__SetCPUFifo_HLE, (uint32_t fa), (fa));
 
-extern "C" void GX__SetGPFifo_HLE(uint32_t fa) { GXSetGPFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
+extern "C" void GX__SetGPFifo_HLE(uint32_t fa) { GetGpuBackend().SetGpFifo(GuestToHostPtr(fa, kGxFifoObjSize)); }
 PPC_NATIVE_OVERRIDE_VOID(801eebe4, GX__SetGPFifo_HLE, (uint32_t fa), (fa));
 
 extern "C" void __GX__SaveFifo_HLE(uint32_t fa) {
-    BrawlDirtyMemory::Mark(fa, sizeof(GXFifoObj));
-    GXSaveCPUFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj)));
+    BrawlDirtyMemory::Mark(fa, kGxFifoObjSize);
+    GetGpuBackend().SaveCpuFifo(GuestToHostPtr(fa, kGxFifoObjSize));
 }
 PPC_NATIVE_OVERRIDE_VOID(801eee74, __GX__SaveFifo_HLE, (uint32_t fa), (fa));
 
 extern "C" void GX__GetCPUFifo_HLE(uint32_t fa) {
-    auto* d = (GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj));
-    auto* s = GXGetCPUFifo();
-    if (d && s) {
-        BrawlDirtyMemory::Mark(fa, sizeof(GXFifoObj));
-        std::memcpy(d, s, sizeof(GXFifoObj));
+    if (void* dst = GuestToHostPtr(fa, kGxFifoObjSize)) {
+        BrawlDirtyMemory::Mark(fa, kGxFifoObjSize);
+        GetGpuBackend().CopyCpuFifoTo(dst, kGxFifoObjSize);
     }
 }
 PPC_NATIVE_OVERRIDE_VOID(801eef7c, GX__GetCPUFifo_HLE, (uint32_t fa), (fa));
@@ -110,7 +107,7 @@ extern "C" void GX__BeginDisplayList_HLE(uint32_t la, uint32_t s) {
     // Drain and sync prior guest FIFO work so no in-flight CP_CMD_CALL_DL on aurora-gx
     // can race with overwriting a reused display list buffer.
     GX_HLE_FlushDirectFifo();
-    aurora_gx_sync();
+    GetGpuBackend().Sync();
     try {
         uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (!gd) return;
@@ -132,7 +129,7 @@ extern "C" void GX__BeginDisplayList_HLE(uint32_t la, uint32_t s) {
         Memory::Write32(0x804DF044, la);
         Memory::Write32(0x804DF048, la);
         Memory::Write8(gd + 0x5F8u, 1u);
-        GXFlush();
+        GetGpuBackend().FlushFifo();
         BeginDisplayListRecording(la, s);
         GX__GetCPUFifo_HLE(0x804DF6B0);
         GX__SetCPUFifo_HLE(0x804DF030);
@@ -146,7 +143,7 @@ extern "C" uint32_t GX__EndDisplayList_HLE() {
         while (g_dlRecordState.active && (g_dlRecordState.count & 31u) != 0) {
             WriteDisplayListData(0, 1);
         }
-        GXFlush();
+        GetGpuBackend().FlushFifo();
         GX__GetCPUFifo_HLE(0x804DF030);
         GX__SetCPUFifo_HLE(0x804DF6B0);
 
@@ -184,8 +181,10 @@ extern "C" void GX__Flush_HLE() {
         return;
     }
     GX_HLE_FlushDirectFifo();
-    GXFlush();
-    aurora_gx_flush_point();
+    if (!GetGpuBackend().IsDiscardingDraws()) {
+        GetGpuBackend().FlushFifo();
+        GetGpuBackend().FlushPoint();
+    }
     GX_HLE_FrameEndFlush(); // presents early when GXSetDrawSync(0xFFE0) armed it
 }
 PPC_NATIVE_OVERRIDE_VOID(801f0530, GX__Flush_HLE, (), ());
