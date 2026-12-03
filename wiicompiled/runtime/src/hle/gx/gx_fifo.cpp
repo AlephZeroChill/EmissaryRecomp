@@ -70,6 +70,10 @@ extern "C" void GX_HLE_FlushDirectFifo() {
 }
 
 extern "C" void GX_HLE_FIFO_Write8(uint8_t val) {
+    if (!g3dn::g_recOn && !IsDisplayListActive() && t_directFifoLen < kDirectFifoCap) [[likely]] {
+        t_directFifoBuf[t_directFifoLen++] = val;
+        return;
+    }
     if (g3dn::g_recOn) [[unlikely]] {
         g3dn::HleRec rec(g3dn::kRecFifo, &val, 1);
         if (rec.skip) return;
@@ -78,14 +82,17 @@ extern "C" void GX_HLE_FIFO_Write8(uint8_t val) {
         WriteDisplayListData(val, 1);
         return;
     }
-    if (t_directFifoLen == kDirectFifoCap) [[unlikely]] {
-        GX_HLE_FlushDirectFifo();
-    }
+    GX_HLE_FlushDirectFifo();
     t_directFifoBuf[t_directFifoLen++] = val;
 }
 
 extern "C" void GX_HLE_FIFO_Write16(uint16_t val) {
     const uint16_t be = __builtin_bswap16(val);
+    if (!g3dn::g_recOn && !IsDisplayListActive() && t_directFifoLen <= kDirectFifoCap - 2u) [[likely]] {
+        std::memcpy(t_directFifoBuf + t_directFifoLen, &be, 2u);
+        t_directFifoLen += 2u;
+        return;
+    }
     if (g3dn::g_recOn) [[unlikely]] {
         g3dn::HleRec rec(g3dn::kRecFifo, reinterpret_cast<const uint8_t*>(&be), 2);
         if (rec.skip) return;
@@ -99,6 +106,11 @@ extern "C" void GX_HLE_FIFO_Write16(uint16_t val) {
 
 extern "C" void GX_HLE_FIFO_Write32(uint32_t val) {
     const uint32_t be = __builtin_bswap32(val);
+    if (!g3dn::g_recOn && !IsDisplayListActive() && t_directFifoLen <= kDirectFifoCap - 4u) [[likely]] {
+        std::memcpy(t_directFifoBuf + t_directFifoLen, &be, 4u);
+        t_directFifoLen += 4u;
+        return;
+    }
     if (g3dn::g_recOn) [[unlikely]] {
         g3dn::HleRec rec(g3dn::kRecFifo, reinterpret_cast<const uint8_t*>(&be), 4);
         if (rec.skip) return;

@@ -87,12 +87,17 @@ extern "C" void GX__DrawDone_HLE() {
     HZ_PHASE(kHzDrawDoneTicks);
     GX_HLE_FlushDirectFifo();
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
-    const auto start = std::chrono::steady_clock::now();
-    GXDrawDone();
-    const CpuContext* cpu = TryGetCpuContext();
-    NoteDrawDoneSite(__builtin_return_address(0), cpu ? cpu->lr : 0,
-                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now() - start).count()));
+    static const bool logSites = std::getenv("BRAWL_DRAWDONE_SITES") != nullptr;
+    if (!logSites) [[likely]] {
+        GXDrawDone();
+    } else {
+        const auto start = std::chrono::steady_clock::now();
+        GXDrawDone();
+        const CpuContext* cpu = TryGetCpuContext();
+        NoteDrawDoneSite(__builtin_return_address(0), cpu ? cpu->lr : 0,
+                         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start).count()));
+    }
     GX__FinishInterruptHandler_HLE();
 }
 PPC_NATIVE_OVERRIDE_VOID(801f0a30, GX__DrawDone_HLE, (), ());

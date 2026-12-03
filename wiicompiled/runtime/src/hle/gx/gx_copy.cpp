@@ -278,8 +278,12 @@ bool s_frameEndTokenSeen = false;   // the frame end's token went down the FIFO;
 // DONE phase first (not the cheaper SEALED phase GXDrawDone waits for): ImGui's draw lists, owned by Aurora's render
 // worker, replay during encode; aurora_end_frame would join there anyway.
 void PresentFrame(bool atDisplayCopy) {
-    aurora_wait_for_frame_worker();
-    settings_overlay::Draw();
+    // Hidden rollback resimulation frames are discarded by VI_HLE_PresentFrame; don't stall on the
+    // frame worker or build the ImGui overlay just to throw them away.
+    if (!VI_HLE_PresentSuppressed()) {
+        aurora_wait_for_frame_worker();
+        settings_overlay::Draw();
+    }
     // At the copy: seal, pace to the VI retrace boundary (not under deterministic timing, where a match's frame is held
     // to its due time by Aurora instead) and pre-warm the next frame.
     VI_HLE_PresentFrame(/*presentedXfb=*/true, /*paceToRetrace=*/atDisplayCopy, atDisplayCopy);
@@ -302,9 +306,11 @@ void GX_HLE_FrameEndFlush() {
     HZ_PHASE(kHzCopyDispTicks);
     EnsureAuroraFrameActive();
     GX_HLE_FlushDirectFifo();
-    aurora_gx_order_point();  // the copy sees every draw before it (see GX__CopyDisp_HLE)
     if (!VI_HLE_PresentSuppressed()) aurora_gx_early_display_copy();  // a re-run's frame is not shown: no copy
     aurora_gx_keep_efb_once();  // the game's own copies of this picture come after the frame ends here
+    // Flush after queueing the copy so aurora-gx decodes the resolve in parallel with PresentFrame's
+    // frame-worker wait and overlay draw.
+    aurora_gx_order_point();
     PresentFrame(/*atDisplayCopy=*/false);
 }
 
@@ -314,16 +320,13 @@ extern "C" void GX__CopyDisp_HLE(uint32_t da, uint32_t c) {
     GX_HLE_FlushDirectFifo();
     // Its picture was presented at the frame end before it (early present): only the copy's clear.
     const bool presentedEarly = EarlyPresentOn() && !s_copyAwaitsFrameEnd;
-    // GX copies are FIFO-ordered on hardware. Drain submitted draws before
-    // resolving the EFB so high-level copies see the same contents. An ordering point, not GXDrawDone: with Aurora's
-    // GX thread on the copy is queued behind those draws, so waiting for them here would only stall this thread.
-    aurora_gx_order_point();
     if (presentedEarly) {
         aurora_gx_copy_disp_clear_only((GXBool)c);
     } else {
         if (VI_HLE_KeepDisplayCopy()) aurora_gx_keep_display_copy_once();  // rollback: show the previous image again
         GXCopyDisp(GuestToHostPtr(da), (GXBool)c);
     }
+    aurora_gx_order_point();
     ++g_gxFrameCount;
     VI_HLE_SetXfbReady(da);
     if (presentedEarly) {
@@ -342,17 +345,11 @@ extern "C" void GX__CopyTex_HLE(uint32_t da, uint32_t c) {
     HZ_PHASE(kHzCopyTexTicks);
     EnsureAuroraFrameActive();
     GX_HLE_FlushDirectFifo();
-    // Match GX FIFO ordering: texture copies observe all prior draws (an ordering point; see GX__CopyDisp_HLE). A copy
-    // the CPU reads back waits where it is read (aurora_flush_efb_copy_to_ram syncs).
-    aurora_gx_order_point();
     const uint16_t rawSrcLeft = g_texCopyState.srcLeft;
     const uint16_t rawSrcTop = g_texCopyState.srcTop;
     const uint16_t rawSrcWidth = g_texCopyState.srcWidth;
     const uint16_t rawSrcHeight = g_texCopyState.srcHeight;
 
-    // Keep the source in guest EFB coordinates. Aurora maps it to the scaled
-    // EFB exactly once, matching Dolphin's ConvertEFBRectangle path.
-    GXSetTexCopySrc(rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight);
     // EFB copies stay GPU-only except probe-sized ones (e.g. the 4x4 lens-flare depth probe),
     // which Aurora reads back asynchronously via efb_ram::schedule and land in guest RAM a frame
     // later. RISK: copies above the probe threshold, or on the offscreen list, are not
@@ -412,7 +409,6 @@ extern "C" void GX__CopyTex_HLE(uint32_t da, uint32_t c) {
         da, GXGetTexBufferSize(std::min<uint32_t>(g_texCopyState.dstWidth, copiedWidth),
                                std::min<uint32_t>(g_texCopyState.dstHeight, copiedHeight),
                                g_texCopyState.dstFormat, GX_FALSE, 0));
-    GXSetTexCopySrc(rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight);
 }
 PPC_NATIVE_OVERRIDE_VOID(801f1e60, GX__CopyTex_HLE, (uint32_t da, uint32_t c), (da, c));
 

@@ -140,6 +140,18 @@ const bool g_leanFallbackFast = [] {
 template <typename T>
 void MemoryInline::WriteResolvedFallback(uint32_t addr, T value) {
     HZ_PERF_ADD(kHzFallbackWrites, 1);
+    // Direct GX FIFO stores (0xCC008000) always miss the lean RAM policy; short-circuit straight to
+    // GX_HLE_FIFO_Write* instead of bouncing through Memory::Write*, the page-table miss, and Write*Slow.
+    if (IsGpuFifoAddress(addr)) {
+        if constexpr (sizeof(T) == 1) GX_HLE_FIFO_Write8(value);
+        else if constexpr (sizeof(T) == 2) GX_HLE_FIFO_Write16(value);
+        else if constexpr (sizeof(T) == 4) GX_HLE_FIFO_Write32(value);
+        else {
+            GX_HLE_FIFO_Write32(static_cast<uint32_t>(value >> 32));
+            Write32Slow(addr + 4, static_cast<uint32_t>(value));
+        }
+        return;
+    }
 #if MKW_LEAN_MEMORY
     // The lean policy flags a 4 KiB page that holds guarded code and, unless the code page is head-open, the page before
     // it (RefreshLeanStorePolicy), so a store to the page before code, and a store from a runtime native or the
@@ -180,8 +192,23 @@ template void MemoryInline::WriteResolvedFallback<uint8_t>(uint32_t, uint8_t);
 template void MemoryInline::WriteResolvedFallback<uint16_t>(uint32_t, uint16_t);
 template void MemoryInline::WriteResolvedFallback<uint32_t>(uint32_t, uint32_t);
 template void MemoryInline::WriteResolvedFallback<uint64_t>(uint32_t, uint64_t);
-void MemoryInline::WriteResolvedFallbackFloat32(uint32_t addr, double val) { Memory::WriteFloat32(addr, val); }
-void MemoryInline::WriteResolvedFallbackFloat64(uint32_t addr, double val) { Memory::WriteFloat64(addr, val); }
+void MemoryInline::WriteResolvedFallbackFloat32(uint32_t addr, double val) {
+    if (IsGpuFifoAddress(addr)) {
+        GX_HLE_FIFO_Write32(ConvertPpcDoubleToSingleBits(val));
+        return;
+    }
+    Memory::WriteFloat32(addr, val);
+}
+void MemoryInline::WriteResolvedFallbackFloat64(uint32_t addr, double val) {
+    if (IsGpuFifoAddress(addr)) {
+        uint64_t bits;
+        std::memcpy(&bits, &val, sizeof(bits));
+        GX_HLE_FIFO_Write32(static_cast<uint32_t>(bits >> 32));
+        Write32Slow(addr + 4, static_cast<uint32_t>(bits));
+        return;
+    }
+    Memory::WriteFloat64(addr, val);
+}
 namespace {
 struct Region {
     Memory::RegionConfig config;
@@ -1165,7 +1192,7 @@ void MemoryInline::WriteFloat32Slow(uint32_t addr, double val) {
     // truncated integer.
     const uint32_t bits = ConvertPpcDoubleToSingleBits(val);
     if (IsGpuFifoAddress(addr)) {
-        GX_HLE_FIFO_WriteFloat(PpcSingleBitsToFloat(bits));
+        GX_HLE_FIFO_Write32(bits);
         return;
     }
     if (IsMmioAddress(addr)) {
