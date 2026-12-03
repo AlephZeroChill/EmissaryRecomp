@@ -179,6 +179,10 @@ public:
     size_t DrainExecutedPcs(std::vector<uint32_t>& out) noexcept override;
     void WaitForPrecompile() noexcept override;
     CompileStats GetCompileStats() const noexcept override;
+    bool DescribeHostCode(uintptr_t hostPc, CodeLocation& out) const noexcept override;
+    bool DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) const noexcept override;
+    size_t WalkGuestFrames(const State& state, uintptr_t hostSp, GuestFrame* out,
+                           size_t maxFrames) const noexcept override;
 
     // C entry points (jit_abi.h): the C++ boundaries of compiled code.
     uint32_t LookupFromCode(Entry& e, State& s, uint32_t pc) noexcept;  // PoyoRtLookup
@@ -506,6 +510,34 @@ private:
 
     std::atomic<uint32_t> stopEpoch_{0};
     std::atomic<uint32_t> active_{0};  // Run / Call activations on all threads (nested ones included)
+
+    // Lock-free, crash-safe host-PC -> stub/region symbol slabs (populated under mutex_, read without locks).
+    struct CodeSpanEntry {
+        uint32_t offset = 0;
+        uint32_t size = 0;
+        uint32_t entryPc = 0;
+        CodeKind kind = CodeKind::None;
+        const char* name = nullptr;
+    };
+    static constexpr uint32_t kMaxCodeSpans = 65536;
+    uintptr_t codeBaseAddr_ = 0;
+    uint64_t codeCapacityBytes_ = 0;
+    uintptr_t memBaseAddr_ = 0;
+    CodeSpanEntry stubSpans_[32]{};
+    uint32_t stubSpanCount_ = 0;
+    std::unique_ptr<CodeSpanEntry[]> hotSpans_;
+    std::unique_ptr<CodeSpanEntry[]> coldSpans_;
+    std::atomic<uint32_t> hotSpanCount_{0};
+    std::atomic<uint32_t> coldSpanCount_{0};
+    void RecordCodeSpanLocked(uint32_t offset, uint32_t size, uint32_t entryPc, CodeKind kind,
+                              bool cold = false) noexcept;
+    void RecordStubSpans(const backend::Backend* backend) noexcept;
+
+    // Host stack-unwinding registration for the JIT code arena (registered once in Init, deregistered in ~Runtime).
+    struct UnwindState;
+    std::unique_ptr<UnwindState> unwind_;
+    void RegisterHostUnwind() noexcept;
+    void UnregisterHostUnwind() noexcept;
 };
 
 // Optional Linux /tmp/perf-<pid>.map emission (gated on POYO_PERF_MAP=1; no-op elsewhere).

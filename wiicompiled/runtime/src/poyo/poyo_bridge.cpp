@@ -10,6 +10,7 @@
 #include "brawl_online_ipc.h"
 #include "brawl_rollback.h"
 #include "det_clock.h"
+#include "fault_report.h"
 #include "hle/gx/gx_internal.h"
 #include "memory.h"
 #include "memory_access.h"
@@ -33,9 +34,11 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -103,9 +106,11 @@ uint32_t EnvU32(const char* name, uint32_t fallback) {
     return text != nullptr && *text != '\0' ? static_cast<uint32_t>(std::strtoul(text, nullptr, 0)) : fallback;
 }
 
-[[noreturn]] void Fatal(const std::string& what) {
+[[noreturn]] void Fatal(const std::string& what, const char* artifactReason = "poyo_fatal",
+                        const uint32_t* targetPc = nullptr) {
     std::fprintf(stderr, "[poyo] fatal: %s\n", what.c_str());
     std::fflush(stderr);
+    RuntimeCrash::WriteCrashArtifacts(artifactReason, what, targetPc);
     ShowRuntimeFatalPopup("Poyo", what);
     MarkFatalErrorReported();
     SetRuntimeExitCode(EXIT_FAILURE);
@@ -257,11 +262,19 @@ poyo::RunResult Drive(State& s, uint32_t pc, bool call) {
 }
 
 [[noreturn]] void GuestExitFatal(const State& s, uint32_t entry, poyo::ExitKind kind) {
-    char text[256];
-    std::snprintf(text, sizeof text,
-                  "guest code entered at 0x%08X stopped (%s) at pc 0x%08X (lr 0x%08X, r1 0x%08X, r3 0x%08X)", entry,
-                  ExitName(kind), s.pc, s.lr, s.gpr[1], s.gpr[3]);
-    Fatal(text);
+    // Sync live Poyo registers into the persistent CpuContext so SystemBridge / crash_poyo_exit.txt see exact state.
+    CpuContext& cpu = GetPersistentCpuContext();
+    ToContext(s, cpu);
+    g_currentCpuContext = &cpu;
+    std::ostringstream oss;
+    oss << std::hex << std::uppercase << std::setfill('0')
+        << "guest code entered at 0x" << std::setw(8) << entry << " stopped (" << ExitName(kind) << ") at pc 0x"
+        << std::setw(8) << s.pc << " (lr 0x" << std::setw(8) << s.lr << ", r1 0x" << std::setw(8) << s.gpr[1]
+        << ", r3 0x" << std::setw(8) << s.gpr[3] << ")\n";
+    FormatGuestBacktrace(oss, &s);
+    const std::string text = oss.str();
+    const uint32_t badPc = s.pc;
+    Fatal(text, "poyo_exit", kind == poyo::ExitKind::Invalid ? &badPc : nullptr);
 }
 
 // ---- natives
@@ -1686,6 +1699,239 @@ void LogStats(const char* when) {
     RT_LOGF(RT_TAG_RUNTIME,
             "[poyo] %s: %llu regions compiled (%llu ahead of time)\n",
             when, (unsigned long long)st.compiled, (unsigned long long)st.precompiled);
+}
+
+namespace {
+
+// Async-signal-safe bounded string builder for FormatHostCode / FormatHostMemory.
+struct SmallBuf {
+    char* data;
+    size_t cap;
+    size_t len = 0;
+    void Put(const char* s) noexcept {
+        if (!s || cap == 0) return;
+        while (*s && len + 1 < cap) data[len++] = *s++;
+        data[len] = '\0';
+    }
+    void PutHex(uint64_t v, unsigned minDigits) noexcept {
+        Put("0x");
+        unsigned digits = minDigits;
+        uint64_t t = v >> (4 * (digits > 16 ? 16 : digits));
+        while (t != 0 && digits < 16) {
+            t >>= 4;
+            ++digits;
+        }
+        for (unsigned i = digits; i != 0; --i) {
+            if (len + 1 >= cap) break;
+            data[len++] = "0123456789ABCDEF"[(v >> ((i - 1) * 4)) & 15u];
+        }
+        if (cap > 0) data[len] = '\0';
+    }
+};
+
+bool ReadBackedGuest32(uint32_t guestAddr, uint32_t& out) noexcept {
+    if (!g_memory || (guestAddr & 3u) != 0) return false;
+    const uint32_t off = guestAddr & poyo::layout::kWindowMask;
+    const bool inMem1 = off < poyo::layout::kMem1.size - 3u;
+    const bool inMem2 = off >= poyo::layout::kMem2.windowOffset &&
+                        off < poyo::layout::kMem2.windowOffset + poyo::layout::kMem2.size - 3u;
+    if (!inMem1 && !inMem2) return false;
+    uint32_t raw = 0;
+    std::memcpy(&raw, g_memory->base() + off, 4);
+    out = __builtin_bswap32(raw);
+    return true;
+}
+
+}  // namespace
+
+bool FormatHostCode(uintptr_t hostPc, char* buf, size_t size) noexcept {
+    if (!buf || size == 0) return false;
+    buf[0] = '\0';
+    if (!g_engine) return false;
+    poyo::CodeLocation loc;
+    if (!g_engine->DescribeHostCode(hostPc, loc)) return false;
+    SmallBuf sb{buf, size};
+    switch (loc.kind) {
+    case poyo::CodeKind::Stub:
+        sb.Put(loc.name ? loc.name : "poyo_stub");
+        sb.Put("+");
+        sb.PutHex(loc.offset, 1);
+        return true;
+    case poyo::CodeKind::Region: sb.Put("poyo "); break;
+    case poyo::CodeKind::RegionCold: sb.Put("poyo_cold "); break;
+    case poyo::CodeKind::RegionOriginal: sb.Put("poyo_orig "); break;
+    case poyo::CodeKind::LeafHook: sb.Put("poyo_leaf "); break;
+    default: return false;
+    }
+    sb.PutHex(loc.entryPc, 8);
+    sb.Put("+");
+    sb.PutHex(loc.offset, 1);
+    return true;
+}
+
+bool FormatHostMemory(uintptr_t hostAddr, char* buf, size_t size) noexcept {
+    if (!buf || size == 0) return false;
+    buf[0] = '\0';
+    if (!g_engine) return false;
+    poyo::GuestMemLocation loc;
+    if (!g_engine->DescribeHostMemory(hostAddr, loc)) return false;
+    SmallBuf sb{buf, size};
+    switch (loc.zone) {
+    case poyo::MemZone::GuestRam: sb.Put("guest RAM "); break;
+    case poyo::MemZone::GuestMmio: sb.Put("guest MMIO "); break;
+    case poyo::MemZone::GuestWindow: sb.Put("guest unbacked "); break;
+    case poyo::MemZone::PolicyMap: sb.Put("guest policy page "); break;
+    case poyo::MemZone::DirtyMap: sb.Put("guest dirty block "); break;
+    case poyo::MemZone::DispatchTable: sb.Put("guest dispatch "); break;
+    case poyo::MemZone::CodeMap: sb.Put("guest code map "); break;
+    default: return false;
+    }
+    sb.PutHex(loc.guestAddress, 8);
+    return true;
+}
+
+void WriteCrashSummaryAsyncSafe(uintptr_t hostPc, uintptr_t hostSp, uintptr_t hostRbx, uintptr_t faultAddr) noexcept {
+    if (!g_engine) return;
+    poyo::CodeLocation loc{};
+    const bool inPoyo = hostPc != 0 && g_engine->DescribeHostCode(hostPc, loc);
+    char codeDesc[96]{};
+    if (inPoyo) FormatHostCode(hostPc, codeDesc, sizeof codeDesc);
+    char memDesc[96]{};
+    const bool inGuestMem = faultAddr != 0 && FormatHostMemory(faultAddr, memDesc, sizeof memDesc);
+
+    if (inPoyo || inGuestMem) {
+        FaultReport::Message msg;
+        msg.Text("[poyo] crash:");
+        if (inPoyo) msg.Text(" at ").Text(codeDesc);
+        if (inGuestMem) msg.Text(" target ").Text(memDesc);
+        msg.Write();
+    }
+
+    // Prefer the pinned x86-64 CTX register (rbx - 0x80) only inside JIT regions (never during trampoline prologue/epilogue).
+    const State* s = nullptr;
+#if defined(__x86_64__) || defined(_M_X64)
+    const bool inRegion = inPoyo && (loc.kind == poyo::CodeKind::Region || loc.kind == poyo::CodeKind::RegionCold ||
+                                     loc.kind == poyo::CodeKind::RegionOriginal);
+    if (inRegion && hostRbx > 0x10000u && (hostRbx & 7u) == 0) {
+        s = reinterpret_cast<const State*>(hostRbx - 0x80u);
+    }
+#else
+    (void)hostRbx;
+#endif
+    if (!s) s = t_current;
+    if (!s) return;
+
+    {
+        FaultReport::Message msg;
+        msg.Text("[poyo] guest pc=").Hex(s->pc)
+           .Text(" lr=").Hex(s->lr)
+           .Text(" ctr=").Hex(s->ctr)
+           .Text(" r1=").Hex(s->gpr[1])
+           .Text(" r2=").Hex(s->gpr[2])
+           .Text(" r13=").Hex(s->gpr[13]);
+        msg.Write();
+    }
+    for (int base = 0; base < 32; base += 8) {
+        FaultReport::Message msg;
+        msg.Text("[poyo]  r").Decimal(static_cast<uint64_t>(base)).Text(":");
+        for (int i = 0; i < 8; ++i) msg.Text(" ").Hex(s->gpr[base + i]);
+        msg.Write();
+    }
+
+    poyo::GuestFrame frames[24]{};
+    const size_t nFrames = g_engine->WalkGuestFrames(*s, inPoyo ? hostSp : 0, frames, 24);
+    if (nFrames > 0) {
+        FaultReport::Message msg;
+        msg.Text("[poyo] guest frames:");
+        for (size_t i = 0; i < nFrames; ++i) {
+            msg.Text(i ? " <- " : " ").Hex(frames[i].returnPc);
+            if (frames[i].callerEntryPc != 0) msg.Text("(in ").Hex(frames[i].callerEntryPc).Text(")");
+        }
+        msg.Write();
+    }
+
+    // Walk PowerPC EABI back-chain (0(r1) -> 4(sp)) directly from backed MEM1/MEM2 (bounds + cycle guarded).
+    uint32_t sp = s->gpr[1];
+    uint32_t nextSp = 0;
+    if (ReadBackedGuest32(sp, nextSp) && nextSp > sp) {
+        FaultReport::Message msg;
+        msg.Text("[poyo] guest backchain:");
+        for (int depth = 0; depth < 16 && nextSp > sp; ++depth) {
+            uint32_t savedLr = 0;
+            if (!ReadBackedGuest32(nextSp + 4u, savedLr)) break;
+            msg.Text(depth ? " <- " : " ").Hex(savedLr);
+            sp = nextSp;
+            if (!ReadBackedGuest32(sp, nextSp)) break;
+        }
+        msg.Write();
+    }
+}
+
+bool SnapshotCurrentCpu(CpuContext& out) noexcept {
+    if (!t_current) return false;
+    ToContext(*t_current, out);
+    return true;
+}
+
+void FormatGuestBacktrace(std::ostream& os, const void* statePtr) noexcept {
+    const State* s = statePtr ? static_cast<const State*>(statePtr) : t_current;
+    if (!s) return;
+    auto fmtPc = [&](uint32_t pc) {
+        os << "0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << pc << std::dec
+           << std::nouppercase;
+        if (const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(pc)) {
+            if (info->name && info->name[0] != '\0') os << " (" << info->name << ")";
+        }
+    };
+    if (g_engine) {
+        poyo::GuestFrame frames[32]{};
+        const size_t n = g_engine->WalkGuestFrames(*s, 0, frames, 32);
+        if (n > 0) {
+            os << "[poyo] guest call stack (host return frames):\n";
+            for (size_t i = 0; i < n; ++i) {
+                os << "  #" << std::setw(2) << std::setfill(' ') << i << " ret ";
+                fmtPc(frames[i].returnPc);
+                if (frames[i].callerEntryPc != 0) {
+                    os << "  [region ";
+                    fmtPc(frames[i].callerEntryPc);
+                    os << "]";
+                }
+                os << "\n";
+            }
+        }
+    }
+    uint32_t sp = s->gpr[1];
+    uint32_t nextSp = 0;
+    if (ReadBackedGuest32(sp, nextSp) && nextSp > sp) {
+        os << "[poyo] guest EABI backchain (r1=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0')
+           << sp << std::dec << std::nouppercase << "):\n";
+        for (int depth = 0; depth < 24 && nextSp > sp; ++depth) {
+            uint32_t savedLr = 0;
+            if (!ReadBackedGuest32(nextSp + 4u, savedLr)) break;
+            os << "  #" << std::setw(2) << std::setfill(' ') << depth << " sp=0x" << std::hex << std::uppercase
+               << std::setw(8) << std::setfill('0') << nextSp << " lr=";
+            fmtPc(savedLr);
+            os << "\n";
+            sp = nextSp;
+            if (!ReadBackedGuest32(sp, nextSp)) break;
+        }
+    }
+    auto dumpWords = [&](const char* label, uint32_t center) {
+        if ((center & 3u) != 0) return;
+        uint32_t probe = 0;
+        if (!ReadBackedGuest32(center, probe)) return;
+        os << "[poyo] guest words around " << label << " (0x" << std::hex << std::uppercase << std::setw(8)
+           << std::setfill('0') << center << "):";
+        for (int off = -8; off <= 8; off += 4) {
+            uint32_t w = 0;
+            if (ReadBackedGuest32(center + static_cast<uint32_t>(off), w)) {
+                os << (off == 0 ? " [" : " ") << std::setw(8) << std::setfill('0') << w << (off == 0 ? "]" : "");
+            }
+        }
+        os << std::dec << std::nouppercase << "\n";
+    };
+    dumpWords("pc", s->pc);
+    if (s->lr != s->pc) dumpWords("lr", s->lr);
 }
 
 }  // namespace PoyoBridge

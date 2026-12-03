@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 
 struct CpuContext;
 
@@ -82,5 +83,17 @@ bool NativeCodeIntact(uint32_t address);
 bool NativeBodyEnabled(uint32_t address);
 // True when Poyo's async AXFX join hooks are enabled (single source of truth for axfx_native.cpp).
 bool AxfxAsyncEnabled();
+
+// ---- Crash & hang diagnostics (Format* / WriteCrashSummaryAsyncSafe are lock-free, allocation-free, and signal-safe).
+// Formats a host instruction pointer inside Poyo's code arena (e.g. "poyo 0x8019A874+0x14C" or "poyo_stub_store4+0x12").
+bool FormatHostCode(uintptr_t hostPc, char* buf, size_t size) noexcept;
+// Formats a host pointer inside Poyo's GuestMemory reservation (e.g. "guest RAM 0x80123456" or "guest MMIO 0xCC008000").
+bool FormatHostMemory(uintptr_t hostAddr, char* buf, size_t size) noexcept;
+// Async-signal-safe / SEH-safe stderr dump of Poyo region, faulting guest memory, live State registers, and guest frames.
+void WriteCrashSummaryAsyncSafe(uintptr_t hostPc, uintptr_t hostSp, uintptr_t hostRbx, uintptr_t faultAddr) noexcept;
+// Snapshots the current thread/fiber's live poyo::State into `out` (false if Poyo has no active State on this thread).
+bool SnapshotCurrentCpu(CpuContext& out) noexcept;
+// Writes Poyo host-frame guest call stack, EABI back-chain, and guest words around pc/lr to `os`.
+void FormatGuestBacktrace(std::ostream& os, const void* statePtr = nullptr) noexcept;
 
 }  // namespace PoyoBridge

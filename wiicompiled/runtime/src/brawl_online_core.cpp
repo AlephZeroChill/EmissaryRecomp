@@ -30,6 +30,7 @@
 #endif
 
 #include <cstdio>
+#include <sstream>
 #include <exception>
 #if defined(__APPLE__)
 // The Objective-C runtime's two calls used here, declared rather than included: <objc/objc.h>'s BOOL is not the Wii
@@ -233,13 +234,50 @@ void RestoreRegs(const void* key) {
 }
 
 void DumpGuestCpu() {
-    const CpuContext* c = t_ctx ? t_ctx : g_currentCpuContext;
+    const CpuContext* c = nullptr;
+#if MKW_POYO
+    CpuContext poyoSnap{};
+    if (PoyoBridge::SnapshotCurrentCpu(poyoSnap)) c = &poyoSnap;
+#endif
+    if (!c) c = t_ctx ? t_ctx : g_currentCpuContext;
     if (!c) { std::fputs("[brawl-online] no guest CPU on this thread\n", stderr); return; }
     std::fprintf(stderr, "[brawl-online] guest pc %08x lr %08x ctr %08x cr %08x\n", c->pc, c->lr, c->ctr, PpcGetCr(c));
     for (int i = 0; i < 32; i += 8)
         std::fprintf(stderr, "[brawl-online]  r%-2d %08x %08x %08x %08x %08x %08x %08x %08x\n", i, c->gpr[i], c->gpr[i + 1],
                      c->gpr[i + 2], c->gpr[i + 3], c->gpr[i + 4], c->gpr[i + 5], c->gpr[i + 6], c->gpr[i + 7]);
+#if MKW_POYO
+    std::ostringstream bt;
+    PoyoBridge::FormatGuestBacktrace(bt);
+    const std::string btText = bt.str();
+    if (!btText.empty()) std::fputs(btText.c_str(), stderr);
+#endif
     std::fflush(stderr);
+}
+
+bool FormatJitHostCode(uintptr_t hostPc, char* buf, size_t size) noexcept {
+#if MKW_POYO
+    return PoyoBridge::FormatHostCode(hostPc, buf, size);
+#else
+    (void)hostPc; (void)buf; (void)size;
+    return false;
+#endif
+}
+
+bool FormatJitHostMemory(uintptr_t hostAddr, char* buf, size_t size) noexcept {
+#if MKW_POYO
+    return PoyoBridge::FormatHostMemory(hostAddr, buf, size);
+#else
+    (void)hostAddr; (void)buf; (void)size;
+    return false;
+#endif
+}
+
+void WriteJitCrashSummary(uintptr_t hostPc, uintptr_t hostSp, uintptr_t hostRbx, uintptr_t faultAddr) noexcept {
+#if MKW_POYO
+    PoyoBridge::WriteCrashSummaryAsyncSafe(hostPc, hostSp, hostRbx, faultAddr);
+#else
+    (void)hostPc; (void)hostSp; (void)hostRbx; (void)faultAddr;
+#endif
 }
 
 uint64_t TimeBase() { return DetClock::Now(); }

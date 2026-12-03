@@ -103,6 +103,30 @@ struct CompileStats {
     uint64_t precompileSkipped = 0;  // Precompile pcs that already had code (or a hook) or changed meanwhile
 };
 
+// Crash-safe, lock-free inspection results (DescribeHostCode / DescribeHostMemory / WalkGuestFrames).
+enum class CodeKind : uint8_t { None, Stub, Region, RegionCold, RegionOriginal, LeafHook };
+
+struct CodeLocation {
+    CodeKind kind = CodeKind::None;
+    uint32_t entryPc = 0;        // guest entry pc (0 for Stub)
+    uint32_t offset = 0;         // byte offset inside this stub or region
+    uint32_t size = 0;           // byte size of this stub or region
+    const char* name = nullptr;  // static stub name when kind == Stub
+};
+
+enum class MemZone : uint8_t { None, GuestRam, GuestMmio, GuestWindow, PolicyMap, DirtyMap, DispatchTable, CodeMap };
+
+struct GuestMemLocation {
+    MemZone zone = MemZone::None;
+    uint32_t guestAddress = 0;  // guest address (0x80.. / 0x90.. / 0xCC.. or canonical offset)
+};
+
+struct GuestFrame {
+    uint32_t returnPc = 0;       // guest return PC stored on the host return stack
+    uintptr_t hostReturn = 0;    // host return address in the caller
+    uint32_t callerEntryPc = 0;  // Poyo region entryPc containing hostReturn (0 if stub / unknown)
+};
+
 class Engine {
 public:
     static std::unique_ptr<Engine> Create(const EngineOptions& options, std::string* error = nullptr) noexcept;
@@ -170,6 +194,16 @@ public:
     // Blocks until every queued Precompile entry is done.
     virtual void WaitForPrecompile() noexcept = 0;
     virtual CompileStats GetCompileStats() const noexcept = 0;
+
+    // ---- Crash-safe diagnostics (lock-free, allocation-free, async-signal-safe).
+    // Maps a host instruction pointer inside the JIT code arena to its stub or guest region.
+    virtual bool DescribeHostCode(uintptr_t hostPc, CodeLocation& out) const noexcept = 0;
+    // Maps a host address inside GuestMemory's reservation to its guest zone and address.
+    virtual bool DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) const noexcept = 0;
+    // Walks Poyo's 16-byte host return stack frames from `hostSp` (0 = state's last C++-boundary frame sp) to the
+    // sentinel frame. Returns the number of guest caller frames written (innermost first).
+    virtual size_t WalkGuestFrames(const State& state, uintptr_t hostSp, GuestFrame* out,
+                                   size_t maxFrames) const noexcept = 0;
 };
 
 }  // namespace poyo

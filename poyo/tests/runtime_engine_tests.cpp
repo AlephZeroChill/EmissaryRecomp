@@ -8,6 +8,17 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__) && defined(__x86_64__)
+#include <execinfo.h>
+#endif
 
 using namespace rt_test;
 using poyo::CompileStats;
@@ -1203,4 +1214,117 @@ TEST(RuntimeCache_NoDiskHashStagedAndHotLane) {
     CHECK(std::find(executed.begin(), executed.end(), kPreOrg + 0x400) != executed.end());
     std::vector<uint32_t> again;
     CHECK_EQ(m->engine->DrainExecutedPcs(again), 0u);
+}
+
+TEST(Runtime_CrashDiagnosticsAndUnwind) {
+    auto m = Machine::Create(Mode::Native);
+    if (!m->native) return;
+    constexpr uint32_t kFnA = 0x80005000u;
+    constexpr uint32_t kFnB = 0x80005100u;
+    constexpr uint32_t kFnC = 0x80005200u;
+    constexpr uint32_t kHookPc = 0x80005300u;
+    // Build 3 nested guest functions A -> B -> C -> Hook (using indirect bctrl so calls aren't inlined).
+    auto buildCaller = [&](uint32_t addr, uint32_t target) {
+        Asm a(addr);
+        a.Prologue(true);
+        a.LoadImm(r12, target);
+        a.mtctr(r12);
+        a.bctrl();
+        a.addi(r3, r3, 1);
+        a.Epilogue(true);
+        a.Finish();
+        m->Load(a);
+    };
+    buildCaller(kFnA, kFnB);
+    buildCaller(kFnB, kFnC);
+    buildCaller(kFnC, kHookPc);
+
+    struct DiagCtx {
+        Engine* engine = nullptr;
+        bool checked = false;
+        size_t guestDepth = 0;
+        poyo::GuestFrame frames[8]{};
+        size_t unwoundPoyoFrames = 0;
+        bool unwoundPastTrampoline = false;
+    } ctx{m->engine.get()};
+
+    auto diagHook = [](State& s, void* user) noexcept -> HookResult {
+        auto* c = static_cast<DiagCtx*>(user);
+        c->guestDepth = c->engine->WalkGuestFrames(s, 0, c->frames, 8);
+#if defined(_WIN32) && defined(__x86_64__)
+        void* bt[32]{};
+        const USHORT n = RtlCaptureStackBackTrace(0, 32, bt, nullptr);
+        bool sawTramp = false;
+        for (USHORT i = 0; i < n; ++i) {
+            poyo::CodeLocation loc;
+            if (c->engine->DescribeHostCode(reinterpret_cast<uintptr_t>(bt[i]), loc)) {
+                ++c->unwoundPoyoFrames;
+                if (loc.kind == poyo::CodeKind::Stub && loc.name && std::strcmp(loc.name, "poyo_stub_trampoline") == 0)
+                    sawTramp = true;
+            } else if (sawTramp) {
+                c->unwoundPastTrampoline = true;
+            }
+        }
+#elif defined(__linux__) && defined(__x86_64__)
+        void* bt[32]{};
+        const int n = backtrace(bt, 32);
+        bool sawTramp = false;
+        for (int i = 0; i < n; ++i) {
+            poyo::CodeLocation loc;
+            if (c->engine->DescribeHostCode(reinterpret_cast<uintptr_t>(bt[i]), loc)) {
+                ++c->unwoundPoyoFrames;
+                if (loc.kind == poyo::CodeKind::Stub && loc.name && std::strcmp(loc.name, "poyo_stub_trampoline") == 0)
+                    sawTramp = true;
+            } else if (sawTramp) {
+                c->unwoundPastTrampoline = true;
+            }
+        }
+#endif
+        c->checked = true;
+        s.gpr[3] = 40;
+        return HookResult::Return;
+    };
+    m->engine->SetHook(kHookPc, diagHook, &ctx);
+
+    State s = NewState();
+    CHECK(m->engine->Call(s, kFnA).kind == ExitKind::Returned);
+    CHECK_EQ(s.gpr[3], 43u);
+    CHECK(ctx.checked);
+    // 3 guest caller frames: C -> B -> A.
+    CHECK_EQ(ctx.guestDepth, 3u);
+    CHECK_EQ(ctx.frames[0].callerEntryPc, kFnC);
+    CHECK_EQ(ctx.frames[1].callerEntryPc, kFnB);
+    CHECK_EQ(ctx.frames[2].callerEntryPc, kFnA);
+    CHECK(ctx.frames[0].returnPc > kFnC && ctx.frames[0].returnPc < kFnC + 0x40);
+    CHECK(ctx.frames[1].returnPc > kFnB && ctx.frames[1].returnPc < kFnB + 0x40);
+    CHECK(ctx.frames[2].returnPc > kFnA && ctx.frames[2].returnPc < kFnA + 0x40);
+
+    // DescribeHostCode maps each recorded host return back to its exact region.
+    poyo::CodeLocation loc;
+    CHECK(m->engine->DescribeHostCode(ctx.frames[0].hostReturn, loc));
+    CHECK(loc.kind == poyo::CodeKind::Region);
+    CHECK_EQ(loc.entryPc, kFnC);
+    CHECK(!m->engine->DescribeHostCode(0x1234, loc));
+
+    // DescribeHostMemory maps MEM1, MEM2, MMIO, policy, dirty, and dispatch table.
+    const uintptr_t memBase = reinterpret_cast<uintptr_t>(m->engine->memory().base());
+    poyo::GuestMemLocation mloc;
+    CHECK(m->engine->DescribeHostMemory(memBase + 0x1234u, mloc));
+    CHECK(mloc.zone == poyo::MemZone::GuestRam);
+    CHECK_EQ(mloc.guestAddress, 0x80001234u);
+    CHECK(m->engine->DescribeHostMemory(memBase + poyo::layout::kMmioOffset + 0x8000u, mloc));
+    CHECK(mloc.zone == poyo::MemZone::GuestMmio);
+    CHECK_EQ(mloc.guestAddress, 0xCC008000u);
+    CHECK(m->engine->DescribeHostMemory(memBase + static_cast<uintptr_t>(poyo::layout::kPolicyOffset) + 0x10u, mloc));
+    CHECK(mloc.zone == poyo::MemZone::PolicyMap);
+    CHECK_EQ(mloc.guestAddress, 0x80010000u);
+    CHECK(m->engine->DescribeHostMemory(memBase - poyo::layout::kWindowSize + 0x5000u, mloc));
+    CHECK(mloc.zone == poyo::MemZone::DispatchTable);
+    CHECK_EQ(mloc.guestAddress, 0x80005000u);
+
+#if (defined(_WIN32) || defined(__linux__)) && defined(__x86_64__)
+    // Host unwinder walked through hookStub + 3 JIT regions + trampoline back into C++!
+    CHECK(ctx.unwoundPoyoFrames >= 5u);
+    CHECK(ctx.unwoundPastTrampoline);
+#endif
 }

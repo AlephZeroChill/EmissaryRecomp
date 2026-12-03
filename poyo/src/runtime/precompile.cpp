@@ -145,6 +145,10 @@ Region* Runtime::InstallLocked(const RegionRecord& rec, bool* full) noexcept {
     GqrDependLocked(r, rec.gqrMask);
     SdaDependLocked(r, rec.sdaMask);
     RegisterLocked(id, rec.code);
+    RecordCodeSpanLocked(offset, static_cast<uint32_t>(rec.native.bytes.size()), rec.entryPc, CodeKind::Region, false);
+    if (!rec.native.coldBytes.empty())
+        RecordCodeSpanLocked(coldOffset, static_cast<uint32_t>(rec.native.coldBytes.size()), rec.entryPc,
+                             CodeKind::RegionCold, true);
     PerfMapAdd(exec_->Executable(offset), rec.native.bytes.size(), "poyo", rec.entryPc);
     if (!rec.native.coldBytes.empty())
         PerfMapAdd(exec_->Executable(coldOffset), rec.native.coldBytes.size(), "poyo_cold", rec.entryPc);

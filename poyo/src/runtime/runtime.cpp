@@ -16,9 +16,24 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#if defined(__linux__)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+
+#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+extern "C" {
+void __register_frame(const void* fde);
+void __deregister_frame(const void* fde);
+}
 #endif
 
 namespace poyo {
@@ -55,10 +70,25 @@ constexpr uint64_t kCodeHashSeed2 = 0x9E3779B97F4A7C15ull;
 
 }  // namespace
 
+struct Runtime::UnwindState {
+#if defined(_WIN32) && defined(__x86_64__)
+    RUNTIME_FUNCTION* winEntries = nullptr;
+    bool registered = false;
+#elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+    struct EhRecord {
+        alignas(8) uint8_t bytes[96]{};
+        const uint8_t* handle = nullptr;
+    };
+    EhRecord records[3]{};
+    size_t count = 0;
+#endif
+};
+
 Runtime::Runtime(const EngineOptions& options) noexcept : options_(options) {}
 
 Runtime::~Runtime() {
     StopWorkers();
+    UnregisterHostUnwind();
 }
 
 backend::RuntimeSymbols Runtime::MakeRuntimeSymbols() const noexcept {
@@ -80,6 +110,7 @@ bool Runtime::Init(std::string* error) noexcept {
     pipe_ = options_.gatherPipeAddress;
     memory_ = GuestMemory::Create(error);
     if (!memory_) return false;
+    memBaseAddr_ = reinterpret_cast<uintptr_t>(memory_->base());
     bus_ = MakeBus(this, false);
     pageHead_.assign(kPages, kNil);
     if (!options_.jit) return true;
@@ -93,6 +124,12 @@ bool Runtime::Init(std::string* error) noexcept {
         if (error) *error = "Poyo: the backend could not emit its stubs: " + why;
         return false;
     }
+    codeBaseAddr_ = reinterpret_cast<uintptr_t>(exec_->codeBase());
+    codeCapacityBytes_ = exec_->codeCapacity();
+    hotSpans_ = std::make_unique<CodeSpanEntry[]>(kMaxCodeSpans);
+    coldSpans_ = std::make_unique<CodeSpanEntry[]>(kMaxCodeSpans);
+    RecordStubSpans(backend.get());
+    RegisterHostUnwind();
     PerfMapEmitStubs(*exec_, stubs_, backend.get());
     trampoline_ = reinterpret_cast<uint32_t (*)(State*, uint8_t*, uint32_t)>(
         reinterpret_cast<uintptr_t>(exec_->Executable(stubs_.trampoline)));
@@ -301,6 +338,8 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         SdaDependLocked(r, f.sdaMask);
         RegisterLocked(id, f.code);
         ++counters_.nativeRegions;
+        RecordCodeSpanLocked(code.offset, code.size, pc, original ? CodeKind::RegionOriginal : CodeKind::Region, false);
+        if (code.coldSize > 0) RecordCodeSpanLocked(code.coldOffset, code.coldSize, pc, CodeKind::RegionCold, true);
         PerfMapAdd(exec_->Executable(code.offset), code.size, original ? "poyo_orig" : "poyo", pc);
         if (code.coldSize > 0) PerfMapAdd(exec_->Executable(code.coldOffset), code.coldSize, "poyo_cold", pc);
         return &r;
@@ -652,8 +691,10 @@ void Runtime::ReclaimLocked() noexcept {
         });
     }
     if (exec_) {
+        hotSpanCount_.store(0, std::memory_order_release);
+        coldSpanCount_.store(0, std::memory_order_release);
         exec_->Reset(stubs_.end);
-        exec_->ResetData(stubs_.dataEnd);  // keeps the backend's constants
+        exec_->ResetData(stubs_.dataEnd);  // keeps the backend's constants and Win64 unwind table
     }
     arenaFull_ = false;
     reclaimPending_ = false;
@@ -668,9 +709,11 @@ uint32_t Runtime::PublishHookLocked(uint32_t canon, HookEntry& h) noexcept {
     if (h.leaf && h.leafStub == 0 && exec_ && !arenaFull_) {
         const uint32_t pipeDelta = pipe_ ? static_cast<uint32_t>(kGatherPipeBufferBytes - 8) : 0u;
         h.leafStub = backend_->EmitLeafHookStub(*exec_, stubs_, reinterpret_cast<const void*>(h.fn), h.user, pipeDelta);
-        if (h.leafStub != 0 && exec_->codeUsed() > h.leafStub)
-            PerfMapAdd(exec_->Executable(h.leafStub), static_cast<size_t>(exec_->codeUsed() - h.leafStub), "poyo_leaf",
-                       canon | 0x80000000u);
+        if (h.leafStub != 0 && exec_->codeUsed() > h.leafStub) {
+            const uint32_t sz = exec_->codeUsed() - h.leafStub;
+            RecordCodeSpanLocked(h.leafStub, sz, canon | 0x80000000u, CodeKind::LeafHook, false);
+            PerfMapAdd(exec_->Executable(h.leafStub), static_cast<size_t>(sz), "poyo_leaf", canon | 0x80000000u);
+        }
     }
     const uint32_t target = h.leafStub != 0 ? h.leafStub : stubs_.hookStub;
     PublishLocked(canon, target);
@@ -1090,6 +1133,271 @@ void PerfMapEmitStubs(const ExecMemory& exec, const backend::StubOffsets& stubs,
     (void)stubs;
     (void)backend;
 #endif
+}
+
+void Runtime::RecordStubSpans(const backend::Backend* backend) noexcept {
+    stubSpanCount_ = 0;
+    auto push = [&](uint32_t off, const char* name) {
+        if (off < stubs_.end && name && stubSpanCount_ < 32) {
+            stubSpans_[stubSpanCount_++] = {off, 0, 0, CodeKind::Stub, name};
+        }
+    };
+    push(stubs_.compileStub, "poyo_stub_compile");
+    push(stubs_.exitStub, "poyo_stub_exit");
+    push(stubs_.sentinelStub, "poyo_stub_sentinel");
+    push(stubs_.hookStub, "poyo_stub_hook");
+    if (stubs_.leafHookFallback != 0) push(stubs_.leafHookFallback, "poyo_stub_leaf_fallback");
+    push(stubs_.staleReturnStub, "poyo_stub_stale_return");
+    push(stubs_.trampoline, "poyo_stub_trampoline");
+    for (size_t i = 0; i < 16; ++i)
+        if (stubs_.helpers[i] != 0) push(stubs_.helpers[i], backend ? backend->HelperStubName(i) : nullptr);
+    std::sort(stubSpans_, stubSpans_ + stubSpanCount_,
+              [](const CodeSpanEntry& a, const CodeSpanEntry& b) { return a.offset < b.offset; });
+    for (uint32_t i = 0; i < stubSpanCount_; ++i) {
+        const uint32_t next = (i + 1 < stubSpanCount_) ? stubSpans_[i + 1].offset : stubs_.end;
+        stubSpans_[i].size = next > stubSpans_[i].offset ? next - stubSpans_[i].offset : 0;
+    }
+}
+
+void Runtime::RecordCodeSpanLocked(uint32_t offset, uint32_t size, uint32_t entryPc, CodeKind kind,
+                                   bool cold) noexcept {
+    if (size == 0) return;
+    auto& slab = cold ? coldSpans_ : hotSpans_;
+    auto& countAtom = cold ? coldSpanCount_ : hotSpanCount_;
+    if (!slab) return;
+    const uint32_t n = countAtom.load(std::memory_order_relaxed);
+    if (n >= kMaxCodeSpans) return;
+    slab[n] = {offset, size, entryPc, kind, nullptr};
+    countAtom.store(n + 1, std::memory_order_release);
+}
+
+bool Runtime::DescribeHostCode(uintptr_t hostPc, CodeLocation& out) const noexcept {
+    out = {};
+    if (codeBaseAddr_ == 0 || hostPc < codeBaseAddr_) return false;
+    const uint64_t rel = static_cast<uint64_t>(hostPc - codeBaseAddr_);
+    if (rel >= codeCapacityBytes_) return false;
+    const uint32_t off = static_cast<uint32_t>(rel);
+    if (off < stubs_.end) {
+        for (uint32_t i = 0; i < stubSpanCount_; ++i) {
+            const CodeSpanEntry& e = stubSpans_[i];
+            if (off >= e.offset && off - e.offset < e.size) {
+                out = {e.kind, 0, off - e.offset, e.size, e.name};
+                return true;
+            }
+        }
+        return false;
+    }
+    auto search = [&](const CodeSpanEntry* arr, uint32_t n) noexcept -> bool {
+        if (!arr || n == 0) return false;
+        uint32_t lo = 0, hi = n;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            if (arr[mid].offset <= off) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == 0) return false;
+        const CodeSpanEntry& e = arr[lo - 1];
+        if (off - e.offset < e.size) {
+            out = {e.kind, e.entryPc, off - e.offset, e.size, e.name};
+            return true;
+        }
+        return false;
+    };
+    if (search(hotSpans_.get(), hotSpanCount_.load(std::memory_order_acquire))) return true;
+    return search(coldSpans_.get(), coldSpanCount_.load(std::memory_order_acquire));
+}
+
+bool Runtime::DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) const noexcept {
+    out = {};
+    if (memBaseAddr_ == 0) return false;
+    // Dispatch table: [memBase - 1 GiB, memBase)
+    if (memBaseAddr_ >= layout::kWindowSize && hostAddr >= memBaseAddr_ - layout::kWindowSize &&
+        hostAddr < memBaseAddr_) {
+        const uint32_t off = static_cast<uint32_t>(hostAddr - (memBaseAddr_ - layout::kWindowSize));
+        out = {MemZone::DispatchTable, 0x80000000u | (off & ~3u)};
+        return true;
+    }
+    if (hostAddr < memBaseAddr_) return false;
+    const uint64_t delta = static_cast<uint64_t>(hostAddr - memBaseAddr_);
+    if (delta < layout::kWindowSize + layout::kGuardSize) {
+        const uint32_t off = static_cast<uint32_t>(delta) & layout::kWindowMask;
+        if (off < layout::kMem1.viewBytes) {
+            out = {MemZone::GuestRam, 0x80000000u | (off & (layout::kMem1.size - 1u))};
+        } else if (off >= layout::kMem2.windowOffset &&
+                   off < layout::kMem2.windowOffset + layout::kMem2.viewBytes) {
+            out = {MemZone::GuestRam, 0x80000000u | off};
+        } else if (off >= layout::kLockedCache.windowOffset &&
+                   off < layout::kLockedCache.windowOffset + layout::kLockedCache.viewBytes) {
+            out = {MemZone::GuestRam, 0xC0000000u | off};
+        } else if (off >= layout::kMmioOffset && off < layout::kMmioOffset + layout::kMmioSize) {
+            out = {MemZone::GuestMmio, 0xC0000000u | off};
+        } else {
+            out = {MemZone::GuestWindow, 0x80000000u | off};
+        }
+        return true;
+    }
+    const uint64_t polOff = static_cast<uint64_t>(layout::kPolicyOffset);
+    if (delta >= polOff && delta < polOff + layout::kPolicySize) {
+        out = {MemZone::PolicyMap, 0x80000000u | (static_cast<uint32_t>(delta - polOff) << layout::kPolicyShift)};
+        return true;
+    }
+    const uint64_t dirtyOff = static_cast<uint64_t>(layout::kDirtyOffset);
+    if (delta >= dirtyOff && delta < dirtyOff + layout::kDirtySize) {
+        out = {MemZone::DirtyMap, 0x80000000u | (static_cast<uint32_t>(delta - dirtyOff) << layout::kDirtyShift)};
+        return true;
+    }
+    const uint64_t codeOff = static_cast<uint64_t>(layout::kCodeMapOffset);
+    if (delta >= codeOff && delta < codeOff + layout::kCodeMapSize) {
+        out = {MemZone::CodeMap, 0x80000000u | (static_cast<uint32_t>(delta - codeOff) << 5)};
+        return true;
+    }
+    return false;
+}
+
+size_t Runtime::WalkGuestFrames(const State& state, uintptr_t hostSp, GuestFrame* out,
+                                size_t maxFrames) const noexcept {
+    if (!out || maxFrames == 0) return 0;
+    uintptr_t sp = hostSp != 0 ? hostSp : static_cast<uintptr_t>(state.scratch[abi::kSlotFrameSp]);
+    const uintptr_t resetSp = static_cast<uintptr_t>(state.scratch[abi::kSlotResetSp]);
+    if (sp == 0 || resetSp <= sp || (resetSp - sp) > (4u << 20)) return 0;
+    if ((sp & 7u) != 0 || (resetSp & 7u) != 0) return 0;
+    // resetSp is always aligned to the 16-byte guest frame boundary; align sp if interrupted mid-push/call.
+    if (((resetSp - sp) & 15u) != 0) sp += 8;
+    size_t count = 0;
+    for (; sp < resetSp && count < maxFrames; sp += 16) {
+        uintptr_t hostRet = 0;
+        uint32_t retPc = 0;
+#if POYO_HOST_X64
+        std::memcpy(&hostRet, reinterpret_cast<const void*>(sp), sizeof hostRet);
+        std::memcpy(&retPc, reinterpret_cast<const void*>(sp + 8), sizeof retPc);
+#else
+        std::memcpy(&retPc, reinterpret_cast<const void*>(sp), sizeof retPc);
+        std::memcpy(&hostRet, reinterpret_cast<const void*>(sp + 8), sizeof hostRet);
+#endif
+        if (retPc == abi::kSentinelPc) break;
+        CodeLocation loc;
+        const uint32_t callerPc = DescribeHostCode(hostRet, loc) ? loc.entryPc : 0u;
+        out[count++] = {retPc, hostRet, callerPc};
+    }
+    return count;
+}
+
+void Runtime::RegisterHostUnwind() noexcept {
+    if (!exec_ || stubs_.trampEnd <= stubs_.trampCallBegin) return;
+#if defined(_WIN32) && defined(__x86_64__)
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exec_->codeBase());
+    const uint32_t tableOff = exec_->AllocData(256, 16);
+    if (tableOff == ExecMemory::kNoSpace) return;
+    uint8_t* const tablePtr = exec_->Data(tableOff);
+    const uintptr_t tableAddr = reinterpret_cast<uintptr_t>(tablePtr);
+    if (tableAddr < base || (tableAddr + 256 - base) > 0xFFFFFFFFull || exec_->codeCapacity() > 0xFFFFFFFFull) return;
+    stubs_.dataEnd = exec_->dataUsed();  // preserve unwind table across ResetData()
+
+    auto rva = [&](const void* p) -> uint32_t { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) - base); };
+    auto* entries = reinterpret_cast<RUNTIME_FUNCTION*>(tablePtr);
+    uint8_t* next = tablePtr + 8 * sizeof(RUNTIME_FUNCTION);
+    DWORD count = 0;
+    auto writeInfo = [&](uint32_t allocBytes, const uint8_t* pushes, size_t pushCount) -> uint32_t {
+        uint16_t codes[12]{};
+        size_t n = 0;
+        auto code = [&](uint8_t op, uint8_t info) {
+            codes[n++] = static_cast<uint16_t>((static_cast<unsigned>(op) | (static_cast<unsigned>(info) << 4)) << 8);
+        };
+        if (allocBytes != 0) {
+            if (allocBytes <= 128) {
+                code(2 /*UWOP_ALLOC_SMALL*/, static_cast<uint8_t>(allocBytes / 8 - 1));
+            } else {
+                code(1 /*UWOP_ALLOC_LARGE*/, 0);
+                codes[n++] = static_cast<uint16_t>(allocBytes / 8);
+            }
+        }
+        for (size_t i = 0; i < pushCount; ++i) code(0 /*UWOP_PUSH_NONVOL*/, pushes[i]);
+        uint8_t* const at = next;
+        at[0] = 1;  // Version 1, no flags
+        at[1] = 0;  // SizeOfProlog = 0 (applies across the entire function range)
+        at[2] = static_cast<uint8_t>(n);
+        at[3] = 0;  // No frame register
+        std::memcpy(at + 4, codes, 2 * n);
+        next += (4 + 2 * ((n + 1) & ~size_t{1}) + 3) & ~size_t{3};
+        return rva(at);
+    };
+    auto add = [&](uint32_t begin, uint32_t end, uint32_t unwindRva) {
+        if (begin < end && count < 8) entries[count++] = {begin, end, unwindRva};
+    };
+    const uint32_t infoShadow32 = writeInfo(32, nullptr, 0);
+    // Trampoline pushes: rbx(3), rbp(5), rdi(7), rsi(6), r12(12), r13(13), r14(14), r15(15), then sub rsp, 168 + push 8.
+    static constexpr uint8_t kTrampPushes[8] = {15, 14, 13, 12, 6, 7, 5, 3};
+    const uint32_t infoTramp = writeInfo(176, kTrampPushes, 8);
+    const uint32_t infoRegion = writeInfo(8, nullptr, 0);
+    add(stubs_.compileCallBegin, stubs_.compileCallEnd, infoShadow32);
+    add(stubs_.hookCallBegin, stubs_.hookCallEnd, infoShadow32);
+    if (stubs_.leafFallbackCallEnd > stubs_.leafFallbackCallBegin)
+        add(stubs_.leafFallbackCallBegin, stubs_.leafFallbackCallEnd, infoShadow32);
+    add(stubs_.trampCallBegin, stubs_.trampEnd, infoTramp);
+    add(stubs_.end, static_cast<uint32_t>(exec_->codeCapacity()), infoRegion);
+    std::sort(entries, entries + count,
+              [](const RUNTIME_FUNCTION& a, const RUNTIME_FUNCTION& b) { return a.BeginAddress < b.BeginAddress; });
+    unwind_ = std::make_unique<UnwindState>();
+    unwind_->winEntries = entries;
+    unwind_->registered = count != 0 && RtlAddFunctionTable(entries, count, static_cast<DWORD64>(base));
+#elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+    unwind_ = std::make_unique<UnwindState>();
+    auto addEh = [&](uint32_t begin, uint32_t end, uint8_t cfa, bool saved) {
+        if (begin >= end || unwind_->count >= 3) return;
+        UnwindState::EhRecord& rec = unwind_->records[unwind_->count++];
+        std::memset(rec.bytes, 0, sizeof rec.bytes);
+        uint8_t* p = rec.bytes + 4;
+        *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0;  // CIE id = 0
+        *p++ = 1;                                // version = 1
+        *p++ = 0;                                // augmentation = ""
+        *p++ = 1;                                // code alignment factor = 1
+        *p++ = 0x78;                             // data alignment factor = -8 (SLEB128)
+        *p++ = 16;                               // return address register = rip
+        *p++ = 0x0C; *p++ = 7; *p++ = cfa;       // DW_CFA_def_cfa rsp, cfa
+        *p++ = 0x80 | 16; *p++ = 1;              // DW_CFA_offset rip, CFA - 8
+        if (saved) {
+            // SysV trampoline pushes: rbx(3), rbp(6), r12(12), r13(13), r14(14), r15(15) at CFA - 16 .. CFA - 56.
+            static constexpr uint8_t kRegs[6] = {3, 6, 12, 13, 14, 15};
+            for (unsigned i = 0; i < 6; ++i) {
+                *p++ = static_cast<uint8_t>(0x80 | kRegs[i]);
+                *p++ = static_cast<uint8_t>(2 + i);
+            }
+        }
+        while ((p - rec.bytes) % 8 != 0) *p++ = 0;  // DW_CFA_nop
+        const uint32_t cieLen = static_cast<uint32_t>(p - rec.bytes) - 4;
+        std::memcpy(rec.bytes, &cieLen, 4);
+        uint8_t* const fde = p;
+        const uint32_t fdeLen = 4 + 8 + 8;
+        std::memcpy(fde, &fdeLen, 4);
+        const uint32_t ciePtr = static_cast<uint32_t>(fde + 4 - rec.bytes);
+        std::memcpy(fde + 4, &ciePtr, 4);
+        const uint64_t pcBegin = static_cast<uint64_t>(codeBaseAddr_ + begin);
+        const uint64_t pcRange = static_cast<uint64_t>(end - begin);
+        std::memcpy(fde + 8, &pcBegin, 8);
+        std::memcpy(fde + 16, &pcRange, 8);
+        // fde + 24 .. 27: 0 terminator
+#if defined(__APPLE__)
+        rec.handle = fde;
+#else
+        rec.handle = rec.bytes;
+#endif
+        __register_frame(rec.handle);
+    };
+    addEh(0, stubs_.trampCallBegin, 8, false);
+    addEh(stubs_.trampCallBegin, stubs_.trampEnd, 72, true);
+    addEh(stubs_.end, static_cast<uint32_t>(exec_->codeCapacity()), 16, false);
+#endif
+}
+
+void Runtime::UnregisterHostUnwind() noexcept {
+    if (!unwind_) return;
+#if defined(_WIN32) && defined(__x86_64__)
+    if (unwind_->registered && unwind_->winEntries) RtlDeleteFunctionTable(unwind_->winEntries);
+#elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+    for (size_t i = 0; i < unwind_->count; ++i)
+        if (unwind_->records[i].handle) __deregister_frame(unwind_->records[i].handle);
+#endif
+    unwind_.reset();
 }
 
 EngineStats GetEngineStats(const Engine& engine) noexcept {

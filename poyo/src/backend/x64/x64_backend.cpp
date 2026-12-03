@@ -182,9 +182,11 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     g.mov(qword[rbx + SlotDisp(abi::kSlotFrameSp)], rsp);
     g.mov(ebp, eax);
     if (kShadowBytes) g.sub(rsp, kShadowBytes);
+    const uint32_t compileCallBegin = s.Pos();
     g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
     g.mov(arg1d, eax);
     s.CallAbs(reinterpret_cast<const void*>(symbols.lookup));
+    const uint32_t compileCallEnd = s.Pos();
     if (kShadowBytes) g.add(rsp, kShadowBytes);
     g.cmp(eax, 0x7FFFFFFF);  // patched: the exit stub's offset
     const uint32_t exitCmpField = s.Pos() - 4;
@@ -234,9 +236,11 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     Label hookGoL;
     g.mov(qword[rbx + SlotDisp(abi::kSlotFrameSp)], rsp);
     if (kShadowBytes) g.sub(rsp, kShadowBytes);
+    const uint32_t hookCallBegin = s.Pos();
     g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
     g.mov(arg1d, eax);
     s.CallAbs(reinterpret_cast<const void*>(symbols.hook));
+    const uint32_t hookCallEnd = s.Pos();
     if (kShadowBytes) g.add(rsp, kShadowBytes);
     g.test(eax, eax);
     g.jnz(hookGoL);
@@ -252,15 +256,18 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     // Entered via jnz from EmitLeafHookStub with eax = hookResult (uint8_t zero-extended) and ebp = guest pc.
     // Keeping the call to PoyoRtHookFallback below stubs.end guarantees its host return address survives arena reclaim.
     uint32_t leafFallbackOff = 0;
+    uint32_t leafFallbackCallBegin = 0, leafFallbackCallEnd = 0;
     if (symbols.hookFallback) {
         leafFallbackOff = s.Pos();
         const Reg32 arg2d = kWin64 ? r8d : edx;
         g.mov(qword[rbx + SlotDisp(abi::kSlotFrameSp)], rsp);
         if (kShadowBytes) g.sub(rsp, kShadowBytes);
+        leafFallbackCallBegin = s.Pos();
         g.mov(arg2d, eax);
         g.mov(arg1d, ebp);
         g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
         s.CallAbs(reinterpret_cast<const void*>(symbols.hookFallback));
+        leafFallbackCallEnd = s.Pos();
         if (kShadowBytes) g.add(rsp, kShadowBytes);
         // Fall through directly into hookGoL with eax = target offset (or exitOff -> stopL).
     }
@@ -309,9 +316,11 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     g.add(rcx, r11);
     g.mov(eax, dword[rbx + Disp(offsetof(State, pc))]);  // NPC = State::pc (entering a stub works too)
     g.push(abi::kSentinelPc);
+    const uint32_t trampCallBegin = s.Pos();
     g.call(rcx);
     g.mov(eax, abi::kStatusReturned);
     g.jmp(exitL);
+    const uint32_t trampEnd = s.Pos();
 
     // --- helper stubs (x64_internal.h HelperStub)
     uint32_t helpers[kStubCount] = {};
@@ -564,6 +573,14 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     out.staleReturnStub = staleOff;
     out.trampoline = trampOff;
     out.end = exec.codeUsed();
+    out.compileCallBegin = compileCallBegin;
+    out.compileCallEnd = compileCallEnd;
+    out.hookCallBegin = hookCallBegin;
+    out.hookCallEnd = hookCallEnd;
+    out.leafFallbackCallBegin = leafFallbackCallBegin;
+    out.leafFallbackCallEnd = leafFallbackCallEnd;
+    out.trampCallBegin = trampCallBegin;
+    out.trampEnd = trampEnd;
     out.constData = constData;
     out.dataEnd = exec.dataUsed();
     out.gqrTable = constData + kConstGqrTable;

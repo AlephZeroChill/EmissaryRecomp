@@ -46,6 +46,11 @@ struct StubOffsets {
     uint32_t staleReturnStub = 0;  // where the runtime points rewritten host-return slots (jit_abi.h "Reclamation")
     uint32_t trampoline = 0;  // `uint32_t (*)(State*, uint8_t* mem, uint32_t entryOffset)` at Executable(trampoline)
     uint32_t end = 0;         // first byte after the stubs (ExecMemory::Reset(end) keeps them)
+    // Exact sub-ranges around C++ calls in the stubs & trampoline (for host unwind tables: Win64 .pdata / ELF .eh_frame).
+    uint32_t compileCallBegin = 0, compileCallEnd = 0;
+    uint32_t hookCallBegin = 0, hookCallEnd = 0;
+    uint32_t leafFallbackCallBegin = 0, leafFallbackCallEnd = 0;
+    uint32_t trampCallBegin = 0, trampEnd = 0;
     // Data arena: the backend's read-only constants (tables, masks; no data lives in code pages), allocated by
     // EmitStubs at [constData, dataEnd). Compile addresses them through RegionEnv::stubs; ResetData(dataEnd) keeps them.
     uint32_t constData = 0;
