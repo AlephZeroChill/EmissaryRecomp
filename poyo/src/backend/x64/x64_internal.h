@@ -54,7 +54,10 @@ enum ConstOffset : uint32_t {
     kConstFrsqrteTable = 304,   // isa::kFrsqrteTable: 32 x {i32 base, i32 dec} (256 B)
     kConstFresTable = 560,      // isa::kFresTable: 32 x {i32 base, i32 dec} (256 B)
     kConstSdaTable = 816,       // SDA base table (r2, r13): 2 x {u32 value, u32 mask}, rewritten by the runtime
-    kConstBytes = 832,
+    kConstLow64Ones = 832,      // {0xFFFFFFFFFFFFFFFF, 0}: EmitFma scalar single vptest mask
+    kConstSwap32x4 = 848,       // SSSE3/AVX pshufb: byte-swap each 32-bit lane (4x u32, 2x f32, 1x f32)
+    kConstSwap64x2 = 864,       // SSSE3/AVX pshufb: byte-swap each 64-bit lane (2x u64, 1x f64)
+    kConstBytes = 880,
 };
 
 // Shared helper stubs (StubOffsets::helpers[...]): cold-path code every region would otherwise carry its own copy of.
@@ -256,6 +259,14 @@ private:
     void EmitGqrStore(ir::ValueId v, uint32_t n);  // StoreReg of GQRn: the store, then the table check
     void EmitDcbz(ir::ValueId v);
     void WriteStoreValue(const RegExp& at, const Src& sv, uint32_t size, bool swap, const Reg64& tmp);
+    void EmitPshufbConst(const Xmm& dst, const Xmm& src, uint32_t constOff);  // requires cfg_.features.ssse3
+    void EmitPsqLoadFloatW0(const Xmm& dst, const Address& m64);              // requires cfg_.features.ssse3
+    void EmitSwap32x4Copy(const Xmm& tmp, const Address& dst, const Address& src,
+                          const Xmm* mask = nullptr);                         // requires cfg_.features.ssse3
+    void WriteFusedStoreValue(const RegExp& at, ir::ValueId fv, const Xmm& t);
+    void LoadFusedStoreValToRax(ir::ValueId fv);
+    void ScanBlockFusions(ir::BlockId b);
+    bool TryEmitFusedLoadFp(ir::ValueId loadV, ir::ValueId fpV, ir::BlockId b);
     void MarkDirtyRange(const RegExp& firstBlock, const RegExp& lastBlock, uint32_t span);
     void EmitStoreGuard(ir::ValueId v);
     void EmitGStore(ir::ValueId v);
@@ -330,6 +341,10 @@ private:
     uint32_t vSavedCount_ = 0;
     uint8_t vSaved_[4] = {};
     std::vector<uint8_t> single_;  // ir::SingleLanes(f_), empty until SingleLane's first call
+    std::vector<uint32_t> useCount_;
+    std::vector<ir::ValueId> fusedStoreVal_;  // per store ValueId: fused PsqPackF64/F64ToBits/DoubleToSingle ValueId
+    std::vector<uint8_t> skipDef_;            // 1 when a def was fused into its single store use
+    uint16_t deferredVecRef_[16] = {};        // XMM regs kept alive between a skipped def and its fused store
     uint32_t edgeBytes_ = 0;  // byteStats: edge-move bytes emitted inside the current instruction
     bool stackCheckedAtEntry_ = false;
     bool failed_ = false;

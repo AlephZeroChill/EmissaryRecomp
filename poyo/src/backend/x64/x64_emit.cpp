@@ -274,6 +274,9 @@ void Emitter::BeginInstTemps(ValueId v, BlockId b) {
     }
     const uint32_t clobI = static_cast<uint32_t>(t_.clobberInt[static_cast<size_t>(in.op)]);
     const uint32_t clobV = static_cast<uint32_t>(t_.clobberVec[static_cast<size_t>(in.op)]);
+    for (int r = 0; r < 16; ++r)
+        if (deferredVecRef_[r]) liveV |= 1u << r;
+    if (v < fusedStoreVal_.size() && fusedStoreVal_[v] != kNoValue) mark(f_.insts[fusedStoreVal_[v]].a);
     iProtect_ = protI | clobI;
     iFree_ = kAllocIntMask & ~(liveI | iProtect_);
     iTaken_ = 0;
@@ -2228,6 +2231,218 @@ void Emitter::WriteStoreValue(const RegExp& at, const Src& sv, uint32_t size, bo
     }
 }
 
+void Emitter::EmitPshufbConst(const Xmm& dst, const Xmm& src, uint32_t constOff) {
+    if (cfg_.features.avx) {
+        ConstOp(constOff, [&](const Address& m) { g.vpshufb(dst, src, m); });
+    } else {
+        if (dst.getIdx() != src.getIdx()) g.movdqa(dst, src);
+        ConstOp(constOff, [&](const Address& m) { g.pshufb(dst, m); });
+    }
+}
+
+void Emitter::EmitPsqLoadFloatW0(const Xmm& dst, const Address& m64) {
+    if (cfg_.features.avx) {
+        g.vmovq(dst, m64);
+        EmitPshufbConst(dst, dst, kConstSwap32x4);
+        g.vcvtps2pd(dst, dst);
+    } else {
+        g.movq(dst, m64);
+        EmitPshufbConst(dst, dst, kConstSwap32x4);
+        g.cvtps2pd(dst, dst);
+    }
+}
+
+void Emitter::EmitSwap32x4Copy(const Xmm& tmp, const Address& dst, const Address& src, const Xmm* mask) {
+    if (cfg_.features.avx) {
+        g.vmovdqu(tmp, src);
+        if (mask) g.vpshufb(tmp, tmp, *mask);
+        else EmitPshufbConst(tmp, tmp, kConstSwap32x4);
+        g.vmovdqu(dst, tmp);
+    } else {
+        g.movdqu(tmp, src);
+        if (mask) g.pshufb(tmp, *mask);
+        else EmitPshufbConst(tmp, tmp, kConstSwap32x4);
+        g.movdqu(dst, tmp);
+    }
+}
+
+void Emitter::WriteFusedStoreValue(const RegExp& at, ValueId fv, const Xmm& t) {
+    const Inst& fin = f_.insts[fv];
+    const Src sx = Get(fin.a);
+    const bool avx = cfg_.features.avx;
+    if (fin.op == Op::PsqPackF64) {
+        if (avx) g.vcvtpd2ps(t, VRm(fin.a));
+        else g.cvtpd2ps(t, VRm(fin.a));
+        EmitPshufbConst(t, t, kConstSwap32x4);
+        if (avx) g.vmovq(qword[at], t);
+        else g.movq(qword[at], t);
+    } else if (fin.op == Op::F64ToBits) {
+        if (sx.kind == SrcKind::Reg) {
+            EmitPshufbConst(t, X(sx.reg), kConstSwap64x2);
+        } else {
+            if (avx) g.vmovq(t, CtxAddr(sx.disp, 64));
+            else g.movq(t, CtxAddr(sx.disp, 64));
+            EmitPshufbConst(t, t, kConstSwap64x2);
+        }
+        if (avx) g.vmovq(qword[at], t);
+        else g.movq(qword[at], t);
+    } else {
+        // DoubleToSingle (kFlagNoSnan): round double -> single, byte-swap 32 bits, store 4 bytes.
+        if (avx) {
+            if (sx.kind == SrcKind::Reg) {
+                g.vcvtsd2ss(t, X(sx.reg), X(sx.reg));
+            } else {
+                g.vxorpd(t, t, t);
+                g.vcvtsd2ss(t, t, CtxAddr(sx.disp, 64));
+            }
+        } else {
+            g.xorps(t, t);
+            if (sx.kind == SrcKind::Reg) g.cvtsd2ss(t, X(sx.reg));
+            else g.cvtsd2ss(t, CtxAddr(sx.disp, 64));
+        }
+        EmitPshufbConst(t, t, kConstSwap32x4);
+        if (avx) g.vmovd(dword[at], t);
+        else g.movd(dword[at], t);
+    }
+}
+
+void Emitter::LoadFusedStoreValToRax(ValueId fv) {
+    const Inst& fin = f_.insts[fv];
+    const Src sx = Get(fin.a);
+    if (fin.op == Op::F64ToBits) {
+        if (sx.kind == SrcKind::Reg) g.movq(rax, X(sx.reg));
+        else g.mov(rax, CtxAddr(sx.disp, 64));
+        return;
+    }
+    g.sub(rsp, 16);
+    g.movups(xword[rsp], xmm0);
+    if (fin.op == Op::PsqPackF64) {
+        if (sx.kind == SrcKind::Reg) g.cvtpd2ps(xmm0, X(sx.reg));
+        else g.cvtpd2ps(xmm0, CtxAddr(sx.disp, 128));
+        g.movq(rax, xmm0);
+        g.rol(rax, 32);
+    } else {
+        if (sx.kind == SrcKind::Reg) g.cvtsd2ss(xmm0, X(sx.reg));
+        else g.cvtsd2ss(xmm0, CtxAddr(sx.disp, 64));
+        g.movd(eax, xmm0);
+    }
+    g.movups(xmm0, xword[rsp]);
+    g.add(rsp, 16);
+}
+
+void Emitter::ScanBlockFusions(BlockId b) {
+    if (!cfg_.features.ssse3) return;
+    const auto& binsts = f_.blocks[b].insts;
+    const size_t n = binsts.size();
+    for (size_t i = 0; i < n; ++i) {
+        const ValueId v = binsts[i];
+        const Inst& in = f_.insts[v];
+        const bool isPack64 = in.op == Op::PsqPackF64 || in.op == Op::F64ToBits;
+        const bool isD2S = in.op == Op::DoubleToSingle && (in.flags & kFlagNoSnan);
+        if (!isPack64 && !isD2S) continue;
+        if (v >= useCount_.size() || useCount_[v] != 1) continue;
+        if (a_.loc[v].kind == LocKind::StateRemat) continue;
+        const ValueId x = in.a;
+        const Src sx = Get(x);
+        if (sx.kind == SrcKind::Imm) continue;
+        const Op wantStore = isPack64 ? Op::Store64 : Op::Store32;
+        const bool needsMxcsr = in.op == Op::PsqPackF64 || isD2S;
+        const Location& lx = a_.loc[x];
+        const int32_t xDisp = (lx.kind == LocKind::Spill || lx.kind == LocKind::StateRemat) ? MemDisp(lx) : 0;
+        const int32_t xBytes = TypeOf(x) == Type::V128 ? 16 : 8;
+        for (size_t j = i + 1; j < n; ++j) {
+            const ValueId u = binsts[j];
+            const Inst& uin = f_.insts[u];
+            if (uin.op == wantStore && uin.b == v && uin.a != v) {
+                if (!IsGuardedStore(uin)) {
+                    const Src sa = AddrSrc(uin.a);
+                    if (sa.kind == SrcKind::Imm && IsGatherPipeStore(env_.gatherPipe, static_cast<uint32_t>(sa.imm)))
+                        break;
+                }
+                fusedStoreVal_[u] = v;
+                skipDef_[v] = 1;
+                break;
+            }
+            // Reject if `u` could alter MXCSR (for rounding ops) or overwrite `x`'s location.
+            const uint8_t ufl = GetOpInfo(uin.op).flags;
+            if (needsMxcsr) {
+                if ((ufl & (kOpBarrier | kOpTerminator)) || uin.op == Op::CallHelper || uin.op == Op::Interp ||
+                    (uin.op == Op::StoreReg && uin.imm == static_cast<uint64_t>(Reg::Fpscr)))
+                    break;
+            }
+            if (lx.kind == LocKind::Vec) {
+                if (uin.op == Op::Call || uin.op == Op::CallIndirect || uin.op == Op::CallHelper ||
+                    uin.op == Op::Interp)
+                    break;
+                if (a_.loc[u].kind == LocKind::Vec && a_.loc[u].reg == lx.reg) break;
+                if (t_.clobberVec[static_cast<size_t>(uin.op)] & (uint64_t{1} << lx.reg)) break;
+            } else if (lx.kind == LocKind::Spill || lx.kind == LocKind::StateRemat) {
+                if (uin.op == Op::StoreReg && lx.kind == LocKind::StateRemat) {
+                    const Reg r = static_cast<Reg>(uin.imm);
+                    const int32_t rDisp = Disp(RegStateOffset(r));
+                    const Type rt = RegType(r);
+                    const int32_t rBytes = rt == Type::V128 ? 16 : (rt == Type::I64 ? 8 : 4);
+                    if (rDisp < xDisp + xBytes && xDisp < rDisp + rBytes) break;
+                }
+                const Location& lu = a_.loc[u];
+                if (lu.kind == lx.kind) {
+                    const int32_t uDisp = MemDisp(lu);
+                    const int32_t uBytes = TypeOf(u) == Type::V128 ? 16 : 8;
+                    if (uDisp < xDisp + xBytes && xDisp < uDisp + uBytes) break;
+                }
+            }
+        }
+    }
+}
+
+bool Emitter::TryEmitFusedLoadFp(ValueId loadV, ValueId fpV, BlockId b) {
+    const Inst& lin = f_.insts[loadV];
+    const Inst& fin = f_.insts[fpV];
+    const bool ok64 = lin.op == Op::Load64 && (fin.op == Op::PsqUnpackF64 || fin.op == Op::BitsToF64);
+    const bool ok32 = lin.op == Op::Load32 && fin.op == Op::SingleToDouble && (fin.flags & kFlagNoSnan);
+    if (!ok64 && !ok32) return false;
+    if (fin.a != loadV) return false;
+    BeginInstTemps(loadV, b);
+    if (a_.loc[fpV].kind == LocKind::Vec) {
+        const uint32_t bit = 1u << a_.loc[fpV].reg;
+        vProtect_ |= bit;
+        vFree_ &= ~bit;
+    }
+    const Xmm w = VRes(fpV);
+    const bool avx = cfg_.features.avx;
+    auto emitFrom = [&](const RegExp& at) {
+        if (fin.op == Op::PsqUnpackF64) {
+            EmitPsqLoadFloatW0(w, qword[at]);
+        } else if (fin.op == Op::BitsToF64) {
+            if (avx) g.vmovq(w, qword[at]);
+            else g.movq(w, qword[at]);
+            EmitPshufbConst(w, w, kConstSwap64x2);
+        } else {
+            if (avx) g.vmovd(w, dword[at]);
+            else g.movd(w, dword[at]);
+            EmitPshufbConst(w, w, kConstSwap32x4);
+            if (avx) g.vcvtss2sd(w, w, w);
+            else g.cvtss2sd(w, w);
+        }
+    };
+    if (IsGuardedLoad(lin)) {
+        const Reg64 tok = InReg(lin.a);
+        emitFrom(tok + static_cast<int32_t>(lin.imm));
+    } else {
+        const Src sa = AddrSrc(lin.a);
+        if (sa.kind == SrcKind::Imm) {
+            emitFrom(r15 + static_cast<int32_t>(sa.imm & kMask));
+        } else {
+            const Reg64 addr = (iFree_ & (1u << kRax)) ? rax : TakeI();
+            Canon(addr.cvt32(), lin.a, kMask);
+            emitFrom(r15 + addr);
+        }
+    }
+    VDone(fpV, w);
+    RestoreInstTemps();
+    return true;
+}
+
 void Emitter::CallStoreStubCold(ValueId v, uint32_t size, bool swap, int prepReg, int32_t gstoreRel, bool isGStore) {
     const Inst& si = f_.insts[v];
     const ColdSave cs = BeginColdSave(v, kClassicIntTemps, 0);
@@ -2244,7 +2459,12 @@ void Emitter::CallStoreStubCold(ValueId v, uint32_t size, bool swap, int prepReg
         else if (size == 4) g.bswap(eax);
         else g.bswap(rax);
     };
+    const ValueId fusedV = (prepReg < 0 && v < fusedStoreVal_.size()) ? fusedStoreVal_[v] : kNoValue;
     auto loadValToRax = [&] {
+        if (fusedV != kNoValue) {
+            LoadFusedStoreValToRax(fusedV);
+            return;
+        }
         if (prepReg >= 0) {
             if (prepReg != kRax) g.mov(rax, R64(prepReg));
             return;
@@ -2263,8 +2483,11 @@ void Emitter::CallStoreStubCold(ValueId v, uint32_t size, bool swap, int prepReg
             if (!swap) bswapRax();
         }
     };
-    const int valSrcReg =
-        prepReg >= 0 ? prepReg : (Get(si.b).kind == SrcKind::Reg ? static_cast<int>(Get(si.b).reg) : -1);
+    const int valSrcReg = fusedV != kNoValue ? -1
+                                             : (prepReg >= 0 ? prepReg
+                                                             : (Get(si.b).kind == SrcKind::Reg
+                                                                    ? static_cast<int>(Get(si.b).reg)
+                                                                    : -1));
     if (valSrcReg != kR11) {
         loadAddrToR11();
         loadValToRax();
@@ -2316,6 +2539,7 @@ void Emitter::EmitStore(ValueId v, uint32_t prepSize, int prepReg) {
         case Op::StoreRev64: size = 8; swap = false; break;
         default: Fatal("x64: EmitStore");
     }
+    const ValueId fusedV = (!prepSize && v < fusedStoreVal_.size()) ? fusedStoreVal_[v] : kNoValue;
     const Src sa = AddrSrc(in.a);
     const Src sv = prepSize ? Src{SrcKind::Reg, static_cast<uint8_t>(prepReg), 0, 0} : Get(in.b);
     Label& slow = NewLabel();
@@ -2323,8 +2547,9 @@ void Emitter::EmitStore(ValueId v, uint32_t prepSize, int prepReg) {
     const bool constAddr = sa.kind == SrcKind::Imm;
     const uint64_t imm64 = swap ? Bswap64(sv.imm) : sv.imm;
     const bool needValTmp =
-        sv.kind == SrcKind::Mem || (sv.kind == SrcKind::Reg && !cfg_.features.movbe && swap && size > 1) ||
-        (sv.kind == SrcKind::Imm && size == 8 && !FitsS32(imm64));
+        fusedV == kNoValue &&
+        (sv.kind == SrcKind::Mem || (sv.kind == SrcKind::Reg && !cfg_.features.movbe && swap && size > 1) ||
+         (sv.kind == SrcKind::Imm && size == 8 && !FitsS32(imm64)));
     const auto slowPath = [this, &slow, &done, v, size, swap, prepReg] {
         g.L(slow);
         CallStoreStubCold(v, size, swap, prepReg, 0, false);
@@ -2344,6 +2569,7 @@ void Emitter::EmitStore(ValueId v, uint32_t prepSize, int prepReg) {
         Cold(slowPath);
         return;
     }
+    const Xmm tv = fusedV != kNoValue ? TakeV() : xmm0;
     uint32_t cFirst = 0;
     Reg64 tAddr = rax;
     Reg64 tTmp = rcx;
@@ -2379,8 +2605,14 @@ void Emitter::EmitStore(ValueId v, uint32_t prepSize, int prepReg) {
         g.cmp(byte[r15 + tTmp + kPolicy], 0);
         JccCold(kNe, slow);
     }
-    if (constAddr) WriteStoreValue(r15 + static_cast<int32_t>(cFirst), sv, size, swap, tTmp);
-    else WriteStoreValue(r15 + tAddr, sv, size, swap, tTmp);
+    if (fusedV != kNoValue) {
+        if (constAddr) WriteFusedStoreValue(r15 + static_cast<int32_t>(cFirst), fusedV, tv);
+        else WriteFusedStoreValue(r15 + tAddr, fusedV, tv);
+    } else if (constAddr) {
+        WriteStoreValue(r15 + static_cast<int32_t>(cFirst), sv, size, swap, tTmp);
+    } else {
+        WriteStoreValue(r15 + tAddr, sv, size, swap, tTmp);
+    }
     // The dirty mark of the (one) 64-byte block.
     if (constAddr) {
         g.mov(byte[r15 + kDirty + static_cast<int32_t>(cFirst >> 6)], 1);
@@ -2398,12 +2630,20 @@ void Emitter::EmitPsqLoadFloat(ValueId v) {
     const Inst& in = f_.insts[v];
     const bool w = in.imm & 1;
     const Src sa = Get(in.a);
+    const Xmm x = VRes(v);
+    if (!w && cfg_.features.ssse3) {
+        const Reg64 t = sa.kind == SrcKind::Imm ? rax : TakeI();
+        if (sa.kind != SrcKind::Imm) Canon(t.cvt32(), in.a, kMask);
+        const int32_t c = static_cast<int32_t>(sa.imm & kMask);
+        EmitPsqLoadFloatW0(x, sa.kind == SrcKind::Imm ? qword[r15 + c] : qword[r15 + t]);
+        VDone(v, x);
+        return;
+    }
     const Reg64 t = TakeI();
     if (sa.kind != SrcKind::Imm) Canon(t.cvt32(), in.a, kMask);
     const int32_t c = static_cast<int32_t>(sa.imm & kMask);
     const Address m64 = sa.kind == SrcKind::Imm ? qword[r15 + c] : qword[r15 + t];
     const Address m32 = sa.kind == SrcKind::Imm ? dword[r15 + c] : dword[r15 + t];
-    const Xmm x = VRes(v);
     if (!w) {
         if (cfg_.features.movbe) {
             g.movbe(t, m64);
@@ -2587,16 +2827,23 @@ void Emitter::EmitGStore(ValueId v) {
     const int32_t rel = static_cast<int32_t>(in.imm);
     Label& slow = NewLabel();
     Label& done = NewLabel();
+    const ValueId fusedV = v < fusedStoreVal_.size() ? fusedStoreVal_[v] : kNoValue;
     const Src sv = Get(in.b);
     const uint64_t imm64 = swap ? Bswap64(sv.imm) : sv.imm;
     const bool needValTmp =
-        sv.kind == SrcKind::Mem || (sv.kind == SrcKind::Reg && !cfg_.features.movbe && swap && size > 1) ||
-        (sv.kind == SrcKind::Imm && size == 8 && !FitsS32(imm64));
+        fusedV == kNoValue &&
+        (sv.kind == SrcKind::Mem || (sv.kind == SrcKind::Reg && !cfg_.features.movbe && swap && size > 1) ||
+         (sv.kind == SrcKind::Imm && size == 8 && !FitsS32(imm64)));
     const Reg64 t = InReg(in.a);
     const Reg64 tVal = needValTmp ? TakeI() : rcx;
+    const Xmm tv = fusedV != kNoValue ? TakeV() : xmm0;
     g.test(t, t);
     JccCold(kS, slow);
-    WriteStoreValue(t + rel, sv, size, swap, tVal);
+    if (fusedV != kNoValue) {
+        WriteFusedStoreValue(t + rel, fusedV, tv);
+    } else {
+        WriteStoreValue(t + rel, sv, size, swap, tVal);
+    }
     g.L(done);
     Cold([this, &slow, &done, v, size, swap, rel] {
         g.L(slow);
@@ -2612,21 +2859,73 @@ void Emitter::EmitGStoreRun(BlockId b, ValueId tok, const ValueId* run, uint32_t
     Label& done = NewLabel();
     g.test(t, t);
     JccCold(kS, slow);
-    for (uint32_t k = 0; k < len; ++k) {
+    const bool ssse3 = cfg_.features.ssse3;
+    const bool avx = cfg_.features.avx;
+    auto isFused = [&](ValueId sv) { return sv < fusedStoreVal_.size() && fusedStoreVal_[sv] != kNoValue; };
+    auto matchMem32x4 = [&](uint32_t idx, int32_t& rel0, int32_t& disp0) -> bool {
+        if (!ssse3 || idx + 4 > len) return false;
+        const ValueId v0 = run[idx];
+        const Inst& i0 = f_.insts[v0];
+        if (i0.op != Op::Store32 || isFused(v0)) return false;
+        const Src s0 = Get(i0.b);
+        if (s0.kind != SrcKind::Mem) return false;
+        rel0 = static_cast<int32_t>(i0.imm);
+        disp0 = s0.disp;
+        for (uint32_t j = 1; j < 4; ++j) {
+            const ValueId vj = run[idx + j];
+            const Inst& ij = f_.insts[vj];
+            if (ij.op != Op::Store32 || isFused(vj)) return false;
+            if (static_cast<int32_t>(ij.imm) != rel0 + static_cast<int32_t>(4 * j)) return false;
+            const Src sj = Get(ij.b);
+            if (sj.kind != SrcKind::Mem || sj.disp != disp0 + static_cast<int32_t>(4 * j)) return false;
+        }
+        return true;
+    };
+    for (uint32_t k = 0; k < len;) {
+        // SSSE3/AVX 16-byte contiguous State::gpr / CTX memory store batch (_savegpr / stmw).
+        int32_t rel0 = 0, disp0 = 0;
+        if (matchMem32x4(k, rel0, disp0)) {
+            uint32_t chunks = 1;
+            int32_t rTmp = 0, dTmp = 0;
+            while (matchMem32x4(k + 4 * chunks, rTmp, dTmp)) ++chunks;
+            BeginInstTemps(run[k], b);
+            const Xmm xv = TakeV();
+            const bool hoistMask = chunks >= 2 && vFree_ != 0;
+            Xmm xm = Xmm(0);
+            if (hoistMask) {
+                xm = TakeV();
+                if (avx) ConstOp(kConstSwap32x4, [&](const Address& m) { g.vmovdqu(xm, m); });
+                else ConstOp(kConstSwap32x4, [&](const Address& m) { g.movdqu(xm, m); });
+            }
+            for (uint32_t c = 0; c < chunks; ++c) {
+                matchMem32x4(k + 4 * c, rTmp, dTmp);
+                EmitSwap32x4Copy(xv, xword[t + rTmp], CtxAddr(dTmp, 128), hoistMask ? &xm : nullptr);
+            }
+            RestoreInstTemps();
+            k += 4 * chunks;
+            continue;
+        }
         const ValueId v = run[k];
         const Inst& in = f_.insts[v];
         const uint32_t size = StoreBytes(in.op);
         const bool swap = in.op != Op::StoreRev16 && in.op != Op::StoreRev32 && in.op != Op::StoreRev64;
         const int32_t rel = static_cast<int32_t>(in.imm);
-        const Src sv = Get(in.b);
-        const uint64_t imm64 = swap ? Bswap64(sv.imm) : sv.imm;
-        const bool needValTmp =
-            sv.kind == SrcKind::Mem || (sv.kind == SrcKind::Reg && !cfg_.features.movbe && swap && size > 1) ||
-            (sv.kind == SrcKind::Imm && size == 8 && !FitsS32(imm64));
+        const ValueId fusedV = v < fusedStoreVal_.size() ? fusedStoreVal_[v] : kNoValue;
         BeginInstTemps(v, b);
-        const Reg64 tVal = needValTmp ? TakeI() : rcx;
-        WriteStoreValue(t + rel, sv, size, swap, tVal);
+        if (fusedV != kNoValue) {
+            const Xmm tv = TakeV();
+            WriteFusedStoreValue(t + rel, fusedV, tv);
+        } else {
+            const Src sv = Get(in.b);
+            const uint64_t imm64 = swap ? Bswap64(sv.imm) : sv.imm;
+            const bool needValTmp =
+                sv.kind == SrcKind::Mem || (sv.kind == SrcKind::Reg && !cfg_.features.movbe && swap && size > 1) ||
+                (sv.kind == SrcKind::Imm && size == 8 && !FitsS32(imm64));
+            const Reg64 tVal = needValTmp ? TakeI() : rcx;
+            WriteStoreValue(t + rel, sv, size, swap, tVal);
+        }
         RestoreInstTemps();
+        ++k;
     }
     g.L(done);
     std::vector<ValueId> members(run, run + len);
@@ -2634,6 +2933,7 @@ void Emitter::EmitGStoreRun(BlockId b, ValueId tok, const ValueId* run, uint32_t
         g.L(slow);
         uint64_t runOps = uint64_t{1} << tokReg;
         for (ValueId v : members) {
+            if (v < fusedStoreVal_.size() && fusedStoreVal_[v] != kNoValue) continue;
             const ValueId bv = f_.insts[v].b;
             if (bv < a_.loc.size() && a_.loc[bv].kind == LocKind::Int) runOps |= uint64_t{1} << a_.loc[bv].reg;
         }
@@ -2662,26 +2962,31 @@ void Emitter::EmitGStoreRun(BlockId b, ValueId tok, const ValueId* run, uint32_t
             if ((saveInt >> tokReg) & 1) g.mov(r11d, dword[rsp + savedOff(tokReg)]);
             else g.mov(r11d, R32(tokReg));
             if (rel) g.add(r11d, rel);
-            const Src svv = Get(si.b);
-            if (svv.kind == SrcKind::Imm) {
-                uint64_t x = svv.imm;
-                if (size < 8) x &= (uint64_t{1} << (8 * size)) - 1;
-                if (!swap)
-                    x = size == 2 ? Bswap16(static_cast<uint16_t>(x))
-                                  : size == 4 ? Bswap32(static_cast<uint32_t>(x)) : Bswap64(x);
-                if (size == 8) g.mov(rax, x);
-                else g.mov(eax, static_cast<uint32_t>(x));
+            const ValueId fusedV = v < fusedStoreVal_.size() ? fusedStoreVal_[v] : kNoValue;
+            if (fusedV != kNoValue) {
+                LoadFusedStoreValToRax(fusedV);
             } else {
-                if (svv.kind == SrcKind::Reg && ((saveInt >> svv.reg) & 1)) {
-                    if (size == 8) g.mov(rax, qword[rsp + savedOff(svv.reg)]);
-                    else g.mov(eax, dword[rsp + savedOff(svv.reg)]);
+                const Src svv = Get(si.b);
+                if (svv.kind == SrcKind::Imm) {
+                    uint64_t x = svv.imm;
+                    if (size < 8) x &= (uint64_t{1} << (8 * size)) - 1;
+                    if (!swap)
+                        x = size == 2 ? Bswap16(static_cast<uint16_t>(x))
+                                      : size == 4 ? Bswap32(static_cast<uint32_t>(x)) : Bswap64(x);
+                    if (size == 8) g.mov(rax, x);
+                    else g.mov(eax, static_cast<uint32_t>(x));
                 } else {
-                    LoadI(rax, si.b);
-                }
-                if (!swap) {
-                    if (size == 2) g.rol(ax, 8);
-                    else if (size == 4) g.bswap(eax);
-                    else g.bswap(rax);
+                    if (svv.kind == SrcKind::Reg && ((saveInt >> svv.reg) & 1)) {
+                        if (size == 8) g.mov(rax, qword[rsp + savedOff(svv.reg)]);
+                        else g.mov(eax, dword[rsp + savedOff(svv.reg)]);
+                    } else {
+                        LoadI(rax, si.b);
+                    }
+                    if (!swap) {
+                        if (size == 2) g.rol(ax, 8);
+                        else if (size == 4) g.bswap(eax);
+                        else g.bswap(rax);
+                    }
                 }
             }
             const HelperStub stub =
@@ -2701,6 +3006,30 @@ bool Emitter::Run(std::string* error) {
     g.setDefaultJmpNEAR(true);
     labels_.resize(f_.blocks.size());
     const std::vector<BlockId>& order = a_.order;
+    if (cfg_.features.ssse3) {
+        useCount_.assign(f_.insts.size(), 0);
+        fusedStoreVal_.assign(f_.insts.size(), kNoValue);
+        skipDef_.assign(f_.insts.size(), 0);
+        for (BlockId b : order) {
+            const auto& bi = f_.blocks[b].insts;
+            const size_t np = f_.blocks[b].preds.size();
+            for (ValueId v : bi) {
+                const Inst& in = f_.insts[v];
+                if (in.op == Op::Phi) {
+                    if (a_.loc[v].kind == LocKind::None) continue;
+                    for (size_t pi = 0; pi < np; ++pi) {
+                        const ValueId a = f_.phiArgs[in.imm + pi];
+                        if (a < useCount_.size()) ++useCount_[a];
+                    }
+                    continue;
+                }
+                ValueId ops[3];
+                const uint32_t n = ValueOperands(in, ops);
+                for (uint32_t k = 0; k < n; ++k)
+                    if (ops[k] < useCount_.size()) ++useCount_[ops[k]];
+            }
+        }
+    }
     // Check host stack headroom once at region entry when the region has >= 2 call sites, amortizing per-call checks.
     if (!env_.isOriginal && guest::IsFetchable(f_.entryPc)) {
         uint32_t callSites = 0;
@@ -2727,22 +3056,117 @@ bool Emitter::Run(std::string* error) {
             });
         }
     }
+    auto isZeroEmit = [&](ValueId ev) -> bool {
+        const Inst& ein = f_.insts[ev];
+        if (ein.op == Op::Phi) return true;
+        if (ev < skipDef_.size() && skipDef_[ev]) return true;
+        if (!HasEffect(ein)) {
+            const LocKind k = a_.loc[ev].kind;
+            if (k == LocKind::None || k == LocKind::Remat) return true;
+            if (k == LocKind::StateRemat && ein.op == Op::LoadReg) return true;
+        }
+        return false;
+    };
+    auto releaseFusedStore = [&](ValueId sv) {
+        if (sv < fusedStoreVal_.size() && fusedStoreVal_[sv] != kNoValue) {
+            const ValueId x = f_.insts[fusedStoreVal_[sv]].a;
+            if (a_.loc[x].kind == LocKind::Vec) --deferredVecRef_[a_.loc[x].reg];
+        }
+    };
     for (size_t i = 0; i < order.size() && !failed_; ++i) {
         const BlockId b = order[i];
         const BlockId next = i + 1 < order.size() ? order[i + 1] : kNoBlock;
+        std::memset(deferredVecRef_, 0, sizeof deferredVecRef_);
+        ScanBlockFusions(b);
         g.L(labels_[b]);
         const auto& binsts = f_.blocks[b].insts;
         for (size_t ii = 0; ii < binsts.size() && !failed_; ++ii) {
             const ValueId v = binsts[ii];
             const Inst& in = f_.insts[v];
             if (in.op == Op::Phi) continue;
+            if (v < skipDef_.size() && skipDef_[v]) {
+                const ValueId x = in.a;
+                if (a_.loc[x].kind == LocKind::Vec) ++deferredVecRef_[a_.loc[x].reg];
+                continue;
+            }
             if (!HasEffect(in)) {
                 const LocKind k = a_.loc[v].kind;
                 if (k == LocKind::None || k == LocKind::Remat) continue;
                 if (k == LocKind::StateRemat && in.op == Op::LoadReg) continue;  // State already holds it
             }
+            // SSSE3/AVX 16-byte contiguous guarded Load32 -> State::gpr batch (_restgpr / lmw).
+            if (cfg_.features.ssse3 && IsGuardedLoad(in) && in.op == Op::Load32 && a_.loc[in.a].kind == LocKind::Int &&
+                a_.loc[v].kind == LocKind::StateRemat && ii + 4 <= binsts.size()) {
+                const int32_t rel0 = static_cast<int32_t>(in.imm);
+                const int32_t disp0 = MemDisp(a_.loc[v]);
+                bool ok = true;
+                for (size_t j = 1; j < 4; ++j) {
+                    const ValueId ev = binsts[ii + j];
+                    const Inst& ein = f_.insts[ev];
+                    if (!IsGuardedLoad(ein) || ein.op != Op::Load32 || ein.a != in.a ||
+                        static_cast<int32_t>(ein.imm) != rel0 + static_cast<int32_t>(4 * j) ||
+                        a_.loc[ev].kind != LocKind::StateRemat ||
+                        MemDisp(a_.loc[ev]) != disp0 + static_cast<int32_t>(4 * j)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    const uint32_t before = Pos();
+                    edgeBytes_ = 0;
+                    curOp_ = Op::Load32;
+                    BeginInstTemps(v, b);
+                    for (size_t j = 1; j < 4; ++j) {
+                        const ValueId ev = binsts[ii + j];
+                        if (ev < a_.liveAcross.size()) {
+                            const uint32_t lv = static_cast<uint32_t>(a_.liveAcross[ev].vecRegs);
+                            vProtect_ |= lv;
+                            vFree_ &= ~lv;
+                        }
+                    }
+                    const Reg64 tok = R64(a_.loc[in.a].reg);
+                    const Xmm xv = TakeV();
+                    EmitSwap32x4Copy(xv, CtxAddr(disp0, 128), xword[tok + rel0]);
+                    RestoreInstTemps();
+                    if (cfg_.byteStats) (*cfg_.byteStats)[static_cast<size_t>(Op::Load32)] += Pos() - before - edgeBytes_;
+                    ii += 3;
+                    continue;
+                }
+            }
+            auto deferSkipped = [&](size_t from, size_t to) {
+                for (size_t s = from; s < to; ++s) {
+                    const ValueId sv = binsts[s];
+                    if (sv < skipDef_.size() && skipDef_[sv]) {
+                        const ValueId x = f_.insts[sv].a;
+                        if (a_.loc[x].kind == LocKind::Vec) ++deferredVecRef_[a_.loc[x].reg];
+                    }
+                }
+            };
+            // SSSE3/AVX fused single-use Load64 -> PsqUnpackF64 / BitsToF64 or Load32 -> SingleToDouble(nosnan).
+            if (cfg_.features.ssse3 && (in.op == Op::Load64 || in.op == Op::Load32) && v < useCount_.size() &&
+                useCount_[v] == 1 && a_.loc[v].kind != LocKind::StateRemat) {
+                size_t jj = ii + 1;
+                while (jj < binsts.size() && isZeroEmit(binsts[jj])) ++jj;
+                if (jj < binsts.size()) {
+                    const ValueId u = binsts[jj];
+                    const Inst& uin = f_.insts[u];
+                    const bool ok =
+                        (in.op == Op::Load64 && (uin.op == Op::PsqUnpackF64 || uin.op == Op::BitsToF64) && uin.a == v) ||
+                        (in.op == Op::Load32 && uin.op == Op::SingleToDouble && (uin.flags & kFlagNoSnan) && uin.a == v);
+                    if (ok) {
+                        deferSkipped(ii + 1, jj);
+                        const uint32_t before = Pos();
+                        edgeBytes_ = 0;
+                        curOp_ = uin.op;
+                        TryEmitFusedLoadFp(v, u, b);
+                        if (cfg_.byteStats) (*cfg_.byteStats)[static_cast<size_t>(uin.op)] += Pos() - before - edgeBytes_;
+                        ii = jj;
+                        continue;
+                    }
+                }
+            }
             // Coalesced consecutive guarded Store* run sharing one StoreGuard token: one test+js covers the whole run.
-            // Skip zero-emission instructions (Remat constants, dead ops) between stores so constant runs coalesce too.
+            // Skip zero-emission instructions (Remat constants, dead ops, fused store defs) between stores.
             if (IsGuardedStore(in) && a_.loc[in.a].kind == LocKind::Int) {
                 std::vector<ValueId> srun;
                 srun.push_back(v);
@@ -2755,19 +3179,19 @@ bool Emitter::Run(std::string* error) {
                         srun.push_back(ev);
                         ++end;
                         lastStoreEnd = end;
-                    } else if (!HasEffect(ein) &&
-                               (a_.loc[ev].kind == LocKind::None || a_.loc[ev].kind == LocKind::Remat ||
-                                (a_.loc[ev].kind == LocKind::StateRemat && ein.op == Op::LoadReg))) {
+                    } else if (isZeroEmit(ev)) {
                         ++end;
                     } else {
                         break;
                     }
                 }
                 if (srun.size() >= 2) {
+                    deferSkipped(ii + 1, lastStoreEnd);
                     const uint32_t before = Pos();
                     edgeBytes_ = 0;
                     curOp_ = in.op;
                     EmitGStoreRun(b, in.a, srun.data(), static_cast<uint32_t>(srun.size()));
+                    for (ValueId sv : srun) releaseFusedStore(sv);
                     if (cfg_.byteStats) (*cfg_.byteStats)[static_cast<size_t>(in.op)] += Pos() - before - edgeBytes_;
                     ii = lastStoreEnd - 1;
                     continue;
@@ -2778,6 +3202,7 @@ bool Emitter::Run(std::string* error) {
             curOp_ = in.op;
             EmitInst(v, b, next);
             RestoreInstTemps();
+            releaseFusedStore(v);
             if (cfg_.byteStats) (*cfg_.byteStats)[static_cast<size_t>(in.op)] += Pos() - before - edgeBytes_;
         }
     }

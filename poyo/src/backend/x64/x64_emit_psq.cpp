@@ -83,8 +83,8 @@ void IntPair(CodeGenerator& g, const Xmm& x, const Xmm& t, const Xmm* f, bool w,
 // The quantized integer(s) of the singles in x (W=1: lane 0; W=0: lanes 0 and 1), already rounded from the register,
 // into `dst` as the value to store in host order (big-endian meaning: the first element in the high bytes). f: the
 // single factor 2^scale (broadcast for W=0), or null for scale 0. t, t2: scratch xmms. Returns the store size.
-uint32_t Quantize(CodeGenerator& g, const Xmm& x, const Xmm* f, const Xmm& t, const Xmm& t2, uint32_t type, bool w,
-                  const Reg64& dst = r11, const Reg32& immTmp = eax) {
+uint32_t Quantize(CodeGenerator& g, const CpuFeatures& cpu, const Xmm& x, const Xmm* f, const Xmm& t, const Xmm& t2,
+                  uint32_t type, bool w, const Reg64& dst = r11, const Reg32& immTmp = eax) {
     const uint32_t size = kElemSize[type];
     const Reg32 dst32 = dst.cvt32();
     const int did = dst.getIdx();
@@ -123,12 +123,17 @@ uint32_t Quantize(CodeGenerator& g, const Xmm& x, const Xmm* f, const Xmm& t, co
             g.packssdw(x, x);
             g.packuswb(x, x);
             break;
-        default:  // u16: the lanes are <= 65535 already; clamp below at 0, then gather words 0 and 2
-            g.movdqa(t, x);
-            g.pxor(t2, t2);
-            g.pcmpgtd(t, t2);
-            g.pand(x, t);
-            g.pshuflw(x, x, 0x08);
+        default:  // u16: the lanes are <= 65535 already; SSE4.1 packusdw saturates < 0 to 0 and gathers words 0 & 2
+            if (cpu.sse41) {
+                if (cpu.avx) g.vpackusdw(x, x, x);
+                else g.packusdw(x, x);
+            } else {
+                g.movdqa(t, x);
+                g.pxor(t2, t2);
+                g.pcmpgtd(t, t2);
+                g.pand(x, t);
+                g.pshuflw(x, x, 0x08);
+            }
             break;
     }
     g.movd(dst32, x);
@@ -208,14 +213,18 @@ void Emitter::EmitPsqLoadNative(ValueId v) {
     Label& done = NewLabel();
     g.test(tGqr.cvt32(), 0x70000);
     JccCold(5, cold);  // jnz
-    FloatLoadBits(g, r15 + tAddr, w, movbe, tGqr);
-    if (!w) {
-        g.movq(x, tGqr);
-        g.cvtps2pd(x, x);
+    if (!w && cfg_.features.ssse3) {
+        EmitPsqLoadFloatW0(x, qword[r15 + tAddr]);
     } else {
-        g.movd(x, tGqr.cvt32());
-        g.cvtss2sd(x, x);
-        ConstOp(kConstOne, [&](const Address& a) { g.unpcklpd(x, a); });
+        FloatLoadBits(g, r15 + tAddr, w, movbe, tGqr);
+        if (!w) {
+            g.movq(x, tGqr);
+            g.cvtps2pd(x, x);
+        } else {
+            g.movd(x, tGqr.cvt32());
+            g.cvtss2sd(x, x);
+            ConstOp(kConstOne, [&](const Address& a) { g.unpcklpd(x, a); });
+        }
     }
     g.L(done);
     VDone(v, x);
@@ -262,13 +271,13 @@ void Emitter::EmitPsqStoreNative(ValueId v) {
         }
         uint32_t size;
         if (scale == 0) {
-            size = Quantize(g, t0, nullptr, t1, t2, type, w, tPrep, tImm.cvt32());
+            size = Quantize(g, cfg_.features, t0, nullptr, t1, t2, type, w, tPrep, tImm.cvt32());
         } else {
             const Xmm t3 = TakeV();
             g.mov(tImm.cvt32(), QuantBitsF(scale));
             g.movd(t3, tImm.cvt32());
             if (!w) g.shufps(t3, t3, 0);
-            size = Quantize(g, t0, &t3, t1, t2, type, w, tPrep, tImm.cvt32());
+            size = Quantize(g, cfg_.features, t0, &t3, t1, t2, type, w, tPrep, tImm.cvt32());
         }
         // Release tImm before EmitStore so EmitStore has more free temps (only tPrep carries the value into EmitStore).
         if (iSavedCount_ == 0) {
@@ -511,7 +520,7 @@ void EmitPsqStubs(Asm& s, const CpuFeatures& cpu, uint32_t helpers[kStubCount]) 
             for (int k = 0; k < 4; ++k) {
                 g.L(perType[k]);
                 g.mov(ecx, r11d);  // keep the address (Quantize writes r11)
-                const uint32_t size = Quantize(g, xmm0, nullptr, xmm1, xmm2, types[k], w);
+                const uint32_t size = Quantize(g, cpu, xmm0, nullptr, xmm1, xmm2, types[k], w);
                 g.mov(rax, r11);
                 g.mov(r11d, ecx);
                 g.jmp(store[size == 1 ? 0 : size == 2 ? 1 : 2]);

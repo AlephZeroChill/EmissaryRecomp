@@ -619,6 +619,16 @@ void CodeWriter::EmitSse(uint8_t prefix, uint8_t op, uint8_t reg, const Rm& rm, 
     EmitModRm(reg, rm);
 }
 
+void CodeWriter::EmitSse38(uint8_t prefix, uint8_t op, uint8_t reg, const Rm& rm) noexcept {
+    tw_.Ensure(16);
+    if (prefix) tw_.U8(prefix);
+    EmitRex(false, reg, rm);
+    tw_.U8(0x0F);
+    tw_.U8(0x38);
+    tw_.U8(op);
+    EmitModRm(reg, rm);
+}
+
 void CodeWriter::EmitSseImm(uint8_t prefix, uint8_t op, uint8_t reg, const Rm& rm, uint8_t imm) noexcept {
     tw_.Ensure(16);
     if (prefix) tw_.U8(prefix);

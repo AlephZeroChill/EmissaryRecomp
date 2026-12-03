@@ -161,6 +161,12 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         put2(kConstOne, 0x3FF0000000000000ull);
         std::memcpy(d + kConstFrsqrteTable, isa::kFrsqrteTable, sizeof isa::kFrsqrteTable);
         std::memcpy(d + kConstFresTable, isa::kFresTable, sizeof isa::kFresTable);
+        const uint64_t low64Ones[2] = {0xFFFFFFFFFFFFFFFFull, 0ull};
+        std::memcpy(d + kConstLow64Ones, low64Ones, 16);
+        static constexpr uint8_t kSwap32x4[16] = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+        static constexpr uint8_t kSwap64x2[16] = {7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8};
+        std::memcpy(d + kConstSwap32x4, kSwap32x4, 16);
+        std::memcpy(d + kConstSwap64x2, kSwap64x2, 16);
     }
 
     CodeWriter gen(16384);

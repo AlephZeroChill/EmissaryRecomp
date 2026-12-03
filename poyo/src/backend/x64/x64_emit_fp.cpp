@@ -111,7 +111,7 @@ bool Emitter::EmitFpNative(ValueId v) {
             }
         }
     };
-    // Scalar c rounded to 25 bits, in a fresh temp.
+    // Scalar c rounded to 25 bits, in a fresh temp. Stays in XMM (paddq/pand or vpaddq/vpand) to avoid GPR crossings.
     auto force25Scalar = [&](ValueId c) -> Xmm {
         const Src s = Get(c);
         const Xmm t = TakeV();
@@ -119,12 +119,13 @@ bool Emitter::EmitFpNative(ValueId v) {
             MaterializeF64(t, Force25(s.imm));
             return t;
         }
-        const Reg64 ti = TakeI();
-        if (s.kind == SrcKind::Reg) g.movq(ti, X(s.reg));
-        else g.mov(ti, CtxAddr(s.disp, 64));
-        g.add(ti, 0x8000000);
-        g.and_(ti, 0xF0000000u);  // sign-extended: ~(2^28 - 1)
-        g.movq(t, ti);
+        if (cpu.avx && s.kind == SrcKind::Reg) {
+            ConstOp(kConstBit27, [&](const Address& m) { g.vpaddq(t, X(s.reg), m); });
+            ConstOp(kConstMaskF0, [&](const Address& m) { g.vpand(t, t, m); });
+            return t;
+        }
+        LoadV(t, c);
+        force25(t);
         return t;
     };
     switch (in.op) {
@@ -502,13 +503,13 @@ void Emitter::EmitFma(ValueId v, bool single, bool packed) {
         const Src s = Get(in.b);
         if (s.kind == SrcKind::Imm) {
             MaterializeF64(w, Force25(s.imm));
+        } else if (s.kind == SrcKind::Reg) {
+            ConstOp(kConstBit27, [&](const Address& m) { g.vpaddq(w, X(s.reg), m); });
+            ConstOp(kConstMaskF0, [&](const Address& m) { g.vpand(w, w, m); });
         } else {
-            const Reg64 ti = TakeI();
-            if (s.kind == SrcKind::Reg) g.movq(ti, X(s.reg));
-            else g.mov(ti, CtxAddr(s.disp, 64));
-            g.add(ti, 0x8000000);
-            g.and_(ti, 0xF0000000u);  // sign-extended: ~(2^28 - 1)
-            g.movq(w, ti);
+            LoadV(w, in.b);
+            ConstOp(kConstBit27, [&](const Address& m) { g.vpaddq(w, w, m); });
+            ConstOp(kConstMaskF0, [&](const Address& m) { g.vpand(w, w, m); });
         }
     } else {
         LoadV(w, in.b);
@@ -545,9 +546,7 @@ void Emitter::EmitFma(ValueId v, bool single, bool packed) {
         if (packed) {
             g.vptest(t, t);
         } else {
-            const Reg64 ti = TakeI();
-            g.vmovmskps(ti.cvt32(), t);
-            g.test(R8(ti.getIdx()), 3);
+            ConstOp(kConstLow64Ones, [&](const Address& m) { g.vptest(t, m); });
         }
         JccCold(5, cold);  // jnz
     } else {

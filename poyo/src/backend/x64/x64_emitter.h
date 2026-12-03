@@ -385,7 +385,7 @@ public:
     void setne(Reg8 d) noexcept { setcc(kNe, d); }
     void setg(Reg8 d) noexcept { setcc(kG, d); }
 
-    // Legacy SSE2 / SSE3 / SSE4.1 (128-bit XMM & scalar).
+    // Legacy SSE2 / SSE3 / SSSE3 / SSE4.1 (128-bit XMM & scalar).
     void movsd(Xmm d, const Rm& s) noexcept { EmitSse(0xF2, 0x10, d.id, s); }
     void movsd(Mem d, Xmm s) noexcept { EmitSse(0xF2, 0x11, s.id, d); }
     void movaps(Xmm d, const Rm& s) noexcept { EmitSse(0x00, 0x28, d.id, s); }
@@ -396,6 +396,8 @@ public:
     void movups(Mem d, Xmm s) noexcept { EmitSse(0x00, 0x11, s.id, d); }
     void movdqa(Xmm d, const Rm& s) noexcept { EmitSse(0x66, 0x6F, d.id, s); }
     void movdqa(Mem d, Xmm s) noexcept { EmitSse(0x66, 0x7F, s.id, d); }
+    void movdqu(Xmm d, const Rm& s) noexcept { EmitSse(0xF3, 0x6F, d.id, s); }
+    void movdqu(Mem d, Xmm s) noexcept { EmitSse(0xF3, 0x7F, s.id, d); }
     void movddup(Xmm d, const Rm& s) noexcept { EmitSse(0xF2, 0x12, d.id, s); }
     void movhlps(Xmm d, Xmm s) noexcept { EmitSse(0x00, 0x12, d.id, s); }
     void movhpd(Xmm d, Mem s) noexcept { EmitSse(0x66, 0x16, d.id, s); }
@@ -435,8 +437,10 @@ public:
     void paddq(Xmm d, const Rm& s) noexcept { EmitSse(0x66, 0xD4, d.id, s); }
     void pcmpgtd(Xmm d, const Rm& s) noexcept { EmitSse(0x66, 0x66, d.id, s); }
     void packssdw(Xmm d, const Rm& s) noexcept { EmitSse(0x66, 0x6B, d.id, s); }
+    void packusdw(Xmm d, const Rm& s) noexcept { EmitSse38(0x66, 0x2B, d.id, s); }  // SSE4.1
     void packsswb(Xmm d, const Rm& s) noexcept { EmitSse(0x66, 0x63, d.id, s); }
     void packuswb(Xmm d, const Rm& s) noexcept { EmitSse(0x66, 0x67, d.id, s); }
+    void pshufb(Xmm d, const Rm& s) noexcept { EmitSse38(0x66, 0x00, d.id, s); }  // SSSE3
     void unpcklpd(Xmm d, const Rm& s) noexcept { EmitSse(0x66, 0x14, d.id, s); }
     void unpckhpd(Xmm d, const Rm& s) noexcept { EmitSse(0x66, 0x15, d.id, s); }
     void shufpd(Xmm d, const Rm& s, uint8_t imm) noexcept { EmitSseImm(0x66, 0xC6, d.id, s, imm); }
@@ -458,6 +462,12 @@ public:
 
     // VEX-encoded AVX / AVX2 / FMA3 (128-bit XMM & scalar).
     void vmovsd(Xmm d, Xmm s1, Xmm s2) noexcept { EmitVex(kPpF2, kMap0F, false, s1.id, 0x10, d.id, s2); }
+    void vmovdqu(Xmm d, const Rm& s) noexcept { EmitVex(kPpF3, kMap0F, false, 0, 0x6F, d.id, s); }
+    void vmovdqu(Mem d, Xmm s) noexcept { EmitVex(kPpF3, kMap0F, false, 0, 0x7F, s.id, d); }
+    void vmovd(Xmm d, const Rm& s) noexcept { EmitVex(kPp66, kMap0F, false, 0, 0x6E, d.id, s); }
+    void vmovd(Mem d, Xmm s) noexcept { EmitVex(kPp66, kMap0F, false, 0, 0x7E, s.id, d); }
+    void vmovq(Xmm d, Mem s) noexcept { EmitVex(kPpF3, kMap0F, false, 0, 0x7E, d.id, s); }
+    void vmovq(Mem d, Xmm s) noexcept { EmitVex(kPp66, kMap0F, false, 0, 0xD6, s.id, d); }
     void vmovddup(Xmm d, const Rm& s) noexcept { EmitVex(kPpF2, kMap0F, false, 0, 0x12, d.id, s); }
     void vmovlpd(Xmm d, Xmm s1, Mem s2) noexcept { EmitVex(kPp66, kMap0F, false, s1.id, 0x12, d.id, s2); }
     void vmovhpd(Xmm d, Xmm s1, Mem s2) noexcept { EmitVex(kPp66, kMap0F, false, s1.id, 0x16, d.id, s2); }
@@ -481,6 +491,8 @@ public:
     void vpcmpeqd(Xmm d, Xmm s1, const Rm& s2) noexcept { EmitVex(kPp66, kMap0F, false, s1.id, 0x76, d.id, s2); }
     void vpcmpeqq(Xmm d, Xmm s1, const Rm& s2) noexcept { EmitVex(kPp66, kMap0F38, false, s1.id, 0x29, d.id, s2); }
     void vpcmpgtq(Xmm d, Xmm s1, const Rm& s2) noexcept { EmitVex(kPp66, kMap0F38, false, s1.id, 0x37, d.id, s2); }
+    void vpshufb(Xmm d, Xmm s1, const Rm& s2) noexcept { EmitVex(kPp66, kMap0F38, false, s1.id, 0x00, d.id, s2); }
+    void vpackusdw(Xmm d, Xmm s1, const Rm& s2) noexcept { EmitVex(kPp66, kMap0F38, false, s1.id, 0x2B, d.id, s2); }
     void vptest(Xmm d, const Rm& s) noexcept { EmitVex(kPp66, kMap0F38, false, 0, 0x17, d.id, s); }
     void vpsllq(Xmm d, Xmm s, uint8_t imm) noexcept { EmitVexImm(kPp66, kMap0F, false, d.id, 0x73, 6, s, imm); }
     void vpsrlq(Xmm d, Xmm s, uint8_t imm) noexcept { EmitVexImm(kPp66, kMap0F, false, d.id, 0x73, 2, s, imm); }
@@ -538,6 +550,7 @@ private:
     void EmitShiftCl(uint8_t digit, Gpr dst) noexcept;
     void EmitShiftImm(uint8_t digit, Gpr dst, uint8_t imm) noexcept;
     void EmitSse(uint8_t prefix, uint8_t op, uint8_t reg, const Rm& rm, bool w = false) noexcept;
+    void EmitSse38(uint8_t prefix, uint8_t op, uint8_t reg, const Rm& rm) noexcept;
     void EmitSseImm(uint8_t prefix, uint8_t op, uint8_t reg, const Rm& rm, uint8_t imm) noexcept;
     void EmitVex(uint8_t pp, uint8_t map, bool w, uint8_t vvvv, uint8_t op, uint8_t reg, const Rm& rm) noexcept;
     void EmitVexImm(uint8_t pp, uint8_t map, bool w, uint8_t vvvv, uint8_t op, uint8_t reg, const Rm& rm,
