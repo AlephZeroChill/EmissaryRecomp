@@ -123,8 +123,12 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
     if (EfbCopyPagesTouched(addr, size)) {
         InvalidateEfbCopyDestinationsForRange(addr, size);
     }
-    if (GxGuestWrite::AnyTracked(addr, size)) {
+    const bool texTouched = GxGuestWrite::AnyTexTracked(addr, size);
+    if (texTouched || GxGuestWrite::AnyTracked(addr, size)) {
         GxGuestWrite::NotifyWrite(addr, size);
+        if (texTouched) {
+            aurora_notify_tex_ram_write();
+        }
     } else {
         BrawlDirtyMemory::Mark(addr, size);
     }
