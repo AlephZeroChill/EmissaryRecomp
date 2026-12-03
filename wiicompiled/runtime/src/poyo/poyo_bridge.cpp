@@ -781,10 +781,10 @@ poyo::HookResult LeafAxfxJoinHook(State&, void*) noexcept {
 
 bool IsPureLeafTypedNative(const TranslatedFunctionInfo* info) {
     const uint32_t a = info->address;
-    // Excluded GX functions that can call guest callbacks, wake threads, present frames, service deferred VI/alarm
-    // callbacks (GX__Begin_HLE 0x801F1088), or initialize GX/PE.
+    // Excluded GX functions that can call guest callbacks (including __GXSetDirtyState via InvokeIndirectCpu),
+    // wake threads, present frames, service deferred VI/alarm callbacks (GX__Begin_HLE 0x801F1088), or initialize GX/PE.
     if (a == 0x801F0D2Cu || a == 0x801F0A30u || a == 0x801ED908u || a == 0x801F0DACu || a == 0x801F0530u ||
-        a == 0x801F1D24u || a == 0x801F1088u)
+        a == 0x801F1D24u || a == 0x801F1088u || a == 0x801F08D8u || a == 0x801F4D50u)
         return false;
     // Pure GX state / draw / display-list HLE functions.
     if (std::strncmp(info->name, "GX__", 4) == 0 || std::strncmp(info->name, "__GX__", 6) == 0) return true;
