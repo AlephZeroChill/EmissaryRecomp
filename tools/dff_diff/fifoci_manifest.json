@@ -1,0 +1,741 @@
+[
+  {
+    "shortname": "ab11-homebrew",
+    "filename": "HomebrewFifo.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "aeon-charge-attack",
+    "filename": "CastlevaniaJudgment.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "bk-tev",
+    "filename": "batentevlerp.dff",
+    "tier": "core",
+    "focus": "TEV lerp / integer precision"
+  },
+  {
+    "shortname": "burnout2-vehicletextures",
+    "filename": "Burnout2Lowres.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "chibi-robo-fastdepth",
+    "filename": "ChibiRoboFastDepth.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "chibi-robo-zfighting",
+    "filename": "ChibiRoboZfighting.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "custom-brawl-char",
+    "filename": "Blaze_3.dff",
+    "tier": "smash",
+    "focus": "Brawl modded char uninitialized shader color"
+  },
+  {
+    "shortname": "dbz-depth",
+    "filename": "Zfighting2.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "default-depth-range",
+    "filename": "default_depth_range.dff",
+    "tier": "core",
+    "focus": "Standard depth range"
+  },
+  {
+    "shortname": "djfny-menu",
+    "filename": "DefJamOptionsZfreeze.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "djhero2-blend",
+    "filename": "DJHero2BlendState.dff",
+    "tier": "core",
+    "focus": "Blend / dst-alpha state"
+  },
+  {
+    "shortname": "DKCR-Char",
+    "filename": "DKCREFB2RAM.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "DKCR-fast-depth",
+    "filename": "dkcr-depth.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "ea-pink",
+    "filename": "eapink.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "ea-vp6",
+    "filename": "ea-vp6.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "ed-updated",
+    "filename": "Edd3.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "et-vid",
+    "filename": "ExciteTruckVid.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "f-zero-rain",
+    "filename": "F-ZeroGXRain.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "fifa-street",
+    "filename": "fifa_street.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "find-mii",
+    "filename": "WiiPlayFindMii.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "fishing-resort-map",
+    "filename": "FishingResortWii.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "fog-adj",
+    "filename": "fog_adj.dff",
+    "tier": "core",
+    "focus": "Fog range adjustment table"
+  },
+  {
+    "shortname": "fortune-street",
+    "filename": "fortune_street.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "fortune-street-fog",
+    "filename": "FortuneStreetMemoryBlock.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "fortune-street-white-box",
+    "filename": "FortuneStreetWhiteBox.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "fsa-layers",
+    "filename": "FourSwordsAdventuresLayering.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "goldeneye-depth",
+    "filename": "goldeneye_name_entry.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "gormiti",
+    "filename": "Gormiti.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "gx-points",
+    "filename": "pointsmtx.dff",
+    "tier": "core",
+    "focus": "Hardware point sprites + mtx"
+  },
+  {
+    "shortname": "harvest-moon-mm-shadows",
+    "filename": "harvest_moon_magical_melody_wii.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "hb-discgolf",
+    "filename": "hbarcadediscgolfwtf.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "hotwheels-shadows",
+    "filename": "hotwheels.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "inverted-depth-range",
+    "filename": "inverted_depth_range.dff",
+    "tier": "core",
+    "focus": "Inverted depth range (near > far)"
+  },
+  {
+    "shortname": "jb-shadow",
+    "filename": "Shadow_Issue_007_Everything_or_Nothing.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "jd2-fmv",
+    "filename": "jd2.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "jj-awae-mirrored",
+    "filename": "Jimmewtf.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "kirby-logicop",
+    "filename": "AirRideFantasyMeadowsBug.dff",
+    "tier": "core",
+    "focus": "BP 0x41 logic ops"
+  },
+  {
+    "shortname": "kirby-shadows",
+    "filename": "KirbyOglBlackShadow.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "last-story-shadows",
+    "filename": "Last_Story_Double_Shadows_Cave.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "lego-star-wars-crane-shadow",
+    "filename": "craneshadows.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "lesson08",
+    "filename": "Lesson08.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "line-width-test",
+    "filename": "LineWidthTest.dff",
+    "tier": "core",
+    "focus": "Hardware line widths"
+  },
+  {
+    "shortname": "lit-cached-normal",
+    "filename": "WLTEWY_Lit_School_Map_Dark_Difficulty.dff",
+    "tier": "extra",
+    "focus": "Cached normal lighting"
+  },
+  {
+    "shortname": "lm-mario-portrait",
+    "filename": "MarioPortrait.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "luigi-shadows",
+    "filename": "luigis_mansion_shadows.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "major-minor",
+    "filename": "major_minor.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mario-baseball-shadows",
+    "filename": "MarioSuperstarBaseballShadows2.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mario-golf-oob",
+    "filename": "mario-golf-window-bug.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mario-golf-vertex-expansion",
+    "filename": "GFTE01.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mario-sluggers-bar",
+    "filename": "MarioSuperSluggersStarBar.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mario-tennis-menu",
+    "filename": "MarioTennisMenu.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "MaS-LOG-wiimote",
+    "filename": "MarioSonicLondonWiimote.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "medabots-crash",
+    "filename": "medabotscrash.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "megaman-heat",
+    "filename": "FireManHeatShort.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "melee-depth",
+    "filename": "Alpha_test_smash.dff",
+    "tier": "smash",
+    "focus": "Smash alpha test + depth"
+  },
+  {
+    "shortname": "melee-lighting",
+    "filename": "MeleeLighting.dff",
+    "tier": "smash",
+    "focus": "Smash XF lighting & specular"
+  },
+  {
+    "shortname": "metroid-visor",
+    "filename": "MetroidPrimeVisorNew.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mii-channel",
+    "filename": "Mii.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "milotic-texture",
+    "filename": "PokeColoTexGlitch.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mini-ninjas",
+    "filename": "minininjas_fifo.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mkdd-babypark",
+    "filename": "MKDD-intelhd-opengl.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mkdd-efb",
+    "filename": "mkdd_efbcopies.dff",
+    "tier": "core",
+    "focus": "EFB-to-texture copies"
+  },
+  {
+    "shortname": "mkw-bridge",
+    "filename": "fifolog_missing_bridge.dff",
+    "tier": "extra",
+    "focus": "Mario Kart Wii geometry/state"
+  },
+  {
+    "shortname": "mkw-flags",
+    "filename": "mkw.dff",
+    "tier": "extra",
+    "focus": "Mario Kart Wii animated textures"
+  },
+  {
+    "shortname": "mkwii-bluebox",
+    "filename": "mkwii_bluebox.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mmx-light",
+    "filename": "MegaManXLighting.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "monkeyball-fuse",
+    "filename": "SuperMonkeyBallFuse.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mp2-scanner",
+    "filename": "mp2offbyone.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mp3-bloom",
+    "filename": "MetroidPrime3New.dff",
+    "tier": "extra",
+    "focus": "Multi-pass EFB bloom"
+  },
+  {
+    "shortname": "mp4-vertexcache",
+    "filename": "mario_party_4_pinguine.dff",
+    "tier": "extra",
+    "focus": "Vertex loader / cache"
+  },
+  {
+    "shortname": "mp7-text",
+    "filename": "MarioParty7Seams.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mp8-widescreen",
+    "filename": "MarioParty8offsetvideo.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "mtennis-zfreeze",
+    "filename": "tennis.dff",
+    "tier": "core",
+    "focus": "Hardware zFreeze plane"
+  },
+  {
+    "shortname": "my-word-coach",
+    "filename": "My_word_coach.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "nddemo-bumpmapping",
+    "filename": "PeachStaircase.dff",
+    "tier": "core",
+    "focus": "Indirect / emboss bump mapping"
+  },
+  {
+    "shortname": "nddemo-lighting",
+    "filename": "CaveLighting.dff",
+    "tier": "core",
+    "focus": "Multi-light XF attenuation"
+  },
+  {
+    "shortname": "nes-vc",
+    "filename": "NESVCtest.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "nfsu-purplerect",
+    "filename": "nfsundercover_purplerect.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "nfsu-reflections",
+    "filename": "NeedForSpeedReflections.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "nhl-slap",
+    "filename": "NHLSlapRegression.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "nintendo-channel",
+    "filename": "nintendochannellettering.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "nsmbw-coins",
+    "filename": "NewSuperMarioBrosWiiCoins.dff",
+    "tier": "extra",
+    "focus": "NSMBW Wii TEV/alpha"
+  },
+  {
+    "shortname": "nsmbw-intro",
+    "filename": "NSMBWiiOpening.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "oversized-depth-range",
+    "filename": "oversized_depth_range.dff",
+    "tier": "core",
+    "focus": "Oversized depth range"
+  },
+  {
+    "shortname": "pbr-sfx",
+    "filename": "psycho_cut_fifo.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "pm-hc-jp",
+    "filename": "ProjectMAsserts.dff",
+    "tier": "smash",
+    "focus": "Project M assertion/GX edge case"
+  },
+  {
+    "shortname": "pokemon-channel-tv",
+    "filename": "PokemonChannelWynautTV.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "puzzle-collection",
+    "filename": "NintendoPuzzleCollectionMenu.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "pw-black-bars",
+    "filename": "PhoenixWright.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "quake-gx",
+    "filename": "normals.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "rs2-bumpmapping",
+    "filename": "RogueSquadron2BumpMapping.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "rs2-glass",
+    "filename": "RS2Glass.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "rs2-skybox",
+    "filename": "StarWarsRS2Tatooine.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "rs2-zfreeze",
+    "filename": "rs2.dff",
+    "tier": "core",
+    "focus": "Rogue Squadron 2 zFreeze"
+  },
+  {
+    "shortname": "rs3-bumpmapping",
+    "filename": "RogueSquadron3Bumpmapping.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "rs3-skybox2",
+    "filename": "RogueSquadron3GunsSkybox.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "sadx-ui",
+    "filename": "SonicAdventureArea2.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "sf-assault-flashing",
+    "filename": "StarFoxAssaultFlashingShort.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "sfa-shadows",
+    "filename": "StarfoxAShadows.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "shadow-eyes",
+    "filename": "shadoweyes.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "simpsons-game",
+    "filename": "TheSimpsonsGameSoftware.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "smb-mirror",
+    "filename": "monkey.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "smg-marioeyes",
+    "filename": "smg_marioeyes.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "smg-mmg",
+    "filename": "MeltyMoltenGalaxy.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "smg-roar",
+    "filename": "SMGBossRoar_PXqzRff.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "smg2-fog",
+    "filename": "MarioGalaxy2Fog.dff",
+    "tier": "extra",
+    "focus": "SMG2 perspective fog"
+  },
+  {
+    "shortname": "sms-bubbles",
+    "filename": "sms-bubbles.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "sms-coconut-drinks",
+    "filename": "sms_tevcolorchannelbug_fifo.dff",
+    "tier": "extra",
+    "focus": "TEV color channel edge case"
+  },
+  {
+    "shortname": "sms-gc",
+    "filename": "smsGreyCubes2.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "sms-water",
+    "filename": "MarioSunshineWater.dff",
+    "tier": "extra",
+    "focus": "Indirect water warp + EFB"
+  },
+  {
+    "shortname": "soa-black",
+    "filename": "SoABlack2.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "sonic-riders-blur",
+    "filename": "SonicRidersSandRam.dff",
+    "tier": "extra",
+    "focus": "EFB copy blur / RAM"
+  },
+  {
+    "shortname": "sonic-riders-zg-4p",
+    "filename": "sonicriderszg4p.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "soniccolors-mm",
+    "filename": "SonicColorsMenuNew.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "sonicriderszg-gb",
+    "filename": "SonicRidersZGGravityBoost.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "spider-man-inverted-depth",
+    "filename": "SpiderMan2Viewport.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "spyro-bloom",
+    "filename": "SpyroEFB2RAM.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "spyro-depth",
+    "filename": "SpyroTest.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "ss-map",
+    "filename": "SkywardSwordMap.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "ssbb-mod-lloyd",
+    "filename": "Lloyd.dff",
+    "tier": "smash",
+    "focus": "Brawl modded fighter materials"
+  },
+  {
+    "shortname": "ssbm-pointsize",
+    "filename": "ssbm-pointsize_1.dff",
+    "tier": "smash",
+    "focus": "Smash hardware point sizes"
+  },
+  {
+    "shortname": "super-sluggers-white-out",
+    "filename": "MarioSuperSluggersWhiteout.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "sw3-dt",
+    "filename": "SW3.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "taiko-depth",
+    "filename": "taiko.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "thps3-earlyz",
+    "filename": "THPS3EarlyZ.dff",
+    "tier": "core",
+    "focus": "Early-Z vs alpha compare"
+  },
+  {
+    "shortname": "thps4-shadow",
+    "filename": "TonyHawkProSkater4ClippedShadows.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "tla-menu",
+    "filename": "TheLastAirbender.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "tos-invis-char",
+    "filename": "tos-invis-char_1.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "tp-skin",
+    "filename": "tp-skin.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "tsp3-pinkgrass",
+    "filename": "tsp3-pinkgrass.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "vegas-party-depth",
+    "filename": "VegasPartyDepthIssues.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "viewitful-joe-distortion",
+    "filename": "viewtiful_joe_fifolog.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "ww-song-of-passing",
+    "filename": "ww.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "xblade-bloom",
+    "filename": "3_frame_Xenoblade_large_bloom.dff",
+    "tier": "extra",
+    "focus": "Xenoblade large EFB bloom"
+  },
+  {
+    "shortname": "xenoblade-menu",
+    "filename": "XenoBladeOpeningMenu.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "zbuff-test",
+    "filename": "zbuff_test.dff",
+    "tier": "core",
+    "focus": "Depth buffer precision & compare"
+  },
+  {
+    "shortname": "zelda1-vc",
+    "filename": "Zelda1VirtualConsole.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "ztp-grass",
+    "filename": "ztp_grass.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "zww-armos",
+    "filename": "WindWakerArmosShort.dff",
+    "tier": "full"
+  },
+  {
+    "shortname": "zww-water",
+    "filename": "zww_water_highlights_night.dff",
+    "tier": "extra",
+    "focus": "Wind Waker water TEV/alpha"
+  },
+  {
+    "shortname": "zww-waves",
+    "filename": "WindWakerWaves.dff",
+    "tier": "full"
+  }
+]
