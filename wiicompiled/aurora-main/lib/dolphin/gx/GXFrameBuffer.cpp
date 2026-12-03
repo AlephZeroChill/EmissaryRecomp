@@ -510,6 +510,7 @@ struct DisplayCopySettings {
   u16 dstHeight = 0;
   std::array<u8, 7> vfilter{};
   GXFBClamp clamp = GX_CLAMP_NONE;
+  GXGamma gamma = GX_GM_1_0;
 
   static DisplayCopySettings current() {
     return {
@@ -519,6 +520,7 @@ struct DisplayCopySettings {
         .dstHeight = g_gxState.dispCopyDstHeight,
         .vfilter = g_gxState.copyFilterVFilter,
         .clamp = g_gxState.copyClamp,
+        .gamma = g_gxState.dispCopyGamma,
     };
   }
 };
@@ -603,12 +605,13 @@ static void resolve_display_copy(const DisplayCopySettings& settings, GXBool cle
   if (aurora::g_config.disableCopyFilter) {
     copyFilter = {0, copyFilter[0] + copyFilter[1] + copyFilter[2], 0};
   }
+  const float gammaValue = settings.gamma == GX_GM_1_7 ? 1.7f : (settings.gamma == GX_GM_2_2 ? 2.2f : 1.0f);
   aurora::gfx::resolve_pass(*target, rect, clearState.clearColor, clearState.clearAlpha,
                             clearState.clearDepth, clearState.clearColorValue, aurora::gx::clear_depth_value(),
                             GX_TF_RGBA8, nullptr, false, &copyFilter, false,
                             static_cast<float>(rect.height) / std::max<float>(settings.src.height, 1.0f),
                             (settings.clamp & GX_CLAMP_TOP) != 0,
-                            (settings.clamp & GX_CLAMP_BOTTOM) != 0);
+                            (settings.clamp & GX_CLAMP_BOTTOM) != 0, false, gammaValue);
   aurora::gx::set_display_copy_present_source();
 }
 
@@ -867,7 +870,7 @@ GXTexFmt decode_bp52_tex_copy_fmt(u32 bp52, GXPixelFmt pixelFmt) noexcept {
     case 0x6: return GX_TF_Z24X8;
     case 0x9: return GX_CTF_Z8M;
     case 0xA: return GX_CTF_Z8L;
-    case 0xB: return GX_TF_Z16;
+    case 0xB: return kGxCtfZ16H;
     case 0xC: return GX_CTF_Z16L;
     default:  return GX_TF_Z24X8;
     }
@@ -914,6 +917,7 @@ static u32 copy_stride_to_texels(u32 stride32B, GXTexFmt fmt) noexcept {
   case GX_CTF_RG8:
   case GX_CTF_GB8:
   case GX_TF_Z16:
+  case kGxCtfZ16H:
   case GX_CTF_Z16L:
     // 4x4 tiles, 32 bytes/tile (1 x 32B block -> 4 texels)
     return stride32B * 4u;

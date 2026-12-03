@@ -19,7 +19,7 @@ namespace aurora::gfx::tex_copy_conv {
 static Module Log("aurora::gfx::tex_copy_conv");
 
 static constexpr std::string_view UVTransformMembers =
-    "vec2 offset; vec2 scale; vec4 copy_filter; vec4 flags;"sv;
+    "vec2 offset; vec2 scale; vec4 copy_filter; vec4 flags; vec4 extra;"sv;
 
 static constexpr std::string_view VertexBody = R"(
   vec2 p = vidx == 0u ? vec2(-1.0, 1.0) : (vidx == 1u ? vec2(-1.0, -3.0) : vec2(3.0, 1.0));
@@ -70,6 +70,9 @@ static constexpr std::string_view ColorSampleBody = R"(
     copied = vec4(filtered_rgb / 255.0, copy_current.a);
   }
   copied = apply_opaque_alpha(copied, uv_xf.flags);
+  if (uv_xf.extra.x > 0.0) {
+    copied.rgb = pow(max(copied.rgb, vec3(0.0)), vec3(uv_xf.extra.x));
+  }
 )"sv;
 
 static const std::string DepthHelpers = (gx::UseReversedZ ? R"(
@@ -154,10 +157,23 @@ static constexpr std::string_view FragIA8 = R"(
   float i = intensity(c.rgb);
   out_color = vec4(i, i, i, c.a);)"sv;
 
-// GX_TF_RGB565: Blit alpha to 1.0
+// GX_TF_RGB565: Quantize to hardware 5-6-5 bits (truncate) and force alpha to 1.0
 static constexpr std::string_view FragRGB565 = R"(
-  vec4 c = copied;
-  out_color = vec4(c.rgb, 1.0);)"sv;
+  uvec3 rgb8 = uvec3(floor(clamp(copied.rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5)));
+  uint r5 = rgb8.r >> 3u;
+  uint g6 = rgb8.g >> 2u;
+  uint b5 = rgb8.b >> 3u;
+  out_color = vec4(float(r5) / 31.0, float(g6) / 63.0, float(b5) / 31.0, 1.0);)"sv;
+
+// GX_TF_RGB5A3: Opaque (alpha >= 224) -> RGB555 + A=1; translucent -> RGBA4443
+static constexpr std::string_view FragRGB5A3 = R"(
+  uvec4 rgba8 = uvec4(floor(clamp(copied, vec4(0.0), vec4(1.0)) * 255.0 + vec4(0.5)));
+  if ((rgba8.a & 0xe0u) == 0xe0u) {
+    out_color = vec4(float(rgba8.r >> 3u) / 31.0, float(rgba8.g >> 3u) / 31.0, float(rgba8.b >> 3u) / 31.0, 1.0);
+  } else {
+    out_color = vec4(float(rgba8.r >> 4u) / 15.0, float(rgba8.g >> 4u) / 15.0, float(rgba8.b >> 4u) / 15.0,
+                     float(rgba8.a >> 5u) / 7.0);
+  })"sv;
 
 // GX_CTF_R4: 4-bit red -> R8Unorm
 static constexpr std::string_view FragR4 = R"(
@@ -195,15 +211,20 @@ static constexpr std::string_view FragB8 = R"(
   float b = copied.b;
   out_color = vec4(b, b, b, b);)"sv;
 
-// GX_CTF_RG8: 8-bit red + 8-bit green -> RG8Unorm
+// GX_CTF_RG8: 8-bit red + 8-bit green -> IA8 layout [I=R, A=G]
 static constexpr std::string_view FragRG8 = R"(
   vec4 c = copied;
   out_color = vec4(c.r, c.r, c.r, c.g);)"sv;
 
-// GX_CTF_GB8: 8-bit green + 8-bit blue -> RG8Unorm
+// GX_CTF_GB8: 8-bit green + 8-bit blue -> IA8 layout [I=G, A=B]
 static constexpr std::string_view FragGB8 = R"(
   vec4 c = copied;
   out_color = vec4(c.g, c.g, c.g, c.b);)"sv;
+
+// GX_CTF_Z4 stores the top 4 bits of depth in I4 storage.
+static constexpr std::string_view FragZ4 = R"(
+  float z4 = float(depth_bytes.r >> 4u) / 15.0;
+  out_color = vec4(z4, z4, z4, z4);)"sv;
 
 // GX_TF_Z8 stores the high-Z byte in I8 storage, which samples as intensity
 // replicated across all four channels.
@@ -211,12 +232,34 @@ static constexpr std::string_view FragZ8 = R"(
   float z8 = float(depth_bytes.r) / 255.0;
   out_color = vec4(z8, z8, z8, z8);)"sv;
 
+// GX_CTF_Z8M stores the middle-Z byte in I8 storage.
+static constexpr std::string_view FragZ8M = R"(
+  float zm = float(depth_bytes.g) / 255.0;
+  out_color = vec4(zm, zm, zm, zm);)"sv;
+
+// GX_CTF_Z8L stores the low-Z byte in I8 storage.
+static constexpr std::string_view FragZ8L = R"(
+  float zl = float(depth_bytes.b) / 255.0;
+  out_color = vec4(zl, zl, zl, zl);)"sv;
+
 // GX_TF_Z16 is the depth RA8 copy path: depth samples have opaque alpha and their high-Z byte in
 // red, so the encoded [A, R] pair samples through IA8 as high-Z intensity with opaque alpha.
 static constexpr std::string_view FragZ16 = detail::Z16FragmentShader;
 
-// GX_TF_Z24X8 uses the RGBA8 storage shape for copies, with the 24-bit depth
-// value available to z-texture sampling through RGB.
+// Hardware BP 0x52 realFmt 0xB (kGxCtfZ16H) is the depth RG8 copy path: [I=Z_high, A=Z_mid].
+static constexpr std::string_view FragZ16H = R"(
+  float zh = float(depth_bytes.r) / 255.0;
+  float zm = float(depth_bytes.g) / 255.0;
+  out_color = vec4(zh, zh, zh, zm);)"sv;
+
+// GX_CTF_Z16L is the depth GB8 copy path: [I=Z_mid, A=Z_low].
+static constexpr std::string_view FragZ16L = R"(
+  float zm = float(depth_bytes.g) / 255.0;
+  float zl = float(depth_bytes.b) / 255.0;
+  out_color = vec4(zm, zm, zm, zl);)"sv;
+
+// GX_TF_Z24X8 presents depth on the EFB bus as (R=Z_high, G=Z_mid, B=Z_low, A=1.0),
+// which RGBA8 encodes as AR=[0xFF, Z_high], GB=[Z_mid, Z_low], matching BuildRGBA8FromGCN.
 static constexpr std::string_view FragZ24X8 = R"(
   float r = float(depth_bytes.r) / 255.0;
   float g = float(depth_bytes.g) / 255.0;
@@ -236,6 +279,7 @@ static constexpr std::array ConvPipelines{
     ConvPipeline{GX_TF_IA4, FragIA4, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv IA4"},
     ConvPipeline{GX_TF_IA8, FragIA8, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv IA8"},
     ConvPipeline{GX_TF_RGB565, FragRGB565, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv RGB565"},
+    ConvPipeline{GX_TF_RGB5A3, FragRGB5A3, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv RGB5A3"},
     ConvPipeline{GX_CTF_R4, FragR4, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv R4"},
     ConvPipeline{GX_CTF_RA4, FragRA4, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv RA4"},
     ConvPipeline{GX_CTF_RA8, FragRA8, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv RA8"},
@@ -248,8 +292,13 @@ static constexpr std::array ConvPipelines{
 };
 
 static constexpr std::array DepthConvPipelines{
+    ConvPipeline{GX_CTF_Z4, FragZ4, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv Z4"},
     ConvPipeline{GX_TF_Z8, FragZ8, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv Z8"},
+    ConvPipeline{GX_CTF_Z8M, FragZ8M, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv Z8M"},
+    ConvPipeline{GX_CTF_Z8L, FragZ8L, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv Z8L"},
     ConvPipeline{GX_TF_Z16, FragZ16, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv Z16"},
+    ConvPipeline{gx::kGxCtfZ16H, FragZ16H, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv Z16H"},
+    ConvPipeline{GX_CTF_Z16L, FragZ16L, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv Z16L"},
     ConvPipeline{GX_TF_Z24X8, FragZ24X8, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, "TexCopyConv Z24X8"},
 };
 

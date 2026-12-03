@@ -1,4 +1,5 @@
 #include "efb_ram_encoder.hpp"
+#include "../gx/gx.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,7 @@ bool describe(GXTexFmt format, Layout& layout, BlockInfo& block) noexcept {
   switch (format) {
   case GX_TF_I4:
   case GX_CTF_R4:
+  case GX_CTF_Z4:
     layout = Layout::I4;
     block = {8, 8, 32};
     return true;
@@ -43,6 +45,9 @@ bool describe(GXTexFmt format, Layout& layout, BlockInfo& block) noexcept {
   case GX_CTF_R8:
   case GX_CTF_G8:
   case GX_CTF_B8:
+  case GX_TF_Z8:
+  case GX_CTF_Z8M:
+  case GX_CTF_Z8L:
     layout = Layout::I8;
     block = {8, 4, 32};
     return true;
@@ -53,6 +58,8 @@ bool describe(GXTexFmt format, Layout& layout, BlockInfo& block) noexcept {
     return true;
   case GX_TF_IA8:
   case GX_TF_Z16:
+  case gx::kGxCtfZ16H:
+  case GX_CTF_Z16L:
   case GX_CTF_RA8:
   case GX_CTF_RG8:
   case GX_CTF_GB8:

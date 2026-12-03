@@ -559,9 +559,12 @@ inline s32 indirect_matrix_mantissa(float value) noexcept {
 inline s32 indirect_matrix_shift(s8 scaleExp) noexcept { return -static_cast<s32>(scaleExp); }
 
 static inline bool is_palette_format(u32 fmt) { return fmt == GX_TF_C4 || fmt == GX_TF_C8 || fmt == GX_TF_C14X2; }
+// Hardware BP 0x52 realFmt 0xB on depth copies writes [Z_high, Z_mid] (IA8 layout: A=Z_high, I=Z_mid),
+// distinct from GX_TF_Z16 (realFmt 0x3, RA8 depth copy [255, Z_high]).
+inline constexpr GXTexFmt kGxCtfZ16H = static_cast<GXTexFmt>(0xB | _GX_TF_ZTF | _GX_TF_CTF);
 static inline bool is_depth_format(u32 fmt) {
   return fmt == GX_TF_Z8 || fmt == GX_TF_Z16 || fmt == GX_TF_Z24X8 || fmt == GX_CTF_Z4 || fmt == GX_CTF_Z8M ||
-         fmt == GX_CTF_Z8L || fmt == GX_CTF_Z16L;
+         fmt == GX_CTF_Z8L || fmt == static_cast<u32>(kGxCtfZ16H) || fmt == GX_CTF_Z16L;
 }
 static inline bool copy_texture_format_compatible(GXTexFmt copyFmt, u32 sampleFmt) noexcept {
   if (static_cast<u32>(copyFmt) == sampleFmt) {
@@ -569,9 +572,11 @@ static inline bool copy_texture_format_compatible(GXTexFmt copyFmt, u32 sampleFm
   }
 
   switch (copyFmt) {
+  case GX_TF_I4:
   case GX_CTF_R4:
   case GX_CTF_Z4:
-    return sampleFmt == GX_TF_I4;
+    return sampleFmt == GX_TF_I4 || sampleFmt == GX_TF_C4;
+  case GX_TF_I8:
   case GX_CTF_R8:
   case GX_CTF_G8:
   case GX_CTF_B8:
@@ -579,19 +584,20 @@ static inline bool copy_texture_format_compatible(GXTexFmt copyFmt, u32 sampleFm
   case GX_TF_Z8:
   case GX_CTF_Z8M:
   case GX_CTF_Z8L:
-    return sampleFmt == GX_TF_I8 || sampleFmt == GX_TF_A8;
+    return sampleFmt == GX_TF_I8 || sampleFmt == GX_TF_A8 || sampleFmt == GX_TF_Z8 || sampleFmt == GX_TF_C8;
   case GX_CTF_RA4:
     return sampleFmt == GX_TF_IA4;
   case GX_CTF_RA8:
   case GX_CTF_RG8:
   case GX_CTF_GB8:
   case GX_TF_Z16:
+  case kGxCtfZ16H:
   case GX_CTF_Z16L:
-    return sampleFmt == GX_TF_IA8;
+    return sampleFmt == GX_TF_IA8 || sampleFmt == GX_TF_Z16;
   case GX_CTF_YUVA8:
     return sampleFmt == GX_TF_RGBA8;
   case GX_TF_Z24X8:
-    return sampleFmt == GX_TF_RGBA8;
+    return sampleFmt == GX_TF_RGBA8 || sampleFmt == GX_TF_Z24X8;
   default:
     return false;
   }

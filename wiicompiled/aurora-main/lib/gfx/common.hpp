@@ -63,8 +63,10 @@ struct GuestRamSlice {
 };
 
 inline GuestRamSlice resolve_guest_phys(uint32_t addr) noexcept {
-  // Mask PPC cached (0x80000000) / uncached (0xC0000000) bits to the 29-bit physical bus address.
-  const uint32_t phys = addr & 0x1FFFFFFFu;
+  // Mask PPC cached (0x80000000) / uncached (0xC0000000) bits to the physical bus address.
+  // On GameCube (Flipper, no MEM2), BP registers like LOAD_TLUT0 (0x64) only wire 21 address bits
+  // (<< 5 = 26-bit space) and games routinely leave stale upper bits (e.g. 0xE44C13 -> 0x00898260).
+  const uint32_t phys = (g_guestMem2Size == 0) ? (addr & 0x03FFFFFFu) : (addr & 0x1FFFFFFFu);
   if (phys < g_guestMem1Size && g_guestMem1Host != nullptr) {
     return {g_guestMem1Host + phys, g_guestMem1Size - phys};
   }
@@ -260,7 +262,7 @@ inline constexpr bool UseTextureBuffer = false;
 inline constexpr uint64_t UniformBufferSize = 25165824;  // 24mb
 inline constexpr uint64_t VertexBufferSize = 3145728;    // 3mb
 inline constexpr uint64_t IndexBufferSize = 2097152;     // 2mb
-inline constexpr uint64_t StorageBufferSize = 8388608;   // 8mb
+inline constexpr uint64_t StorageBufferSize = 33554432;  // 32mb
 inline constexpr uint64_t TextureUploadSize = 25165824;  // 24mb
 
 extern AuroraStats g_stats;
@@ -401,7 +403,7 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
                   const Vec4<float>* sourceRectPixels = nullptr, bool halfScale = false,
                   const std::array<u32, 3>* copyFilterCoefficients = nullptr, bool forceOpaqueAlpha = false,
                   float copyFilterRowStride = 1.0f, bool clampTop = false, bool clampBottom = false,
-                  bool persistentCopy = false);
+                  bool persistentCopy = false, float gamma = 1.0f);
 
 // A copy's clear without its copy: `rect` of the EFB (render-space pixels) cleared in the current render pass, as
 // resolve_pass clears it after the copy, with no new pass, source snapshot or resolve.

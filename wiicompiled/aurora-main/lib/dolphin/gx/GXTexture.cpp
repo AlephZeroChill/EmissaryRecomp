@@ -364,6 +364,7 @@ u32 GXGetTexBufferSize(u16 width, u16 height, u32 fmt, GXBool mips, u8 maxLod) {
   case GX_TF_RGBA8:
   case GX_TF_C14X2:
   case GX_TF_Z16:
+  case aurora::gx::kGxCtfZ16H:
   case GX_TF_Z24X8:
   case GX_CTF_RA8:
   case GX_CTF_RG8:

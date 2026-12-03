@@ -30,14 +30,14 @@ static constexpr std::string_view ShaderFromFloat8 = R"(
   vec2 texSize = vec2(DIMS(src));
   ivec2 coord = ivec2(floor(vin.uv * texSize));
   float r = LOAD(src, coord).r;
-  out_color = LOAD(tlut, ivec2(int(r * 255.0), 0));)"sv;
+  out_color = LOAD(tlut, ivec2(int(r * 255.0 + 0.5), 0));)"sv;
 
 // FromFloat4: f32 texture (R8Unorm) -> 4-bit index -> TLUT -> RGBA8
 static constexpr std::string_view ShaderFromFloat4 = R"(
   vec2 texSize = vec2(DIMS(src));
   ivec2 coord = ivec2(floor(vin.uv * texSize));
   float r = LOAD(src, coord).r;
-  out_color = LOAD(tlut, ivec2(int(r * 15.0), 0));)"sv;
+  out_color = LOAD(tlut, ivec2(int(r * 15.0 + 0.5), 0));)"sv;
 
 static gpu::GraphicsPipeline g_directPipeline;
 static gpu::GraphicsPipeline g_fromFloat8Pipeline;

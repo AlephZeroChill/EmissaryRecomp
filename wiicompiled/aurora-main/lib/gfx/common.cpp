@@ -397,7 +397,7 @@ struct ResolveSamplingPlan {
 static ResolveSamplingPlan make_resolve_sampling_plan(const TextureHandle& target, GXTexFmt format,
                                                        const ClipRect& resolveRect, const Vec4<float>& sourceRect,
                                                        bool halfScale, bool copyFilterActive,
-                                                       bool forceOpaqueAlpha) noexcept {
+                                                       bool forceOpaqueAlpha, bool applyGamma) noexcept {
   const auto differs = [](float lhs, float rhs) { return std::abs(lhs - rhs) > 0.01f; };
   const auto differsFromDst = [&](uint32_t dst, float src) {
     return differs(static_cast<float>(dst), src);
@@ -410,11 +410,11 @@ static ResolveSamplingPlan make_resolve_sampling_plan(const TextureHandle& targe
   const bool dstMatchesSource = target && !differsFromDst(target->size.width, sourceRect.z()) &&
                                 !differsFromDst(target->size.height, sourceRect.w());
   const bool needsShaderSampling =
-      halfScale || copyFilterActive || forceOpaqueAlpha || !sourceMatchesIntegerRect || !dstMatchesSource;
+      halfScale || copyFilterActive || forceOpaqueAlpha || applyGamma || !sourceMatchesIntegerRect || !dstMatchesSource;
   return {
       .needsConversion = tex_copy_conv::needs_conversion(format),
       .needsShaderSampling = needsShaderSampling,
-      .usesLinearSampling = halfScale || (needsShaderSampling && !copyFilterActive),
+      .usesLinearSampling = halfScale || (!copyFilterActive && (!sourceMatchesIntegerRect || !dstMatchesSource)),
   };
 }
 
@@ -598,7 +598,7 @@ bool add_resolve_patch(const TextureHandle& source, TextureHandle dst, uint32_t 
       native = new_conv_texture(width, height, GX_TF_RGBA8, "GX resolve patch");
     }
     const std::array blitUniform{
-        0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 64.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 64.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     };
     pass.patches.push_back({std::move(dst), native, push_uniform(blitUniform), x, y, width, height});
     return true;
@@ -610,13 +610,13 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
                   Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
                   const Vec4<float>* sourceRectPixels, bool halfScale,
                   const std::array<u32, 3>* copyFilterCoefficients, bool forceOpaqueAlpha,
-                  float copyFilterRowStride, bool clampTop, bool clampBottom, bool persistentCopy) {
+                  float copyFilterRowStride, bool clampTop, bool clampBottom, bool persistentCopy, float gamma) {
   // Resolve current render pass
   if (!has_current_render_pass()) {
     Log.warn("Dropping resolve pass without an active render pass");
     return;
   }
-  ensure_staging_space({0, 2 * staging_uniform_bytes(48), 0, 0});
+  ensure_staging_space({0, 2 * staging_uniform_bytes(64), 0, 0});
   auto& prevPass = g_renderPasses[g_currentRenderPass];
   const auto targetWidth = static_cast<int32_t>(prevPass.targetSize.width);
   const auto targetHeight = static_cast<int32_t>(prevPass.targetSize.height);
@@ -660,9 +660,10 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
   prevPass.resolveCopyFilterActive = prevPass.resolveCopyFilterCoefficients[0] != 0 ||
                                      prevPass.resolveCopyFilterCoefficients[1] != 64 ||
                                      prevPass.resolveCopyFilterCoefficients[2] != 0;
+  const bool applyGamma = gamma > 1.01f;
   const auto samplingPlan = make_resolve_sampling_plan(
       prevPass.resolveTarget, resolveFormat, rect, sourceRect, halfScale,
-      prevPass.resolveCopyFilterActive, forceOpaqueAlpha);
+      prevPass.resolveCopyFilterActive, forceOpaqueAlpha, applyGamma);
   prevPass.resolveNeedsConversion = samplingPlan.needsConversion;
   prevPass.resolveNeedsShaderSampling = samplingPlan.needsShaderSampling;
   prevPass.resolveLinearSampling = samplingPlan.usesLinearSampling;
@@ -692,6 +693,7 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
       clampBottom ? uniformSourceRect.y() + uniformSourceRect.w() : srcH;
   const float clampTopUv = (clampTopPixels + 0.5f) / srcH;
   const float clampBottomUv = (clampBottomPixels - 0.5f) / srcH;
+  const float invGamma = applyGamma ? (1.0f / gamma) : 0.0f;
   // Push UV transform uniform for tex_copy_conv (crop region in UV space)
   const std::array resolveUniform{
       uniformSourceRect.x() / srcW,
@@ -706,6 +708,10 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
       std::max(copyFilterRowStride, 1.0f),
       clampTopUv,
       clampBottomUv,
+      invGamma,
+      0.0f,
+      0.0f,
+      0.0f,
   };
   prevPass.resolveUniformRange = push_uniform(resolveUniform);
   const bool clearFullTarget = rect.x <= 0 && rect.y <= 0 &&
@@ -1557,8 +1563,10 @@ static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPas
       // "in front" geometry silently vanishes. A full [0,1] viewport is unaffected either way,
       // which is why this only broke specific elements, not the whole scene. Matches upstream
       // aurora's apply_viewport (lib/gfx/encoding.cpp) exactly.
-      const float minDepth = gx::UseReversedZ ? 1.0f - vp.zfar : vp.znear;
-      const float maxDepth = gx::UseReversedZ ? 1.0f - vp.znear : vp.zfar;
+      const float d0 = std::clamp(gx::UseReversedZ ? 1.0f - vp.zfar : vp.znear, 0.0f, 1.0f);
+      const float d1 = std::clamp(gx::UseReversedZ ? 1.0f - vp.znear : vp.zfar, 0.0f, 1.0f);
+      const float minDepth = std::min(d0, d1);
+      const float maxDepth = std::max(d0, d1);
       const SDL_GPUViewport viewport{
           .x = vp.left, .y = vp.top, .w = vp.width, .h = vp.height, .min_depth = minDepth, .max_depth = maxDepth};
       SDL_SetGPUViewport(ctx.pass, &viewport);
