@@ -413,6 +413,7 @@ void end_offscreen();
 bool is_offscreen() noexcept;
 uint32_t get_sample_count() noexcept;
 void clear_caches() noexcept;
+uint32_t bind_group_cache_epoch() noexcept;
 
 namespace tex_palette_conv {
 struct ConvRequest;
@@ -467,6 +468,7 @@ PipelineRef pipeline_ref(const PipelineConfig& config);
 // `currentPipeline` is the caller's per-pass dedupe slot; as a file-static, two concurrent encoders
 // skipped each other's SetPipeline. `requireReady` refuses the skip-unready shortcut for bakes.
 bool bind_pipeline(PipelineRef ref, const PassContext& ctx, PipelineRef& currentPipeline, bool requireReady = false);
+SDL_GPUGraphicsPipeline* resolve_pipeline_handle(PipelineRef ref, bool requireReady = false);
 
 // Interns a set of texture bindings for the frame; the returned pointer stays valid while the frame that
 // recorded it is encoded (entries retire like the bind groups they replace).
