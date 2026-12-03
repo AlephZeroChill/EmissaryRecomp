@@ -662,10 +662,9 @@ auto fetch_attr(const AttrConfig& mapping, std::string_view buf, std::string_vie
   case GX_F32:
     if (scalarComponents) return fetch_scalar_components("fetch_f32", 4, cnt, buf, offs, fmt::format(", {}", le));
     return fmt::format("fetch_f32_{}(BUFSEL({}), {}, {})", cnt, buf, offs, le);
-  case GX_RGBA8:
-    return fmt::format("unpack_unorm4x8(load_u32_raw(BUFSEL({}), {}))", buf, offs);
   default:
-    Log.fatal("fetch_attr: Unimplemented {}", static_cast<GXCompType>(mapping.compType));
+    // Hardware VAT component types 5..7 are invalid on non-color attributes (0 bytes consumed).
+    return cnt == 1 ? std::string("0.0") : fmt::format("vec{}(0.0)", cnt);
   }
 }
 
@@ -684,7 +683,7 @@ auto fetch_color_attr(const AttrConfig& mapping, std::string_view buf, std::stri
   case GX_RGBA8:
     return fmt::format("fetch_rgba8(BUFSEL({}), {}, {})", buf, offs, le);
   default:
-    Log.fatal("fetch_color_attr: Unimplemented {}", static_cast<GXCompType>(mapping.compType));
+    return "vec4(0.0)";
   }
 }
 
@@ -701,7 +700,7 @@ static u32 attr_comp_type_size(u8 compType) noexcept {
   case GX_F32:
     return 4;
   default:
-    Log.fatal("attr_comp_type_size: Unimplemented {}", static_cast<GXCompType>(compType));
+    return 0;
   }
 }
 
@@ -867,28 +866,28 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 
     return fmt::format("\n    {0} = vec4(vec3(ivec3(round_even({1}.rgb * 255.0))) / 255.0, 1.0);", outVar, matSrc);
   }
   GXDiffuseFn diffFn = cc.diffFn;
+  std::string_view normal = UsePerPixelLighting ? "vin.mv_nrm"sv : "mv_nrm"sv;
   std::string lightAttnFn;
   if (cc.attnFn == GX_AF_NONE) {
     lightAttnFn = "attn = 1.0;"s;
   } else if (cc.attnFn == GX_AF_SPOT) {
     lightAttnFn = fmt::format(R"""(
           float cosine = max(0.0, dot(ldir, light.dir));
-          float cos_attn = dot(light.cos_att, vec3(1.0, cosine, cosine * cosine));
+          float cos_attn = max(0.0, dot(light.cos_att, vec3(1.0, cosine, cosine * cosine)));
           float dist_attn = dot(light.dist_att, vec3(1.0, dist, dist2));
-          attn = max(0.0, cos_attn / dist_attn);)""");
+          attn = sel(sel(0.0, 1.0, cos_attn > 0.0), max(0.0, cos_attn / dist_attn), dist_attn != 0.0);)""");
   } else if (cc.attnFn == GX_AF_SPEC) {
-    std::string_view normal = UsePerPixelLighting ? "vin.mv_nrm"sv : "mv_nrm"sv;
-    std::string dist_attn = diffFn != GX_DF_NONE
-                                ? "dot(normalize(light.dist_att), vec3(1.0, attn, attn * attn))"
-                                : "dot(light.dist_att, vec3(1.0, attn, attn * attn))";
+    // Flipper hardware normalizes dist_att in specular mode when diffuse lighting is enabled.
+    const std::string_view dist_attn = diffFn != GX_DF_NONE
+                                           ? "dot(normalize(light.dist_att), vec3(1.0, attn, attn * attn))"sv
+                                           : "dot(light.dist_att, vec3(1.0, attn, attn * attn))"sv;
     lightAttnFn = fmt::format(R"""(
           attn = sel(0.0, max(0.0, dot({0}, light.dir)), dot({0}, ldir) >= 0.0);
-          float cos_attn = dot(light.cos_att, vec3(1.0, attn, attn * attn));
+          float cos_attn = max(0.0, dot(light.cos_att, vec3(1.0, attn, attn * attn)));
           float dist_attn = {1};
           attn = sel(sel(0.0, 1.0, cos_attn > 0.0), max(0.0, cos_attn / dist_attn), dist_attn != 0.0);)""",
                               normal, dist_attn);
   }
-  std::string_view normal = UsePerPixelLighting ? "vin.mv_nrm"sv : "mv_nrm"sv;
   std::string lightDirSetup;
   if (cc.attnFn == GX_AF_NONE) {
     lightDirSetup = fmt::format(R"""(
@@ -897,12 +896,18 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 
           float dist = sqrt(dist2);
           ldir = sel({1}, ldir / max(dist, 1e-20), dist > 0.0);)""",
                                 posVar, normal);
+  } else if (cc.attnFn == GX_AF_SPEC) {
+    lightDirSetup = fmt::format(R"""(
+          vec3 ldir = light.pos - {0};
+          float ldir_max = max(max(abs(ldir.x), abs(ldir.y)), abs(ldir.z));
+          ldir = sel(vec3(0.0), normalize(ldir / max(ldir_max, 1e-30)), ldir_max > 0.0);)""",
+                                posVar);
   } else {
     lightDirSetup = fmt::format(R"""(
           vec3 ldir = light.pos - {0};
           float dist2 = dot(ldir, ldir);
           float dist = sqrt(dist2);
-          ldir = ldir / dist;)""",
+          ldir = sel(vec3(0.0), ldir / max(dist, 1e-20), dist > 0.0);)""",
                                 posVar);
   }
   std::string_view lightDiffFn;
@@ -1417,8 +1422,9 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
           "\n    uint in_vidx = iidx;"
           "\n    vec3 in_pos = {};"
           "\n    uint in_pnmtxidx = {};"
-          "\n    vec3 mv_pos = vec4(in_pos, 1.0) * ubuf.postex_mtx[in_pnmtxidx];",
-          attr_load(config, GX_VA_POS, "in_vidx"sv), attr_load(config, GX_VA_PNMTXIDX, "in_vidx"sv));
+          "\n    vec3 mv_pos = vec4(in_pos, 1.0) * ubuf.postex_mtx[min(in_pnmtxidx, {}u)];",
+          attr_load(config, GX_VA_POS, "in_vidx"sv), attr_load(config, GX_VA_PNMTXIDX, "in_vidx"sv),
+          info.matrixLayout.postexCount - 1u);
     } else {
       // GX_LINES / GX_LINESTRIP: each instance = two vertices, expand to quad
       vtxXfrAttrsPre += fmt::format(
@@ -1432,12 +1438,13 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
           "\n    uint pnmtxidx_a = {};"
           "\n    uint pnmtxidx_b = {};"
           "\n    uint in_pnmtxidx = sel(pnmtxidx_a, pnmtxidx_b, use_b);"
-          "\n    vec3 mv_pos_a = vec4(pos_a, 1.0) * ubuf.postex_mtx[pnmtxidx_a];"
-          "\n    vec3 mv_pos_b = vec4(pos_b, 1.0) * ubuf.postex_mtx[pnmtxidx_b];"
+          "\n    vec3 mv_pos_a = vec4(pos_a, 1.0) * ubuf.postex_mtx[min(pnmtxidx_a, {}u)];"
+          "\n    vec3 mv_pos_b = vec4(pos_b, 1.0) * ubuf.postex_mtx[min(pnmtxidx_b, {}u)];"
           "\n    vec3 mv_pos = sel(mv_pos_a, mv_pos_b, use_b);",
           config.lineMode == 1 ? 2 : 1, attr_load(config, GX_VA_POS, "vidx_a"sv),
           attr_load(config, GX_VA_POS, "vidx_b"sv), attr_load(config, GX_VA_PNMTXIDX, "vidx_a"sv),
-          attr_load(config, GX_VA_PNMTXIDX, "vidx_b"sv));
+          attr_load(config, GX_VA_PNMTXIDX, "vidx_b"sv), info.matrixLayout.postexCount - 1u,
+          info.matrixLayout.postexCount - 1u);
     }
     vidxAttr = "in_vidx"sv;
   } else if (config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE) {
@@ -1459,9 +1466,9 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
 
   if (config.lineMode == 0) {
     vtxXfrAttrsPre += fmt::format(
-        "\n    vec3 mv_pos = vec4({}, 1.0) * ubuf.postex_mtx[in_pnmtxidx];"
+        "\n    vec3 mv_pos = vec4({}, 1.0) * ubuf.postex_mtx[min(in_pnmtxidx, {}u)];"
         "\n    out_pos = vec4(mv_pos, 1.0) * ubuf.proj;",
-        vtx_attr(config, GX_VA_POS));
+        vtx_attr(config, GX_VA_POS), info.matrixLayout.postexCount - 1u);
   } else if (config.lineMode == 3) {
     // GX_POINTS: expand single vertex to axis-aligned screen-space square
     vtxXfrAttrsPre +=
@@ -1474,7 +1481,7 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
         "\n    vec2 offset_ndc = (offset_px * 2.0) / ubuf.render_viewport_size;"
         "\n    out_pos = vec4(clip.xy + offset_ndc * clip.w, clip.zw);";
   } else {
-    // GX_LINES / GX_LINESTRIP: expand line segment perpendicular to direction
+    // GX_LINES / GX_LINESTRIP: Flipper/Hollywood expands horizontal-major lines along Y and vertical-major lines along X.
     vtxXfrAttrsPre +=
         "\n    vec4 clip_a = vec4(mv_pos_a, 1.0) * ubuf.proj;"
         "\n    vec4 clip_b = vec4(mv_pos_b, 1.0) * ubuf.proj;"
@@ -1482,8 +1489,7 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
         "\n    vec2 ndc_b = clip_b.xy / clip_b.w;"
         "\n    vec2 viewport_scale = ubuf.render_viewport_size / max(ubuf.logical_viewport_size, vec2(1.0));"
         "\n    vec2 delta_px = (ndc_b - ndc_a) / 2.0 * ubuf.render_viewport_size;"
-        "\n    vec2 dir_px = sel(vec2(1.0, 0.0), normalize(delta_px), dot(delta_px, delta_px) > 1e-10);"
-        "\n    vec2 perp_px = vec2(-dir_px.y, dir_px.x);"
+        "\n    vec2 perp_px = sel(vec2(1.0, 0.0), vec2(0.0, 1.0), abs(delta_px.x) >= abs(delta_px.y));"
         "\n    float line_width = ubuf.line_width * min(viewport_scale.x, viewport_scale.y);"
         "\n    vec2 offset_px = perp_px * (line_width / 2.0) * sel(-1.0, 1.0, (vidx & 1u) != 0u);"
         "\n    vec2 offset_ndc = (offset_px * 2.0) / ubuf.render_viewport_size;"
@@ -1509,9 +1515,10 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
       "vec2(-1.0, 1.0) / (6.0 * max(abs(ubuf.render_viewport_size), vec2(1.0)));"
       "\n    out_pos = vec4(out_pos.xy + out_pos.w * gx_pixel_center_correction, out_pos.zw);";
   vtxXfrAttrsPre += fmt::format(
-      "\n    vec3 nrm_tmp = vec4({}, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
+      "\n    vec3 nrm_src = {0};"
+      "\n    vec3 nrm_tmp = (in_pnmtxidx < {1}u) ? (vec4(nrm_src, 0.0) * ubuf.nrm_mtx[min(in_pnmtxidx, {2}u)]) : nrm_src;"
       "\n    vec3 mv_nrm = sel(nrm_tmp, normalize(nrm_tmp), dot(nrm_tmp, nrm_tmp) > 1e-10);",
-      vtx_attr(config, GX_VA_NRM));
+      vtx_attr(config, GX_VA_NRM), info.matrixLayout.nrmCount, info.matrixLayout.nrmCount - 1u);
 
   uniBufAttrs += "\n  mat4 proj;";
   // Only the matrix slots this shader can read are uploaded, in compacted order; see UniformMatrixLayout.
@@ -1661,64 +1668,121 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
       uniBufAttrs += fmt::format("\n  vec4 kcolor{};", i);
     }
   }
+  bool usesBump = false;
+  for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
+    if (info.sampledTexCoords.test(i) && config.tcgs[i].type >= GX_TG_BUMP0 && config.tcgs[i].type <= GX_TG_BUMP7) {
+      usesBump = true;
+      break;
+    }
+  }
+  const bool hasNbt = config.attrs[GX_VA_NRM].attrType != GX_NONE && config.attrs[GX_VA_NRM].cnt == 9;
+  if (usesBump && hasNbt) {
+    vtxXfrAttrs += fmt::format(
+        "\n    vec3 tang_src = {0};"
+        "\n    vec3 tang_tmp = (in_pnmtxidx < {2}u) ? (vec4(tang_src, 0.0) * ubuf.nrm_mtx[min(in_pnmtxidx, {3}u)]) : tang_src;"
+        "\n    vec3 mv_tang = sel(tang_tmp, normalize(tang_tmp), dot(tang_tmp, tang_tmp) > 1e-10);"
+        "\n    vec3 binrm_src = {1};"
+        "\n    vec3 binrm_tmp = (in_pnmtxidx < {2}u) ? (vec4(binrm_src, 0.0) * ubuf.nrm_mtx[min(in_pnmtxidx, {3}u)]) : binrm_src;"
+        "\n    vec3 mv_binrm = sel(binrm_tmp, normalize(binrm_tmp), dot(binrm_tmp, binrm_tmp) > 1e-10);",
+        normal_group_load(config, 1, vidxAttr), normal_group_load(config, 2, vidxAttr),
+        info.matrixLayout.nrmCount, info.matrixLayout.nrmCount - 1u);
+  }
+  std::array<bool, MaxTexCoord> tcHasProjQ{};
   for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
     if (!info.sampledTexCoords.test(i)) {
       continue;
     }
     const auto& tcg = config.tcgs[i];
-    if (tcg.type == GX_TG_MTX3x4) {
+    const bool isBump = tcg.type >= GX_TG_BUMP0 && tcg.type <= GX_TG_BUMP7;
+    const bool isSrtg = tcg.type == GX_TG_SRTG;
+    const int bumpSrcTc = (isBump && tcg.src >= GX_TG_TEXCOORD0 && tcg.src <= GX_TG_TEXCOORD6)
+                              ? static_cast<int>(tcg.src - GX_TG_TEXCOORD0)
+                              : -1;
+    const bool hasValidPostMtx =
+        config.dualTexEnabled && (tcg.type == GX_TG_MTX2x4 || tcg.type == GX_TG_MTX3x4) &&
+        tcg.postMtx >= GX_PTTEXMTX0 && ((tcg.postMtx - GX_PTTEXMTX0) / 3) < MaxPTTexMtx;
+    const bool hasProjQ =
+        isBump ? (bumpSrcTc >= 0 && bumpSrcTc < i && tcHasProjQ[static_cast<size_t>(bumpSrcTc)])
+               : ((tcg.type == GX_TG_MTX3x4) ||
+                  (config.dualTexEnabled && (tcg.type == GX_TG_MTX2x4 || tcg.type == GX_TG_MTX3x4) &&
+                   (hasValidPostMtx || tcg.normalize)));
+    tcHasProjQ[static_cast<size_t>(i)] = hasProjQ;
+    if (hasProjQ) {
       varyings.push_back({.type = "vec3", .name = fmt::format("tex{}_uvw", i)});
     } else {
       varyings.push_back({.type = "vec2", .name = fmt::format("tex{}_uv", i)});
     }
-    if (tcg.src >= GX_TG_TEX0 && tcg.src <= GX_TG_TEX7) {
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0, 1.0);", i,
-                                 vtx_attr(config, GXAttr(GX_VA_TEX0 + (tcg.src - GX_TG_TEX0))));
-    } else if (tcg.src == GX_MAX_TEXGENSRC) {
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0, 1.0);", i,
-                                 vtx_attr(config, GXAttr(GX_VA_TEX0 + i)));
-    } else if (tcg.src == GX_TG_POS) {
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, vtx_attr(config, GX_VA_POS));
-    } else if (tcg.src == GX_TG_NRM) {
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, vtx_attr(config, GX_VA_NRM));
-    } else if (tcg.src == GX_TG_BINRM) {
-      // GX source row 3 is Dolphin's tangent group in NBT normal arrays.
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, normal_group_load(config, 1, vidxAttr));
-    } else if (tcg.src == GX_TG_TANGENT) {
-      // GX source row 4 is Dolphin's binormal group in NBT normal arrays.
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, normal_group_load(config, 2, vidxAttr));
-    } else if (tcg.src == GX_TG_COLOR0) {
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}.rgb, 1.0);", i, vtx_attr(config, GX_VA_CLR0));
-    } else if (tcg.src == GX_TG_COLOR1) {
-      vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}.rgb, 1.0);", i, vtx_attr(config, GX_VA_CLR1));
-    } else
-      UNLIKELY FATAL("unhandled tcg src {}", underlying(tcg.src));
-    if (tcg.inputFormAB11) {
-      vtxXfrAttrs += fmt::format("\n    tc{}.z = 1.0;", i);
-    }
-    if (tcg.type == GX_TG_MTX2x4 || tcg.type == GX_TG_MTX3x4) {
-      if (info.indexAttr.test(GX_VA_TEX0MTXIDX + i)) {
-        vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = tc{0} * ubuf.postex_mtx[in_texmtxidx{0} / 3u];", i);
-      } else if (tcg.mtx == GX_IDENTITY) {
-        vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = tc{0}.xyz;", i);
+    if (isBump) {
+      const u32 bumpLight = static_cast<u32>(tcg.type - GX_TG_BUMP0);
+      if (bumpSrcTc >= 0 && bumpSrcTc < i && info.sampledTexCoords.test(static_cast<size_t>(bumpSrcTc))) {
+        if (hasNbt) {
+          vtxXfrAttrs += fmt::format(
+              "\n    vec3 bump{0}_ldir = ubuf.lights[{1}].pos - mv_pos;"
+              "\n    float bump{0}_max = max(max(abs(bump{0}_ldir.x), abs(bump{0}_ldir.y)), abs(bump{0}_ldir.z));"
+              "\n    bump{0}_ldir = sel(vec3(0.0), normalize(bump{0}_ldir / max(bump{0}_max, 1e-30)), bump{0}_max > 0.0);"
+              "\n    vec3 tc{0}_tmp = tc{2}_proj + vec3(dot(bump{0}_ldir, mv_tang), dot(bump{0}_ldir, mv_binrm), 0.0);",
+              i, bumpLight, bumpSrcTc);
+        } else {
+          vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = tc{1}_proj;", i, bumpSrcTc);
+        }
       } else {
-        const u32 texMtxSlot = (tcg.mtx) / 3;
-        const u32 texMtxIdx = texMtxSlot < MaxPostexMtx ? info.matrixLayout.postexRemap[texMtxSlot]
-                                                        : texMtxSlot;
-        CHECK(texMtxIdx != UniformMatrixLayout::kAbsent,
-              "texgen {} matrix slot {} missing from the uniform layout", i, texMtxSlot);
-        vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = tc{0} * ubuf.postex_mtx[{1}];", i, texMtxIdx);
+        vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = vec3(0.0, 0.0, 1.0);", i);
       }
-      if (tcg.type == GX_TG_MTX2x4) {
-        vtxXfrAttrs += fmt::format("\n    tc{0}_tmp.z = 1.0;", i);
+    } else if (isSrtg) {
+      const int ccIdx = tcg.src == GX_TG_COLOR1 ? 1 : 0;
+      vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = vec3(vout.cc{1}.rg, 1.0);", i, ccIdx);
+    } else {
+      if (tcg.src >= GX_TG_TEX0 && tcg.src <= GX_TG_TEX7) {
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0, 1.0);", i,
+                                   vtx_attr(config, GXAttr(GX_VA_TEX0 + (tcg.src - GX_TG_TEX0))));
+      } else if (tcg.src == GX_MAX_TEXGENSRC) {
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0, 1.0);", i,
+                                   vtx_attr(config, GXAttr(GX_VA_TEX0 + i)));
+      } else if (tcg.src == GX_TG_POS) {
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, vtx_attr(config, GX_VA_POS));
+      } else if (tcg.src == GX_TG_NRM) {
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, vtx_attr(config, GX_VA_NRM));
+      } else if (tcg.src == GX_TG_BINRM) {
+        // GX source row 3 is Dolphin's tangent group in NBT normal arrays.
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, normal_group_load(config, 1, vidxAttr));
+      } else if (tcg.src == GX_TG_TANGENT) {
+        // GX source row 4 is Dolphin's binormal group in NBT normal arrays.
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}, 1.0);", i, normal_group_load(config, 2, vidxAttr));
+      } else if (tcg.src == GX_TG_COLOR0) {
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}.rgb, 1.0);", i, vtx_attr(config, GX_VA_CLR0));
+      } else if (tcg.src == GX_TG_COLOR1) {
+        vtxXfrAttrs += fmt::format("\n    vec4 tc{} = vec4({}.rgb, 1.0);", i, vtx_attr(config, GX_VA_CLR1));
+      } else
+        UNLIKELY FATAL("unhandled tcg src {}", underlying(tcg.src));
+      if (tcg.inputFormAB11) {
+        vtxXfrAttrs += fmt::format("\n    tc{}.z = 1.0;", i);
       }
-    } else if (tcg.type == GX_TG_SRTG) {
-      vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = vec3(tc{0}.xy, 1.0);", i);
+      if (tcg.type == GX_TG_MTX2x4 || tcg.type == GX_TG_MTX3x4) {
+        if (info.indexAttr.test(GX_VA_TEX0MTXIDX + i)) {
+          vtxXfrAttrs += fmt::format(
+              "\n    vec3 tc{0}_tmp = (in_texmtxidx{0} >= 60u) ? tc{0}.xyz : (tc{0} * ubuf.postex_mtx[min(in_texmtxidx{0} / 3u, {1}u)]);",
+              i, info.matrixLayout.postexCount - 1u);
+        } else if (tcg.mtx >= GX_IDENTITY) {
+          vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = tc{0}.xyz;", i);
+        } else {
+          const u32 texMtxSlot = (tcg.mtx) / 3;
+          const u32 texMtxIdx = texMtxSlot < MaxPostexMtx ? info.matrixLayout.postexRemap[texMtxSlot]
+                                                          : texMtxSlot;
+          CHECK(texMtxIdx != UniformMatrixLayout::kAbsent,
+                "texgen {} matrix slot {} missing from the uniform layout", i, texMtxSlot);
+          vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = tc{0} * ubuf.postex_mtx[{1}];", i, texMtxIdx);
+        }
+        if (tcg.type == GX_TG_MTX2x4) {
+          vtxXfrAttrs += fmt::format("\n    tc{0}_tmp.z = 1.0;", i);
+        }
+      } else {
+        vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_tmp = vec3(tc{0}.xy, 1.0);", i);
+      }
     }
-    if (config.dualTexEnabled && tcg.normalize) {
+    if (config.dualTexEnabled && (tcg.type == GX_TG_MTX2x4 || tcg.type == GX_TG_MTX3x4) && tcg.normalize) {
       vtxXfrAttrs += fmt::format("\n    tc{0}_tmp = normalize(tc{0}_tmp);", i);
     }
-    if (!config.dualTexEnabled || tcg.postMtx == GX_PTIDENTITY) {
+    if (!hasValidPostMtx) {
       vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_proj = tc{0}_tmp;", i);
     } else {
       u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
@@ -1750,7 +1814,7 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
           "\n    }}",
           i);
     }
-    if (tcg.type == GX_TG_MTX3x4) {
+    if (hasProjQ) {
       vtxXfrAttrs += fmt::format("\n    vout.tex{0}_uvw = tc{0}_proj.xyz;", i);
       fragmentFnPre += fmt::format(
           "\n    vec2 tex{0}_uv = vin.tex{0}_uvw.xy;"
@@ -2008,11 +2072,11 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
     }
     if (zTexOp == GX_ZT_ADD) {
       fragmentFn += fmt::format(
-          "\n    uint oldZ = uint(round_even(clamp({0}, 0.0, 1.0) * 16777216.0));"
+          "\n    uint oldZ = uint(round_even(clamp({0}, 0.0, 1.0) * 16777215.0));"
           "\n    ztexCoord = (ztexCoord + oldZ) & 0x00ffffffu;",
           UseReversedZ ? "(1.0 - frag_pos.z)" : "frag_pos.z");
     }
-    fragmentFn += "\n    float ztexDepth = float(ztexCoord) / 16777216.0;";
+    fragmentFn += "\n    float ztexDepth = float(ztexCoord) / 16777215.0;";
     fogZCoordExpr = "ztexCoord";
   }
 
@@ -2086,7 +2150,11 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
           "\n    float fogZ = exp2(-8.0 * fogF * fogF);";
       break;
     }
-    fragmentFn += "\n    prev = vec4(mix(prev.rgb, ubuf.fog.color.rgb, vec3(clamp(fogZ, 0.0, 1.0))), prev.a);";
+    fragmentFn +=
+        "\n    int ifog = int(round_even(clamp(fogZ, 0.0, 1.0) * 256.0));"
+        "\n    ivec3 fog_prev = tev_byte_vec3f(clamp(prev.rgb, vec3(0.0), vec3(1.0)));"
+        "\n    ivec3 fog_col = tev_byte_vec3f(clamp(ubuf.fog.color.rgb, vec3(0.0), vec3(1.0)));"
+        "\n    prev = vec4(vec3((fog_prev * ivec3(256 - ifog) + fog_col * ivec3(ifog)) >> 8) / 255.0, prev.a);";
   }
   if (info.usedIndTexMtxs.any()) {
     uniBufAttrs += "\n  ivec4 ind_mtx[6];";

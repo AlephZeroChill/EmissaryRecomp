@@ -57,7 +57,7 @@ constexpr u32 MaxTevStages = GX_MAX_TEVSTAGE;
 constexpr u32 MaxColorChannels = 4;
 constexpr u32 MaxTevRegs = 4; // TEVPREV, TEVREG0-2
 constexpr u32 MaxKColors = GX_MAX_KCOLOR;
-constexpr u32 MaxTexMtx = 10;
+constexpr u32 MaxTexMtx = 11; // 10 texture matrices (rows 30..59) + row 60 (GX_IDENTITY, 0x00F0..0x00FB)
 constexpr u32 MaxPTTexMtx = 20;
 constexpr u32 MaxTexCoord = GX_MAX_TEXCOORD;
 constexpr u32 MaxVtxAttr = GX_VA_MAX_ATTR;
@@ -66,7 +66,7 @@ constexpr u32 MaxIndStages = GX_MAX_INDTEXSTAGE;
 constexpr u32 MaxIndTexMtxs = 3;
 constexpr u32 MaxVtxFmt = GX_MAX_VTXFMT;
 constexpr u32 MaxPnMtx = (GX_PNMTX9 / 3) + 1;
-// Position and texture matrices share one shader array (`ubuf.postex_mtx`), mirroring XF matrix memory: rows 0..29 (slots 0..9) are position matrices and rows 30..59 (slots 10..19) are texture matrices.
+// Position and texture matrices share one shader array (`ubuf.postex_mtx`), mirroring XF matrix memory: rows 0..29 (slots 0..9) are position matrices, rows 30..59 (slots 10..19) are texture matrices, and rows 60..62 (slot 20) are GX_IDENTITY.
 constexpr u32 MaxPostexMtx = MaxPnMtx + MaxTexMtx;
 constexpr u32 MaxIndexAttr = 12; // VA_POS -> VA_TEX7
 constexpr u32 MaxUniformSize = 3840;
@@ -542,7 +542,7 @@ inline float clear_depth_value() {
   // (verified directly: matches upstream aurora's clear_depth_value, which does this same inversion
   // and was the second missing piece alongside to_compare_function's compare-op inversion).
   const float normalizedDepth =
-      std::min(static_cast<float>(g_gxState.clearDepth) / 16777216.f, 16777215.f / 16777216.f);
+      std::clamp(static_cast<float>(g_gxState.clearDepth) / 16777215.f, 0.f, 1.f);
   return UseReversedZ ? (1.f - normalizedDepth) : normalizedDepth;
 }
 

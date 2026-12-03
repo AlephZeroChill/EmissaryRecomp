@@ -339,127 +339,115 @@ static inline void mark_pipeline_state_dirty() noexcept {
 static void flush_zfreeze_draws_if_pending() noexcept;
 
 static bool copy_xf_data(u32 addr, const u8* data, u32 len, bool bigEndian) {
-  if (addr < 0x78) {
-    // Position matrices (0x0000 - 0x0077)
-    u32 mtxIdx = addr / 12;
-    u32 startOffset = addr % 12;
-    // We only support full writes to matrices
-    XF_REQUIRE(mtxIdx < MaxPnMtx, "XF: PosMtx copy oob; mtxIdx={}", mtxIdx);
-    XF_REQUIRE(startOffset == 0 && len == 12, "XF: PosMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    flush_zfreeze_draws_if_pending();  // snapshot any pending draws before mutating position matrices
-    auto& mtx = g_gxState.pnMtx[mtxIdx].pos;
-    f32* flat = reinterpret_cast<f32*>(&mtx);
-    read_f32_words<12>(flat, data, bigEndian);  // len == 12
-    g_gxState.stateDirty = true;
-    return true;
-  } else if (addr < 0x0F0) {
-    // Texture matrices (0x078-0x0EF)
-    u32 texBase = addr - 0x078;
-    u32 mtxIdx = texBase / 12;
-    u32 startOffset = texBase % 12;
-    XF_REQUIRE(mtxIdx < MaxTexMtx, "XF TexMtx copy oob; mtxIdx={}", mtxIdx);
-    XF_REQUIRE(startOffset == 0 && (len == 8 || len == 12), "XF TexMtx sub-copy unsupported: offs={}, len={}",
-               startOffset, len);
-
-    // Determine if 2x4 or 3x4 from count
-    auto& mtx = g_gxState.texMtxs[mtxIdx];
-    f32* flat = reinterpret_cast<f32*>(&mtx);
-    if (len == 12) {
-      read_f32_words<12>(flat, data, bigEndian);
-    } else {
-      read_f32_words<8>(flat, data, bigEndian);  // len == 8
+  if (addr < 0x100) {
+    // Unified position + texture matrix memory (0x0000 - 0x00FF: 10 PosMtx + 10 TexMtx + identity rows).
+    if (addr < 0x78 && len == 12 && (addr % 12) == 0) {
+      flush_zfreeze_draws_if_pending();
+      auto& mtx = g_gxState.pnMtx[addr / 12].pos;
+      read_f32_words<12>(reinterpret_cast<f32*>(&mtx), data, bigEndian);
+      g_gxState.stateDirty = true;
+      return true;
     }
-    g_gxState.stateDirty = true;
-    return true;
-  } else if (addr >= 0x400 && addr < 0x45A) {
-    // Normal matrices (0x400-0x459)
-    u32 nrmBase = addr - 0x400;
-    u32 mtxIdx = nrmBase / 9;
-    u32 startOffset = nrmBase % 9;
-    // We only support full writes to matrices
-    XF_REQUIRE(mtxIdx < MaxPnMtx, "XF: NrmMtx copy oob; mtxIdx={}", mtxIdx);
-    XF_REQUIRE(startOffset == 0 && len == 9, "XF: NrmMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    auto& mtx = g_gxState.pnMtx[mtxIdx].nrm;
-    f32* flat = reinterpret_cast<f32*>(&mtx);
-    f32 words[9];  // len == 9: rows of 3 into the 3x4 rows
-    read_f32_words<9>(words, data, bigEndian);
-    for (u32 row = 0; row < 3; ++row) {
-      for (u32 col = 0; col < 3; ++col) {
-        flat[row * 4 + col] = words[row * 3 + col];
+    if (addr >= 0x78 && addr < 0x0FC && (len == 8 || len == 12) && ((addr - 0x78) % 12) == 0) {
+      auto& mtx = g_gxState.texMtxs[(addr - 0x78) / 12];
+      f32* flat = reinterpret_cast<f32*>(&mtx);
+      if (len == 12) {
+        read_f32_words<12>(flat, data, bigEndian);
+      } else {
+        read_f32_words<8>(flat, data, bigEndian);
+      }
+      g_gxState.stateDirty = true;
+      return true;
+    }
+    // General arbitrary sub-copy / cross-matrix burst across XF matrix memory.
+    if (addr < 0x78) {
+      flush_zfreeze_draws_if_pending();
+    }
+    for (u32 i = 0; i < len; ++i) {
+      const u32 w = addr + i;
+      const f32 val = read_f32(data + i * 4, bigEndian);
+      if (w < 0x78) {
+        f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[w / 12].pos);
+        flat[w % 12] = val;
+      } else if (w < 0x0FC) {
+        const u32 tb = w - 0x78;
+        f32* flat = reinterpret_cast<f32*>(&g_gxState.texMtxs[tb / 12]);
+        flat[tb % 12] = val;
       }
     }
     g_gxState.stateDirty = true;
     return true;
-  } else if (addr >= 0x500 && addr < 0x5F0) {
-    // Post-transform texture matrices (0x500-0x5EF)
-    u32 ptBase = addr - 0x500;
-    u32 mtxIdx = ptBase / 12;
-    u32 startOffset = ptBase % 12;
-    XF_REQUIRE(mtxIdx < MaxPTTexMtx, "XF: PTTexMtx copy oob; mtxIdx={}", mtxIdx);
-    XF_REQUIRE(startOffset == 0 && len == 12, "XF: PTTexMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    auto& mtx = g_gxState.ptTexMtxs[mtxIdx];
-    f32* flat = reinterpret_cast<f32*>(&mtx);
-    read_f32_words<12>(flat, data, bigEndian);  // startOffset == 0, len == 12
+  } else if (addr >= 0x400 && addr < 0x460) {
+    // Normal matrices (0x400-0x459: 10 x 3x3)
+    const u32 nrmBase = addr - 0x400;
+    if (nrmBase < 0x5A && (nrmBase % 9) == 0 && len == 9) {
+      auto& mtx = g_gxState.pnMtx[nrmBase / 9].nrm;
+      f32* flat = reinterpret_cast<f32*>(&mtx);
+      f32 words[9];
+      read_f32_words<9>(words, data, bigEndian);
+      for (u32 row = 0; row < 3; ++row) {
+        for (u32 col = 0; col < 3; ++col) {
+          flat[row * 4 + col] = words[row * 3 + col];
+        }
+      }
+      g_gxState.stateDirty = true;
+      return true;
+    }
+    for (u32 i = 0; i < len; ++i) {
+      const u32 w = nrmBase + i;
+      if (w >= 0x5A) break;
+      const u32 mtxIdx = w / 9;
+      const u32 elem = w % 9;
+      f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[mtxIdx].nrm);
+      flat[(elem / 3) * 4 + (elem % 3)] = read_f32(data + i * 4, bigEndian);
+    }
+    g_gxState.stateDirty = true;
+    return true;
+  } else if (addr >= 0x500 && addr < 0x600) {
+    // Post-transform texture matrices (0x500-0x5EF: 20 x 3x4, 0x5F0-0x5FF identity)
+    const u32 ptBase = addr - 0x500;
+    if (ptBase < 0xF0 && (ptBase % 12) == 0 && len == 12) {
+      auto& mtx = g_gxState.ptTexMtxs[ptBase / 12];
+      read_f32_words<12>(reinterpret_cast<f32*>(&mtx), data, bigEndian);
+      g_gxState.stateDirty = true;
+      return true;
+    }
+    for (u32 i = 0; i < len; ++i) {
+      const u32 w = ptBase + i;
+      if (w >= 0xF0) break;
+      f32* flat = reinterpret_cast<f32*>(&g_gxState.ptTexMtxs[w / 12]);
+      flat[w % 12] = read_f32(data + i * 4, bigEndian);
+    }
     g_gxState.stateDirty = true;
     return true;
   } else if (addr >= 0x600 && addr < 0x680) {
-    // Lights (0x600-0x67F) - 8 lights, 16 values each
-    u32 lightBase = addr - 0x600;
-    u32 lightIdx = lightBase / 0x10;
-    u32 startOffset = lightBase % 0x10;
-    XF_REQUIRE(lightIdx < GX::MaxLights, "XF: Light copy oob; lightIdx={}", lightIdx);
-    XF_REQUIRE(startOffset + len <= 0x10,
-               "XF: Light copy that crosses across light boundaries unsupported: offs={}, len={}", startOffset, len);
-    auto& light = g_gxState.lights[lightIdx];
-    for (u32 i = 0; i < len; i++) {
-      u32 field = startOffset + i;
-      f32 val = read_f32(data + i * 4, bigEndian);
-      u32 ival = read_u32(data + i * 4, bigEndian);
+    // Lights (0x600-0x67F) - 8 lights, 16 values each (allow cross-light bursts)
+    for (u32 i = 0; i < len; ++i) {
+      const u32 w = (addr - 0x600) + i;
+      if (w >= 0x80) break;
+      const u32 lightIdx = w / 0x10;
+      const u32 field = w % 0x10;
+      auto& light = g_gxState.lights[lightIdx];
+      const f32 val = read_f32(data + i * 4, bigEndian);
+      const u32 ival = read_u32(data + i * 4, bigEndian);
       switch (field) {
-      case 3: // Color (packed u32)
-        light.color = unpack_color(ival);
-        break;
-      case 4:
-        light.cosAtt[0] = val;
-        break; // a0
-      case 5:
-        light.cosAtt[1] = val;
-        break; // a1
-      case 6:
-        light.cosAtt[2] = val;
-        break; // a2
-      case 7:
-        light.distAtt[0] = val;
-        break; // k0
-      case 8:
-        light.distAtt[1] = val;
-        break; // k1
-      case 9:
-        light.distAtt[2] = val;
-        break; // k2
-      case 10:
-        light.pos[0] = val;
-        break; // px
-      case 11:
-        light.pos[1] = val;
-        break; // py
-      case 12:
-        light.pos[2] = val;
-        break; // pz
-      case 13:
-        light.dir[0] = val;
-        break; // nx
-      case 14:
-        light.dir[1] = val;
-        break; // ny
-      case 15:
-        light.dir[2] = val;
-        break; // nz
-      default:
-        break; // padding (0-2)
+      case 3: light.color = unpack_color(ival); break;
+      case 4: light.cosAtt[0] = val; break;
+      case 5: light.cosAtt[1] = val; break;
+      case 6: light.cosAtt[2] = val; break;
+      case 7: light.distAtt[0] = val; break;
+      case 8: light.distAtt[1] = val; break;
+      case 9: light.distAtt[2] = val; break;
+      case 10: light.pos[0] = val; break;
+      case 11: light.pos[1] = val; break;
+      case 12: light.pos[2] = val; break;
+      case 13: light.dir[0] = val; break;
+      case 14: light.dir[1] = val; break;
+      case 15: light.dir[2] = val; break;
+      default: break;
       }
+      g_gxState.preparedLightsDirtyMask |= static_cast<u8>(1u << lightIdx);
     }
-    g_gxState.preparedLightsDirtyMask |= static_cast<u8>(1u << lightIdx);
     g_gxState.stateDirty = true;
     return true;
   }
@@ -476,7 +464,7 @@ static void apply_xf_viewport() {
   const f32 oz = vp[5];
   const f32 width = sx * 2.0f;
   const f32 height = -sy * 2.0f;
-  constexpr f32 z24Scale = 16777216.0f;
+  constexpr f32 z24Scale = 16777215.0f;
 
   set_logical_viewport({
       .left = ox - 342.0f - width / 2.0f,
@@ -1349,10 +1337,8 @@ static void handle_bp(u32 value, bool bigEndian) {
     bool subtract = bp_get(value, 1, 11) != 0;
     g_gxState.blendOp = static_cast<GXLogicOp>(bp_get(value, 4, 12));
 
-    if (subtract) {
-      g_gxState.blendMode = GX_BM_SUBTRACT;
-    } else if (blendEn) {
-      g_gxState.blendMode = GX_BM_BLEND;
+    if (blendEn) {
+      g_gxState.blendMode = subtract ? GX_BM_SUBTRACT : GX_BM_BLEND;
     } else if (logicEn) {
       g_gxState.blendMode = GX_BM_LOGIC;
     } else {
@@ -1831,7 +1817,7 @@ static void handle_bp(u32 value, bool bigEndian) {
       auto& slot = g_gxState.loadedTextures[mapping->texMapId];
       auto update_hw_mips_flag = [](GXTexObj_& obj) {
         const u32 mf = bp_get(obj.mode0, 3, 5) & 3u;
-        if (mf == 1u || mf == 2u || bp_get(obj.mode1, 8, 8) != 0u) {
+        if (mf != 0u || bp_get(obj.mode1, 8, 8) != 0u) {
           obj.flags |= 1u;
         } else {
           obj.flags &= ~1u;
@@ -2020,7 +2006,6 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
     bool tcgChanged = false;
     for (u32 i = 0; i < 4 && i < MaxTexCoord; i++) {
       auto texMtx = static_cast<GXTexMtx>(bp_get(value, 6, 6 + i * 6));
-      assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
       if (g_gxState.tcgs[i].mtx != texMtx) {
         g_gxState.tcgs[i].mtx = texMtx;
         tcgChanged = true;
@@ -2041,7 +2026,6 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
     bool tcgChanged = false;
     for (u32 i = 0; i < 4 && (i + 4) < MaxTexCoord; i++) {
       auto texMtx = static_cast<GXTexMtx>(bp_get(value, 6, i * 6));
-      assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
       if (g_gxState.tcgs[i + 4].mtx != texMtx) {
         g_gxState.tcgs[i + 4].mtx = texMtx;
         tcgChanged = true;
@@ -2286,7 +2270,6 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
         bool tcgChanged = false;
         for (u32 i = 0; i < 4 && i < MaxTexCoord; i++) {
           auto texMtx = static_cast<GXTexMtx>(bp_get(val, 6, 6 + i * 6));
-          assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
           if (g_gxState.tcgs[i].mtx != texMtx) {
             g_gxState.tcgs[i].mtx = texMtx;
             tcgChanged = true;
@@ -2365,19 +2348,21 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
 
             if (tgType == 0) {
               tcg.type = proj ? GX_TG_MTX3x4 : GX_TG_MTX2x4;
+              static const GXTexGenSrc rowToSrc[] = {GX_TG_POS,  GX_TG_NRM,  GX_TG_COLOR0, GX_TG_BINRM, GX_TG_TANGENT,
+                                                     GX_TG_TEX0, GX_TG_TEX1, GX_TG_TEX2,   GX_TG_TEX3,  GX_TG_TEX4,
+                                                     GX_TG_TEX5, GX_TG_TEX6, GX_TG_TEX7};
+              if (srcRow < 13) {
+                tcg.src = rowToSrc[srcRow];
+              }
             } else if (tgType == 1) {
-              // Bump mapping
-              tcg.type = static_cast<GXTexGenType>(bp_get(val, 3, 15) + 2);
+              // Emboss bump mapping: bits 12..14 select source texcoord (0..6), bits 15..17 select light (0..7).
+              tcg.type = static_cast<GXTexGenType>(GX_TG_BUMP0 + bp_get(val, 3, 15));
+              const u32 embossSrc = bp_get(val, 3, 12);
+              tcg.src = static_cast<GXTexGenSrc>(GX_TG_TEXCOORD0 + std::min<u32>(embossSrc, 6u));
             } else if (tgType == 2 || tgType == 3) {
+              // Color texgen: tgType 2 -> COLOR0, tgType 3 -> COLOR1.
               tcg.type = GX_TG_SRTG;
-            }
-
-            // Decode source from row
-            static const GXTexGenSrc rowToSrc[] = {GX_TG_POS,  GX_TG_NRM,  GX_TG_COLOR0, GX_TG_BINRM, GX_TG_TANGENT,
-                                                   GX_TG_TEX0, GX_TG_TEX1, GX_TG_TEX2,   GX_TG_TEX3,  GX_TG_TEX4,
-                                                   GX_TG_TEX5, GX_TG_TEX6, GX_TG_TEX7};
-            if (srcRow < 13) {
-              tcg.src = rowToSrc[srcRow];
+              tcg.src = tgType == 2 ? GX_TG_COLOR0 : GX_TG_COLOR1;
             }
             mark_pipeline_state_dirty();
           }
@@ -4910,6 +4895,17 @@ extern "C" void aurora_gx_load_hardware_state(const uint32_t bpMem[256], const u
       copy_xf_data(i * 12u, reinterpret_cast<const u8*>(&xfMem[i * 12u]), 12u, false);
     }
     for (u32 i = 0; i < MaxTexMtx; ++i) {
+      if (i == 10u) {
+        // Keep GX_IDENTITY (XF row 60, 0x00F0..0x00FB) as identity if the snapshot left it all-zero.
+        bool anyNonZero = false;
+        for (u32 w = 0; w < 12u; ++w) {
+          if (xfMem[0xF0u + w] != 0u) {
+            anyNonZero = true;
+            break;
+          }
+        }
+        if (!anyNonZero) continue;
+      }
       copy_xf_data(0x78u + i * 12u, reinterpret_cast<const u8*>(&xfMem[0x78u + i * 12u]), 12u, false);
     }
     for (u32 i = 0; i < MaxPnMtx; ++i) {

@@ -43,11 +43,14 @@ bool sampled_color_channel(GXChannelID id, size_t& out) {
 
 Fog fog_uniform() {
   const auto& state = g_gxState.fog;
+  // Flipper/Hollywood fog registers encode partial 20-bit floats; Inf/NaN coefficients (e.g.
+  // startZ == endZ producing a=+Inf, c=-Inf in My Word Coach) produce zero fog on hardware.
+  const bool validFogCoeffs = std::isfinite(state.aRaw) && std::isfinite(state.c);
   Fog fog{
       .color = state.color,
-      .a = state.aRaw,
+      .a = validFogCoeffs ? state.aRaw : 0.0f,
       .b = static_cast<float>(state.bMagnitude),
-      .c = state.c,
+      .c = validFogCoeffs ? state.c : 0.0f,
       .pad = static_cast<float>(state.bShift),
   };
 
@@ -368,6 +371,32 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
+  // Emboss bump texcoords read an earlier texcoord and a hardware light; SRTG texcoords read a lit color channel.
+  for (int pass = 0; pass < MaxTexCoord; ++pass) {
+    bool changed = false;
+    for (int i = 0; i < MaxTexCoord; ++i) {
+      if (!info.sampledTexCoords.test(static_cast<size_t>(i))) {
+        continue;
+      }
+      const auto& tcg = config.tcgs[i];
+      if (tcg.type >= GX_TG_BUMP0 && tcg.type <= GX_TG_BUMP7) {
+        info.lightingEnabled = true;
+        if (tcg.src >= GX_TG_TEXCOORD0 && tcg.src <= GX_TG_TEXCOORD6) {
+          const int srcTc = static_cast<int>(tcg.src - GX_TG_TEXCOORD0);
+          if (srcTc < i && !info.sampledTexCoords.test(static_cast<size_t>(srcTc))) {
+            info.sampledTexCoords.set(static_cast<size_t>(srcTc));
+            changed = true;
+          }
+        }
+      } else if (tcg.type == GX_TG_SRTG) {
+        info.sampledColorChannels.set(tcg.src == GX_TG_COLOR1 ? 1u : 0u);
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+
   const auto loadsTevRegs = info.loadsTevRegRgb | info.loadsTevRegAlpha;
   info.uniformSize += loadsTevRegs.count() * sizeof(Vec4<float>);
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
@@ -407,9 +436,11 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       continue;
     }
     const auto& tcg = config.tcgs[i];
-    if (config.dualTexEnabled && tcg.postMtx != GX_PTIDENTITY) {
-      u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
-      info.usesPTTexMtx.set(postMtxIdx);
+    if (config.dualTexEnabled && tcg.postMtx >= GX_PTTEXMTX0) {
+      const u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
+      if (postMtxIdx < MaxPTTexMtx) {
+        info.usesPTTexMtx.set(postMtxIdx);
+      }
     }
   }
   if (info.usesPTTexMtx.any())
@@ -436,7 +467,7 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
         dynamicTexMtx = true;
         continue;
       }
-      if (tcg.mtx == GX_IDENTITY) {
+      if (tcg.mtx >= GX_IDENTITY) {
         continue;
       }
       const u32 slot = static_cast<u32>(tcg.mtx) / 3;
@@ -476,7 +507,7 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       }
     }
     for (u32 slot = MaxPnMtx; slot < MaxPostexMtx; ++slot) {
-      if (!dynamicTexMtx && !literalSlots.test(slot)) {
+      if (!layout.absolutePosRegion && !literalSlots.test(slot)) {
         continue;
       }
       layout.postexRemap[slot] = layout.postexCount;
@@ -507,7 +538,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
 
 static f32 tex_offset(GXTexOffset offs) noexcept {
   switch (offs) {
-    DEFAULT_FATAL("invalid tex offset {}", underlying(offs));
   case GX_TO_ZERO:
     return 0.f;
   case GX_TO_SIXTEENTH:
@@ -519,6 +549,8 @@ static f32 tex_offset(GXTexOffset offs) noexcept {
   case GX_TO_HALF:
     return 1.f / 2.f;
   case GX_TO_ONE:
+  default:
+    // Hardware BP 0x22 offset is 3-bit (0..7); values 6 and 7 saturate to 1.0 on Flipper/Hollywood.
     return 1.f;
   }
 }
@@ -630,10 +662,18 @@ UniformRanges build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGrou
   }
 
   const size_t normalOffset = static_cast<size_t>(dst - base);
+  static constexpr Mat3x4<float> kIdentityMtx3x4{
+      Vec4<float>{1.f, 0.f, 0.f, 0.f},
+      Vec4<float>{0.f, 1.f, 0.f, 0.f},
+      Vec4<float>{0.f, 0.f, 1.f, 0.f},
+  };
   for (u32 i = 0; i < layout.nrmCount; ++i) {
-    const u32 slot = layout.nrmSlots[i] == UniformMatrixLayout::kCurrentPnMtx ? currentNrmSlot
-                                                                             : layout.nrmSlots[i];
-    emit_bytes(&g_gxState.pnMtx[slot].nrm, sizeof(Mat3x4<float>));
+    if (layout.nrmSlots[i] == UniformMatrixLayout::kCurrentPnMtx) {
+      emit_bytes(g_gxState.currentPnMtx < MaxPnMtx ? &g_gxState.pnMtx[g_gxState.currentPnMtx].nrm : &kIdentityMtx3x4,
+                 sizeof(Mat3x4<float>));
+    } else {
+      emit_bytes(&g_gxState.pnMtx[layout.nrmSlots[i]].nrm, sizeof(Mat3x4<float>));
+    }
   }
 
   const auto loadsTevRegs = info.loadsTevRegRgb | info.loadsTevRegAlpha;

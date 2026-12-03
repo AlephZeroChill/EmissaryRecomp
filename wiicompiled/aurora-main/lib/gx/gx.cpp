@@ -49,6 +49,12 @@ static GXState make_default_gx_state() {
   for (size_t i = 0; i < state.tcgs.size(); ++i) {
     state.tcgs[i].src = static_cast<GXTexGenSrc>(GX_TG_TEX0 + i);
   }
+  // XF matrix memory row 60 (GX_IDENTITY, slot 20 -> texMtxs[10]) defaults to identity.
+  state.texMtxs[10] = {
+      Vec4<float>{1.f, 0.f, 0.f, 0.f},
+      Vec4<float>{0.f, 1.f, 0.f, 0.f},
+      Vec4<float>{0.f, 0.f, 1.f, 0.f},
+  };
   return state;
 }
 
@@ -992,13 +998,6 @@ gfx::ClipRect scale_logical_scissor_rect(const gfx::ClipRect& logicalScissor) no
 } // namespace
 
 MappedRenderState map_logical_render_state() noexcept {
-  if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
-    return {
-        .viewport = g_gxState.logicalViewport,
-        .scissor = g_gxState.logicalScissor,
-    };
-  }
-
   const auto bestScissor = best_scissor_rect(g_gxState.logicalScissor, g_gxState.logicalViewport);
   const gfx::Viewport shiftedViewport{
       .left = g_gxState.logicalViewport.left - static_cast<float>(bestScissor.xOff),
@@ -1810,8 +1809,29 @@ static inline BlendState to_blend_state(GXBlendMode mode, GXBlendFactor srcFac, 
       };
       break;
     case GX_LO_AND:
+      // Exact for 0/1 masks (src & dst = dst * src).
+      colorBlendComponent = {
+          .operation = SDL_GPU_BLENDOP_ADD,
+          .srcFactor = SDL_GPU_BLENDFACTOR_ZERO,
+          .dstFactor = SDL_GPU_BLENDFACTOR_SRC_COLOR,
+      };
+      break;
     case GX_LO_REVAND:
+      // Exact for 0/1 masks (src & ~dst = src * (1 - dst)).
+      colorBlendComponent = {
+          .operation = SDL_GPU_BLENDOP_ADD,
+          .srcFactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR,
+          .dstFactor = SDL_GPU_BLENDFACTOR_ZERO,
+      };
+      break;
     case GX_LO_XOR:
+      // Continuous extension of XOR (src*(1-dst) + dst*(1-src)); exact for 0/1 masks and ~dst inversion.
+      colorBlendComponent = {
+          .operation = SDL_GPU_BLENDOP_ADD,
+          .srcFactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR,
+          .dstFactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR,
+      };
+      break;
     case GX_LO_NOR:
     case GX_LO_EQUIV:
     case GX_LO_INV:
@@ -1854,11 +1874,19 @@ static inline BlendState to_blend_state(GXBlendMode mode, GXBlendFactor srcFac, 
   }
   BlendComponent alphaBlendComponent;
   if (dstAlpha != UINT32_MAX) {
-    alphaBlendComponent = BlendComponent{
-        .operation = SDL_GPU_BLENDOP_ADD,
-        .srcFactor = SDL_GPU_BLENDFACTOR_CONSTANT_COLOR,
-        .dstFactor = SDL_GPU_BLENDFACTOR_ZERO,
-    };
+    if (dstAlpha == 0) {
+      alphaBlendComponent = BlendComponent{
+          .operation = SDL_GPU_BLENDOP_ADD,
+          .srcFactor = SDL_GPU_BLENDFACTOR_ZERO,
+          .dstFactor = SDL_GPU_BLENDFACTOR_ZERO,
+      };
+    } else {
+      alphaBlendComponent = BlendComponent{
+          .operation = SDL_GPU_BLENDOP_ADD,
+          .srcFactor = SDL_GPU_BLENDFACTOR_CONSTANT_COLOR,
+          .dstFactor = SDL_GPU_BLENDFACTOR_ZERO,
+      };
+    }
   } else if (mode == GX_BM_BLEND) {
     alphaBlendComponent = BlendComponent{
         .operation = SDL_GPU_BLENDOP_ADD,
@@ -1987,6 +2015,8 @@ u8 comp_type_size(GXAttr attr, GXCompType type) noexcept {
     case GX_RGBX8:
     case GX_RGBA8:
       return 4;
+    default:
+      return 0;
     }
   default:
     switch (type) {
@@ -1999,7 +2029,8 @@ u8 comp_type_size(GXAttr attr, GXCompType type) noexcept {
     case GX_F32:
       return 4;
     default:
-      Log.fatal("comp_type_size: Unsupported component type {}", type);
+      // Hardware VAT component types 5..7 are invalid on non-color attributes and consume 0 bytes.
+      return 0;
     }
   }
 }
