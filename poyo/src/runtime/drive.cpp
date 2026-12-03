@@ -83,6 +83,28 @@ RunResult Result(ExitKind kind) noexcept {
 RunResult Runtime::Call(State& state, uint32_t pc) noexcept { return Enter(state, pc, true); }
 RunResult Runtime::Run(State& state, uint32_t pc) noexcept { return Enter(state, pc, false); }
 
+void Runtime::AbandonState(const State& state) noexcept {
+    bool lastActive = false;
+    {
+        std::lock_guard<std::mutex> lock(activeMu_);
+        for (Entry* cur = activations_; cur;) {
+            Entry* const next = cur->nextActive;
+            if (cur->state == &state) {
+                UnregisterActivationLocked(*cur);
+                if (active_.fetch_sub(1, std::memory_order_seq_cst) == 1) lastActive = true;
+            }
+            cur = next;
+        }
+    }
+    if (lastActive || !backend_) {
+        auto lock = LockForeground();
+        if (active_.load(std::memory_order_seq_cst) == 0) {
+            if (reclaimPending_) ReclaimLocked();
+            else if (!retired_.empty()) FreeRetiredLocked();
+        }
+    }
+}
+
 uint32_t Runtime::ExitWith(Entry& e, State& s, Pending why, uint32_t pc) noexcept {
     e.pending = why;
     s.pc = pc;

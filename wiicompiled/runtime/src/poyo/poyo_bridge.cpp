@@ -1660,7 +1660,12 @@ bool AxfxAsyncEnabled() {
 }
 
 void* NewFiberState() { return NewOwnedState().release(); }
-void FreeFiberState(void* state) { delete static_cast<State*>(state); }
+void FreeFiberState(void* state) {
+    if (!state) return;
+    auto* s = static_cast<State*>(state);
+    if (g_engine) g_engine->AbandonState(*s);
+    delete s;
+}
 void* CurrentState() { return t_current; }
 void SetCurrentState(void* state) { t_current = static_cast<State*>(state); }
 

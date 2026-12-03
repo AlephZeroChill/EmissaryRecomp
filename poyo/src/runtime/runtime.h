@@ -162,6 +162,7 @@ public:
     const GuestMemory& memory() const noexcept override { return *memory_; }
     RunResult Call(State& state, uint32_t pc) noexcept override;
     RunResult Run(State& state, uint32_t pc) noexcept override;
+    void AbandonState(const State& state) noexcept override;
     void SetHook(uint32_t pc, HookFn fn, void* user) noexcept override;
     void SetLeafHook(uint32_t pc, HookFn fn, void* user) noexcept override;
     void ClearHook(uint32_t pc) noexcept override;

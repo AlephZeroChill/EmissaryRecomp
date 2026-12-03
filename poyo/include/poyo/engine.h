@@ -113,6 +113,9 @@ public:
     virtual RunResult Call(State& state, uint32_t pc) noexcept = 0;
     // Runs from `pc` until an exit (a guest that never exits never returns).
     virtual RunResult Run(State& state, uint32_t pc) noexcept = 0;
+    // Unlinks any suspended activations referencing `state` (for embedders destroying a guest fiber without unwinding
+    // its host stack out of Run / Call). Call before freeing the fiber's host stack and State.
+    virtual void AbandonState(const State& state) noexcept = 0;
 
     // Registers (or replaces) the hook at pc; null fn clears it. Compiled code that decoded the word at pc is dropped
     // (regions now end there), also while it is on a host stack: it notices when a call it made returns. Thread-safe;
