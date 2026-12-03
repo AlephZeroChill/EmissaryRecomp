@@ -1643,6 +1643,41 @@ int RuntimeMain(int argc, char** argv) {
 
 
         const AuroraInfo auroraInfo = aurora_initialize(0, nullptr, &auroraConfig);
+        if (auroraInfo.initializationStatus == AURORA_INITIALIZATION_GRAPHICS_UNAVAILABLE) {
+            // No graphics API it draws with started (each one's reason is in the [aurora::gpu] lines above): the GPU or
+            // its driver has neither Vulkan nor Direct3D 12 (bug report #449, Intel HD Graphics of 2010). Not a crash: no
+            // guest registers or memory snapshot, and its own exit code (kExitNoGraphicsApi), which the Brawl Online
+            // launcher turns into a message of its own; the dialog is only for a start without the launcher.
+            const std::string why = auroraInfo.initializationError != nullptr ? auroraInfo.initializationError : "";
+            RT_LOG(RT_TAG_RUNTIME) << "no graphics API started on this computer: it needs "
+#if defined(_WIN32)
+                                   << "Vulkan or Direct3D 12"
+#elif defined(__APPLE__)
+                                   << "Metal"
+#else
+                                   << "Vulkan"
+#endif
+                                   << ", which this GPU or its driver does not provide (" << why << ")" << std::endl;
+            if (!BrawlOnlineCore::Enabled()) {
+                ShowRuntimeFatalPopup("no graphics API it needs started on this computer",
+#if defined(_WIN32)
+                                      "It draws with Vulkan or Direct3D 12, and this computer's graphics card or "
+                                      "its driver has neither."
+#elif defined(__APPLE__)
+                                      "It draws with Metal, which this Mac did not provide."
+#else
+                                      "It draws with Vulkan, and this computer's graphics card or its driver does "
+                                      "not have it."
+#endif
+                );
+            }
+            MarkFatalErrorReported();  // the exit handler's "exited with an error" dialog and crash log are not for this
+            SetRuntimeExitCodeImpl(kExitNoGraphicsApi);
+            aurora_shutdown();
+            DiscordPresence::Shutdown();
+            ShutdownProcessTranscript();
+            return kExitNoGraphicsApi;
+        }
         if (auroraInfo.initializationStatus != AURORA_INITIALIZATION_SUCCESS) {
             throw std::runtime_error(auroraInfo.initializationError != nullptr
                 ? auroraInfo.initializationError : "No supported graphics backend is available");

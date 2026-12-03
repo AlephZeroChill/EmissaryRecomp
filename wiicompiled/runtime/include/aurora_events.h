@@ -81,6 +81,11 @@ inline void StopBrawlOnlineForWindowClose() noexcept {
 // the Brawl Online launcher tells the player why (its handle_dolphin_exit_code.ts, 0x4c).
 constexpr int kExitGraphicsDeviceLost = 0x4c;
 
+// The exit code when no graphics API the game draws with (Vulkan or Direct3D 12 on Windows) starts at all: a GPU or
+// driver without either, such as Intel's first HD Graphics (2010, Direct3D 10.1 and OpenGL 2.1 only; Brawl Online bug
+// report #449). The launcher tells the player (its handle_dolphin_exit_code.ts, 0x4d); it is not a crash.
+constexpr int kExitNoGraphicsApi = 0x4d;
+
 [[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
     const int exitCode = aurora_closing_for_lost_device() ? kExitGraphicsDeviceLost : EXIT_SUCCESS;
     StopBrawlOnlineForWindowClose();
