@@ -112,6 +112,32 @@ struct TextureResolveIdentityCacheEntry {
 // ponytail: A fixed direct-mapped cache avoids allocator/hash-table overhead.
 static std::array<TextureResolveIdentityCacheEntry, 2048> s_textureResolveIdentityCache{};
 
+struct PaletteResolveIdentity {
+  TextureResolveIdentity tex{};
+  const void* tlutData = nullptr;
+  u32 tlutFormat = 0;
+  u32 tlutEntries = 0;
+
+  bool operator==(const PaletteResolveIdentity& rhs) const = default;
+  template <typename H>
+  friend H AbslHashValue(H h, const PaletteResolveIdentity& id) {
+    return H::combine(std::move(h), id.tex, id.tlutData, id.tlutFormat, id.tlutEntries);
+  }
+};
+
+struct PaletteResolveIdentityCacheEntry {
+  bool valid = false;
+  size_t hash = 0;
+  u64 copyTextureRevision = 0;
+  u64 validationRevision = 0;
+  u64 tlutLoadRevision = 0;
+  PaletteResolveIdentity identity{};
+  gfx::TextureBind binding{};
+};
+
+static std::array<PaletteResolveIdentityCacheEntry, 512> s_paletteResolveIdentityCache{};
+static u64 s_resolvedTexRevision = 1;
+
 static TextureResolveIdentity make_texture_resolve_identity(const GXTexObj_& obj) noexcept {
   return {
       .data = obj.data,
@@ -651,8 +677,11 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
   if (canCacheUpload) {
     store_cached_texture(obj, handle);
     if (canUseSourceCache) {
-      if (s_staticTextureSourceCache.size() >= 512) {
-        absl::erase_if(s_staticTextureSourceCache, [](const auto& item) { return item.second.handle.use_count() <= 1; });
+      if (s_staticTextureSourceCache.size() >= 2048) {
+        absl::erase_if(s_staticTextureSourceCache, [](const auto& item) {
+          return item.second.handle.use_count() <= 1 ||
+                 (s_staticTextureCacheValidationRevision - item.second.validationRevision > 128);
+        });
         clear_static_source_front_cache();
       }
       s_staticTextureSourceCache[sourceKey] = make_static_texture_source_entry(sourceKey, handle);
@@ -1082,6 +1111,7 @@ void evict_texture_object(u32 texObjId) noexcept {
       obj.set_no_cache(true);
     }
   }
+  g_gxState.texMapDirtyMask = 0xFFu;
 }
 
 void evict_tlut_object(u32 tlutObjId) noexcept {
@@ -1104,6 +1134,7 @@ void evict_tlut_object(u32 tlutObjId) noexcept {
       obj.set_no_cache(true);
     }
   }
+  g_gxState.texMapDirtyMask = 0xFFu;
 }
 
 // GXInitTexObj mints a fresh object id per call and nothing ever emits DESTROY_TEXOBJ, so the texture object memo used to be bounded only by the fact that GXInvalidateTexAll dropped it six times a frame.
@@ -1177,6 +1208,10 @@ void invalidate_static_texture_cache() noexcept {
       entry.valid = false;
       entry.binding.reset();
     }
+    for (auto& entry : s_paletteResolveIdentityCache) {
+      entry.valid = false;
+      entry.binding.reset();
+    }
   }
 
   // Everything else is revision-gated: the texture object memo, the TLUT textures (re-proved by palette digest), the static source front cache and the resolve identity cache all miss on the new revision without being torn down, so the bump costs one increment instead of dropping GPU textures and rebuilding hash tables.
@@ -1184,6 +1219,7 @@ void invalidate_static_texture_cache() noexcept {
   s_lastNoCopyResolveRevision.fill(0);
   s_lastStaticSourceResolveKeyValid.fill(false);
   s_lastStaticSourceNoCopyRevision.fill(0);
+  g_gxState.texMapDirtyMask = 0xFFu;
   prune_idle_texture_caches();
   g_gxState.stateDirty = true;
 }
@@ -1259,6 +1295,7 @@ static void mark_copy_texture_cache_changed() noexcept {
     s_copyTextureStateRevision = 1;
     s_lastNoCopyResolveRevision.fill(0);
   }
+  g_gxState.texMapDirtyMask = 0xFFu;
 }
 
 void mark_copy_texture_sampled(const void* copyDest, GXState::CopyTextureRef& copyRef) noexcept {
@@ -1312,7 +1349,7 @@ GXState::CopyTextureRef* find_cached_copy_texture(const void* copyDest, const GX
 }
 
 GXState::CopyTextureRef* find_copy_texture_for_texobj(const GXTexObj_& obj) noexcept {
-  if (obj.data == nullptr) {
+  if (obj.data == nullptr || (g_gxState.copyTextures.empty() && g_gxState.copyTextureCache.empty())) {
     return nullptr;
   }
 
@@ -1368,28 +1405,52 @@ std::atomic<u32> g_spmMarkerFrames[8];
 
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {
   ZoneScoped;
-  if (gfx::texture_replacement::take_button_icon_style_change()) invalidate_static_texture_cache();
-  struct MarkerCheck {
-    const ShaderInfo& info;
-    ~MarkerCheck() {
-      for (u32 i = 0; i < MaxTextures; ++i)
-        if (info.sampledTextures.test(i) && g_gxState.textures[i].ref && g_gxState.textures[i].ref->spmMarker < 8 &&
-            g_gxState.textures[i].ref->spmMarker != 0)
+  if (gfx::texture_replacement::take_button_icon_style_change()) UNLIKELY {
+    invalidate_static_texture_cache();
+  }
+  const u32 sampledMask = static_cast<u32>(info.sampledTextures.to_ulong());
+  if (sampledMask == 0) {
+    return;
+  }
+  // NSMBW debugging: NSMBW_NO_TEXMEMO resolves every sampled texture from scratch (no memo shortcuts).
+  static const bool noTexMemo = std::getenv("NSMBW_NO_TEXMEMO") != nullptr;
+  u32 dirtyMask = noTexMemo ? sampledMask : (static_cast<u32>(g_gxState.texMapDirtyMask) & sampledMask);
+  if (dirtyMask == 0) LIKELY {
+    if (g_gxState.anySpmMarkerBound) UNLIKELY {
+      u32 m = sampledMask;
+      while (m != 0) {
+        const u32 i = static_cast<u32>(__builtin_ctz(m));
+        m &= m - 1u;
+        if (g_gxState.textures[i].ref && g_gxState.textures[i].ref->spmMarker < 8 &&
+            g_gxState.textures[i].ref->spmMarker != 0) {
           g_spmMarkerFrames[g_gxState.textures[i].ref->spmMarker].store(gfx::current_frame() + 1, std::memory_order_relaxed);
+        }
+      }
     }
-  } markerCheck{info};
+    return;
+  }
 
-  for (u32 i = 0; i < MaxTextures; ++i) {
-    if (!info.sampledTextures.test(i)) {
-      continue;
+  auto finish_slot = [&](u32 i, bool keepDirty, bool updated) noexcept {
+    if (!keepDirty) {
+      g_gxState.texMapDirtyMask &= static_cast<u8>(~(1u << i));
     }
+    if (updated) {
+      ++s_resolvedTexRevision;
+      if (g_gxState.textures[i].ref && g_gxState.textures[i].ref->spmMarker < 8 &&
+          g_gxState.textures[i].ref->spmMarker != 0) {
+        g_gxState.anySpmMarkerBound = true;
+      }
+    }
+  };
+
+  while (dirtyMask != 0) {
+    const u32 i = static_cast<u32>(__builtin_ctz(dirtyMask));
+    dirtyMask &= dirtyMask - 1u;
 
     GXTexObj_ obj = g_gxState.loadedTextures[i];
     auto& textureBind = g_gxState.textures[i];
     const TextureResolveIdentity identity = make_texture_resolve_identity(obj);
-    // NSMBW debugging: NSMBW_NO_TEXMEMO resolves every sampled texture from scratch (no memo shortcuts).
-    static const bool noTexMemo = std::getenv("NSMBW_NO_TEXMEMO") != nullptr;
-    if (noTexMemo) {
+    if (noTexMemo) UNLIKELY {
       s_lastTextureResolveIdentityValid[i] = false;
       s_lastStaticSourceResolveKeyValid[i] = false;
     }
@@ -1401,11 +1462,11 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     const bool paletteFmt = is_palette_format(obj.format());
     if (sameResolvedTexture && s_lastNoCopyResolveRevision[i] == s_copyTextureStateRevision &&
         (!paletteFmt || s_lastTlutResolveRevision[i] == g_gxState.tlutLoadRevision)) {
+      finish_slot(i, obj.no_cache() || !canCacheUpload, false);
       continue;
     }
     const bool canUseStaticSourceKey =
-        !is_palette_format(obj.format()) && canCacheUpload && !obj.no_cache() &&
-        obj.data != nullptr;
+        !paletteFmt && canCacheUpload && !obj.no_cache() && obj.data != nullptr;
     const StaticTextureKey staticSourceKey =
         canUseStaticSourceKey ? make_static_texture_key(obj) : StaticTextureKey{};
     const size_t identityHash = canUseStaticSourceKey ? absl::Hash<TextureResolveIdentity>{}(identity) : 0;
@@ -1422,6 +1483,7 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
         s_lastStaticSourceResolveKey[i] = staticSourceKey;
         s_lastStaticSourceResolveKeyValid[i] = true;
         s_lastStaticSourceNoCopyRevision[i] = s_copyTextureStateRevision;
+        finish_slot(i, false, true);
         continue;
       }
     }
@@ -1434,26 +1496,19 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
       s_lastTextureResolveIdentityValid[i] = true;
       s_lastNoCopyResolveRevision[i] = s_copyTextureStateRevision;
       note_texture_cache_stamp();
+      finish_slot(i, false, true);
       continue;
     }
 
-    GXState::CopyTextureRef* copyRef = find_copy_texture_for_texobj(obj);
-    if (sameResolvedTexture && (!paletteFmt || s_lastTlutResolveRevision[i] == g_gxState.tlutLoadRevision)) {
-      if (copyRef == nullptr) {
-        s_lastNoCopyResolveRevision[i] = s_copyTextureStateRevision;
-        continue;
-      }
-      if (!paletteFmt && textureBind.ref == copyRef->handle) {
-        s_lastNoCopyResolveRevision[i] = 0;
-        continue;
-      }
-    }
-
-    gfx::TextureHandle handle;
+    // Resolve TLUT descriptor up front for palette textures so static CI4/CI8 textures can hit
+    // s_paletteResolveIdentityCache without hashing guest TLUT bytes on every draw.
+    GXTlutObj_ hwTlut{};
+    const GXTlutObj_* resolvedTlut = nullptr;
+    bool canUsePaletteIdentityCache = false;
+    PaletteResolveIdentity paletteId{};
+    size_t paletteIdHash = 0;
     if (paletteFmt) {
       const u32 rawTlut = static_cast<u32>(obj.tlut);
-      GXTlutObj_ hwTlut{};
-      const GXTlutObj_* resolvedTlut = nullptr;
       if ((rawTlut & 0x80000000u) != 0) {
         const u32 tmemOff = rawTlut & 0x3FFu;
         const auto& slot = g_gxState.tmemTluts[tmemOff];
@@ -1471,6 +1526,49 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
           resolvedTlut = &tlut;
         }
       }
+      if (resolvedTlut != nullptr && !obj.no_cache() && !resolvedTlut->no_cache() && obj.data != nullptr) {
+        canUsePaletteIdentityCache = true;
+        paletteId = {
+            .tex = identity,
+            .tlutData = resolvedTlut->data,
+            .tlutFormat = static_cast<u32>(resolvedTlut->format),
+            .tlutEntries = resolvedTlut->numEntries,
+        };
+        paletteIdHash = absl::Hash<PaletteResolveIdentity>{}(paletteId);
+        const auto& entry =
+            s_paletteResolveIdentityCache[paletteIdHash & (s_paletteResolveIdentityCache.size() - 1)];
+        if (!noTexMemo && entry.valid && entry.hash == paletteIdHash &&
+            entry.copyTextureRevision == s_copyTextureStateRevision &&
+            entry.validationRevision == s_staticTextureCacheValidationRevision &&
+            entry.tlutLoadRevision == g_gxState.tlutLoadRevision && entry.identity == paletteId && entry.binding) {
+          textureBind = entry.binding;
+          note_texture_cache_stamp();
+          s_lastTextureResolveIdentity[i] = identity;
+          s_lastTextureResolveIdentityValid[i] = true;
+          s_lastNoCopyResolveRevision[i] = s_copyTextureStateRevision;
+          s_lastTlutResolveRevision[i] = g_gxState.tlutLoadRevision;
+          finish_slot(i, false, true);
+          continue;
+        }
+      }
+    }
+
+    GXState::CopyTextureRef* copyRef = find_copy_texture_for_texobj(obj);
+    if (sameResolvedTexture && (!paletteFmt || s_lastTlutResolveRevision[i] == g_gxState.tlutLoadRevision)) {
+      if (copyRef == nullptr) {
+        s_lastNoCopyResolveRevision[i] = s_copyTextureStateRevision;
+        finish_slot(i, obj.no_cache() || !canCacheUpload, false);
+        continue;
+      }
+      if (!paletteFmt && textureBind.ref == copyRef->handle) {
+        s_lastNoCopyResolveRevision[i] = 0;
+        finish_slot(i, true, false);
+        continue;
+      }
+    }
+
+    gfx::TextureHandle handle;
+    if (paletteFmt) {
       if (resolvedTlut != nullptr) {
         if (copyRef != nullptr) {
           handle = resolve_dynamic_palette_texture(obj, *copyRef, *resolvedTlut);
@@ -1519,8 +1617,32 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
       entry.identity = identity;
       entry.binding = textureBind;
       note_texture_cache_stamp();
+    } else if (canUsePaletteIdentityCache && copyRef == nullptr && textureBind) {
+      auto& entry = s_paletteResolveIdentityCache[paletteIdHash & (s_paletteResolveIdentityCache.size() - 1)];
+      entry.valid = true;
+      entry.hash = paletteIdHash;
+      entry.copyTextureRevision = s_copyTextureStateRevision;
+      entry.validationRevision = s_staticTextureCacheValidationRevision;
+      entry.tlutLoadRevision = g_gxState.tlutLoadRevision;
+      entry.identity = paletteId;
+      entry.binding = textureBind;
+      note_texture_cache_stamp();
+      s_lastStaticSourceNoCopyRevision[i] = 0;
     } else {
       s_lastStaticSourceNoCopyRevision[i] = 0;
+    }
+    finish_slot(i, copyRef != nullptr || obj.no_cache() || !canCacheUpload, true);
+  }
+
+  if (g_gxState.anySpmMarkerBound) UNLIKELY {
+    u32 m = sampledMask;
+    while (m != 0) {
+      const u32 i = static_cast<u32>(__builtin_ctz(m));
+      m &= m - 1u;
+      if (g_gxState.textures[i].ref && g_gxState.textures[i].ref->spmMarker < 8 &&
+          g_gxState.textures[i].ref->spmMarker != 0) {
+        g_spmMarkerFrames[g_gxState.textures[i].ref->spmMarker].store(gfx::current_frame() + 1, std::memory_order_relaxed);
+      }
     }
   }
 }
@@ -1765,6 +1887,13 @@ gpu::GraphicsPipeline build_pipeline(const PipelineConfig& config, const GXShade
   ZoneScoped;
   const auto blendState = to_blend_state(config.blendMode, config.blendFacSrc, config.blendFacDst, config.blendOp,
                                          config.pixelFmt, config.dstAlpha);
+  const bool enableBlend =
+      !(blendState.color.operation == SDL_GPU_BLENDOP_ADD &&
+        blendState.color.srcFactor == SDL_GPU_BLENDFACTOR_ONE &&
+        blendState.color.dstFactor == SDL_GPU_BLENDFACTOR_ZERO &&
+        blendState.alpha.operation == SDL_GPU_BLENDOP_ADD &&
+        blendState.alpha.srcFactor == SDL_GPU_BLENDFACTOR_ONE &&
+        blendState.alpha.dstFactor == SDL_GPU_BLENDFACTOR_ZERO);
   const SDL_GPUColorTargetDescription colorTarget{
       .format = g_graphicsConfig.surfaceFormat,
       .blend_state =
@@ -1776,7 +1905,7 @@ gpu::GraphicsPipeline build_pipeline(const PipelineConfig& config, const GXShade
               .dst_alpha_blendfactor = blendState.alpha.dstFactor,
               .alpha_blend_op = blendState.alpha.operation,
               .color_write_mask = to_write_mask(config.colorUpdate, config.alphaUpdate),
-              .enable_blend = true,
+              .enable_blend = enableBlend,
               .enable_color_write_mask = true,
           },
   };
@@ -1795,7 +1924,7 @@ gpu::GraphicsPipeline build_pipeline(const PipelineConfig& config, const GXShade
       .depth_stencil_state =
           SDL_GPUDepthStencilState{
               .compare_op = config.depthCompare ? to_compare_function(config.depthFunc) : SDL_GPU_COMPAREOP_ALWAYS,
-              .enable_depth_test = true,
+              .enable_depth_test = config.depthCompare || config.depthUpdate,
               .enable_depth_write = config.depthUpdate,
           },
       .target_info =
@@ -2109,13 +2238,33 @@ static GXBindGroups build_bind_groups_uncached(const ShaderInfo& info) noexcept 
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   ZoneScoped;
 
-  if (!info.sampledTextures.any() && !info.sampledIndTextures.any()) {
+  const u64 sampledMask = info.sampledTextures.to_ullong();
+  const u64 sampledIndMask = info.sampledIndTextures.to_ullong();
+  if (sampledMask == 0 && sampledIndMask == 0) {
     return {};
+  }
+
+  const u32 frame = gfx::current_frame();
+  const u32 clearEpoch = gfx::bind_group_cache_epoch();
+
+  // 1-entry MRU fast path: when neither the resolved textures nor the sampled slot mask changed since
+  // the last draw, skip building/hashing/comparing the 176-byte cache key completely.
+  static u64 s_lastResolvedRev = 0;
+  static u64 s_lastSampledMask = 0;
+  static u64 s_lastIndMask = 0;
+  static u32 s_lastEpoch = 0;
+  static u32 s_lastFrame = 0;
+  static GXBindGroups s_lastBindGroups{};
+  if (s_lastResolvedRev == s_resolvedTexRevision && s_lastSampledMask == sampledMask &&
+      s_lastIndMask == sampledIndMask && s_lastEpoch == clearEpoch &&
+      static_cast<u32>(frame - s_lastFrame) < 16u && s_lastBindGroups.resolvedTextureBindGroup != nullptr) LIKELY {
+    return s_lastBindGroups;
   }
 
   constexpr size_t CacheSize = 1024;
   struct Entry {
     bool valid = false;
+    u32 epoch = 0;
     u32 frame = 0;
     HashType hash = 0;
     TextureBindGroupCacheKey key{};
@@ -2125,18 +2274,33 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
 
   const auto key = make_texture_bind_group_cache_key(info);
   const HashType hash = hash_texture_bind_group_cache_key(key);
-  const u32 frame = gfx::current_frame();
   auto& entry = cache[hash & (CacheSize - 1)];
-  if (entry.valid && entry.frame == frame && entry.hash == hash && entry.key == key) {
+  // g_cachedBindGroups retains entries for 32 frames (swept every 16 frames), so refreshing every
+  // 16 frames keeps entries alive while cutting per-frame cold misses by 16x.
+  if (entry.valid && entry.epoch == clearEpoch && static_cast<u32>(frame - entry.frame) < 16u &&
+      entry.hash == hash && entry.key == key) {
+    s_lastResolvedRev = s_resolvedTexRevision;
+    s_lastSampledMask = sampledMask;
+    s_lastIndMask = sampledIndMask;
+    s_lastEpoch = clearEpoch;
+    s_lastFrame = entry.frame;
+    s_lastBindGroups = entry.bindGroups;
     return entry.bindGroups;
   }
 
   const auto bindGroups = build_bind_groups_uncached(info);
   entry.valid = true;
+  entry.epoch = clearEpoch;
   entry.frame = frame;
   entry.hash = hash;
   entry.key = key;
   entry.bindGroups = bindGroups;
+  s_lastResolvedRev = s_resolvedTexRevision;
+  s_lastSampledMask = sampledMask;
+  s_lastIndMask = sampledIndMask;
+  s_lastEpoch = clearEpoch;
+  s_lastFrame = frame;
+  s_lastBindGroups = bindGroups;
   return bindGroups;
 }
 
@@ -2179,10 +2343,17 @@ void shutdown() noexcept {
     entry.valid = false;
     entry.binding.reset();
   }
+  for (auto& entry : s_paletteResolveIdentityCache) {
+    entry.valid = false;
+    entry.binding.reset();
+  }
   s_lastTextureResolveIdentityValid.fill(false);
   s_lastStaticSourceResolveKeyValid.fill(false);
   g_gxState.loadedTextures.fill({});
   g_gxState.loadedTluts.fill({});
+  g_gxState.texMapDirtyMask = 0xFFu;
+  g_gxState.anySpmMarkerBound = false;
+  ++s_resolvedTexRevision;
   clear_copy_texture_cache();
 }
 } // namespace aurora::gx

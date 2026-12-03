@@ -216,6 +216,7 @@ struct AlphaCompare {
 static_assert(std::has_unique_object_representations_v<AlphaCompare>);
 struct IndTexMtxInfo {
   Mat3x2<float> mtx;
+  s32 rawMantissa[3][2]{};
   s8 scaleExp = 0;
   // Accumulated adjScale bits from BP registers (2 bits per row, 3 rows)
   u8 adjScaleRaw = 0;
@@ -353,10 +354,12 @@ struct GXState {
   std::array<Light, GX::MaxLights> lights;
   // Light direction sanitization/normalization is independent of the draw.
   std::array<Light, GX::MaxLights> preparedLights;
-  bool preparedLightsDirty = true;
+  u8 preparedLightsDirtyMask = 0xFFu;
   std::array<TevStage, MaxTevStages> tevStages;
   std::array<gfx::TextureBind, MaxTextures> textures;
   std::array<GXTexObj_, MaxTextures> loadedTextures;
+  u8 texMapDirtyMask = 0xFFu;
+  bool anySpmMarkerBound = false;
   std::array<GXTlutObj_, MaxTluts> loadedTluts;
   std::array<TmemTlutSlot, 1024> tmemTluts;
   u64 tlutLoadRevision = 1;
