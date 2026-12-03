@@ -10,6 +10,7 @@
 #include "brawl_online_ipc.h"
 #include "brawl_rollback.h"
 #include "det_clock.h"
+#include "hle/gx/gx_internal.h"
 #include "memory.h"
 #include "memory_access.h"
 #include "runtime_config.h"
@@ -789,7 +790,9 @@ bool IsPureLeafTypedNative(const TranslatedFunctionInfo* info) {
     // Pure GX state / draw / display-list HLE functions.
     if (std::strncmp(info->name, "GX__", 4) == 0 || std::strncmp(info->name, "__GX__", 6) == 0) return true;
     // Pure cache-maintenance and time helpers.
-    if (a == 0x801D76BCu || a == 0x801D76E8u || a == 0x801D7718u || a == 0x801D7748u || a == 0x801E1B34u) return true;
+    if (a == 0x801D76BCu || a == 0x801D76E8u || a == 0x801D7718u || a == 0x801D7748u || a == 0x801D7774u ||
+        a == 0x801D7950u || a == 0x801D7974u || a == 0x801D7998u || a == 0x801D7A38u || a == 0x801E1B34u)
+        return true;
     return false;
 }
 
@@ -1286,6 +1289,10 @@ void MmioStore(void*, uint32_t address, const uint8_t* bytes, uint32_t size) noe
     }
 }
 
+void DmaWrite(void*, uint32_t address, uint32_t size) noexcept {
+    GxNotifyGuestRamDmaWrite(address, size);
+}
+
 // mftb / mftbu (the engine does not say which): the deterministic clock's guest read, which steps it, as the
 // runtime's PPC_Mftb does; the steady clock outside deterministic mode.
 uint64_t Timebase(void*) noexcept {
@@ -1319,6 +1326,7 @@ void Initialize() {
     if (!g_engine) Fatal("could not create the engine: " + error);
     g_memory = &g_engine->memory();
     g_engine->SetStoreHandler(&MmioStore, nullptr);
+    g_engine->SetDmaWriteHandler(&DmaWrite, nullptr);
     g_engine->SetTimebase(&Timebase, nullptr);
     // Poyo manages code invalidation directly (no interpreter block cache): keep rollback mark saves/restores from
     // bumping markEpoch on every frame, which otherwise forces GeckoPlan::Classify + sort on every rollback update.

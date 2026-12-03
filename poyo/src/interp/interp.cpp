@@ -139,6 +139,9 @@ void LockedCacheDma(State& s, const Bus& bus) noexcept {
                 BusWriteBytes(bus, toCache ? lc : mem, line, 32);
             }
         }
+        if (!toCache && bus.dmaWrite != nullptr) {
+            bus.dmaWrite(bus.user, memAddress, total);
+        }
     }
     s.spr[spr::kDmaL] = dmal & ~0x2u;  // DMA_T clears: the transfer is done
 }

@@ -1,6 +1,7 @@
 #include "brawl_dirty_memory.h"
 // Data/instruction/locked cache maintenance HLE.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -151,6 +152,7 @@ PPC_NATIVE_OVERRIDE_VOID(801D76BC, DCInvalidateRange_HLE, (uint32_t addr, uint32
 PPC_NATIVE_OVERRIDE_VOID(801D76E8, DCFlushRange_HLE, (uint32_t addr, uint32_t length), (addr, length));
 PPC_NATIVE_OVERRIDE_VOID(801D7718, DCStoreRange_HLE, (uint32_t addr, uint32_t length), (addr, length));
 PPC_NATIVE_OVERRIDE_VOID(801D7748, DCFlushRangeNoSync_HLE, (uint32_t addr, uint32_t length), (addr, length));
+PPC_NATIVE_OVERRIDE_VOID(801D7774, DCStoreRangeNoSync_801a16b8, (uint32_t addr, uint32_t length), (addr, length));
 
 // ----------------------------------------------------------------------------
 // CPU Cache Maintenance Stubs (DC/IC/LC)
@@ -201,7 +203,64 @@ bool CopyGuestRange(uint32_t dstAddr, uint32_t srcAddr, uint32_t len, const char
     }
 }
 
+bool CopyLockedCache(uint32_t ramAddr, uint32_t lcTag, uint32_t bytes, bool toCache, const char* opName)
+{
+    if (bytes == 0) {
+        return true;
+    }
+    const uint32_t memAddr = 0x80000000u | ((ramAddr & 0x1FFFFFFFu) & ~(kCacheOpLineSize - 1u));
+    uint32_t lcOff = (lcTag & ~(kCacheOpLineSize - 1u)) & 0x3FFFFu;
+    uint32_t remaining = bytes;
+    uint32_t curMem = memAddr;
+    while (remaining != 0) {
+        const uint32_t chunk = std::min(remaining, 0x40000u - lcOff);
+        const uint32_t lcAddr = 0xE0000000u | lcOff;
+        if (!CopyGuestRange(toCache ? lcAddr : curMem, toCache ? curMem : lcAddr, chunk, opName)) {
+            return false;
+        }
+        curMem += chunk;
+        lcOff = (lcOff + chunk) & 0x3FFFFu;
+        remaining -= chunk;
+    }
+    if (!toCache) {
+        GxNotifyGuestRamDmaWrite(memAddr, bytes);
+    }
+    return true;
+}
+
 } // namespace
+
+extern "C" void LCLoadBlocks_Brawl_HLE(uint32_t destTag, uint32_t srcAddr, uint32_t numBlocks)
+{
+    const uint32_t bytes = DecodeLcBlockCount(numBlocks) * kCacheOpLineSize;
+    CopyLockedCache(srcAddr, destTag, bytes, /*toCache=*/true, "LCLoadBlocks");
+}
+
+extern "C" void LCStoreBlocks_Brawl_HLE(uint32_t destAddr, uint32_t srcTag, uint32_t numBlocks)
+{
+    const uint32_t bytes = DecodeLcBlockCount(numBlocks) * kCacheOpLineSize;
+    CopyLockedCache(destAddr, srcTag, bytes, /*toCache=*/false, "LCStoreBlocks");
+}
+
+extern "C" uint32_t LCLoadData_Brawl_HLE(uint32_t destTag, uint32_t srcAddr, uint32_t len)
+{
+    const uint32_t blocks = (len + (kCacheOpLineSize - 1u)) >> 5;
+    if (blocks == 0) {
+        return 0;
+    }
+    CopyLockedCache(srcAddr, destTag, blocks * kCacheOpLineSize, /*toCache=*/true, "LCLoadData");
+    return (blocks + (kLcOpMaxBlocksPerTransfer - 1u)) >> 7;
+}
+
+extern "C" uint32_t LCStoreData_Brawl_HLE(uint32_t destAddr, uint32_t srcTag, uint32_t len)
+{
+    const uint32_t blocks = (len + (kCacheOpLineSize - 1u)) >> 5;
+    if (blocks == 0) {
+        return 0;
+    }
+    CopyLockedCache(destAddr, srcTag, blocks * kCacheOpLineSize, /*toCache=*/false, "LCStoreData");
+    return (blocks + (kLcOpMaxBlocksPerTransfer - 1u)) >> 7;
+}
 
 extern "C" void DCZeroRange_HLE(CpuContext* ctx)
 {
@@ -295,4 +354,8 @@ PPC_NATIVE_OVERRIDE_VOID(801d77cc, Cache_Maintenance_Stub, (), ()); // ICInvalid
 PPC_NATIVE_OVERRIDE_VOID(801d7800, Cache_Maintenance_Stub, (), ()); // ICFlashInvalidate
 PPC_NATIVE_OVERRIDE_VOID(801d7810, Cache_Maintenance_Stub, (), ()); // ICEnable
 PPC_NATIVE_OVERRIDE_VOID(801d7928, Cache_Maintenance_Stub, (), ()); // LCDisable
+PPC_NATIVE_OVERRIDE_VOID(801d7950, LCLoadBlocks_Brawl_HLE, (uint32_t destTag, uint32_t srcAddr, uint32_t numBlocks), (destTag, srcAddr, numBlocks)); // LCLoadBlocks
+PPC_NATIVE_OVERRIDE_VOID(801d7974, LCStoreBlocks_Brawl_HLE, (uint32_t destAddr, uint32_t srcTag, uint32_t numBlocks), (destAddr, srcTag, numBlocks)); // LCStoreBlocks
+PPC_NATIVE_OVERRIDE(801d7998, LCLoadData_Brawl_HLE, uint32_t, (uint32_t destTag, uint32_t srcAddr, uint32_t len), (destTag, srcAddr, len)); // LCLoadData
+PPC_NATIVE_OVERRIDE(801d7a38, LCStoreData_Brawl_HLE, uint32_t, (uint32_t destAddr, uint32_t srcTag, uint32_t len), (destAddr, srcTag, len)); // LCStoreData
 PPC_NATIVE_OVERRIDE_VOID(801d7c40, Cache_Maintenance_Stub, (), ()); // OS____CacheInit

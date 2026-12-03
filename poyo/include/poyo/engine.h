@@ -75,6 +75,10 @@ inline constexpr uint32_t kGatherPipeBufferBytes = 4096;
 // Time base source callback for mftb. Must not throw.
 using TimebaseFn = uint64_t (*)(void* user) noexcept;
 
+// Locked-cache DMA store notification (LC -> guest RAM). Called after the bytes land in RAM, on the thread running
+// guest code; must not call Run / Call, switch fibers, or throw.
+using DmaWriteHandler = void (*)(void* user, uint32_t address, uint32_t size) noexcept;
+
 struct EngineOptions {
     uint64_t codeBytes = 256ull << 20;  // code arena
     uint64_t dataBytes = 32ull << 20;   // data arena
@@ -129,6 +133,8 @@ public:
     virtual void ClearHook(uint32_t pc) noexcept = 0;
     // Receives guest stores into the MMIO window (StoreHandler). Thread-safe; null: such stores are dropped.
     virtual void SetStoreHandler(StoreHandler fn, void* user) noexcept = 0;
+    // Receives locked-cache DMA stores into guest RAM (DmaWriteHandler). Thread-safe; null: no notification.
+    virtual void SetDmaWriteHandler(DmaWriteHandler fn, void* user) noexcept = 0;
 
     // Guest memory written by the host (DMA, HLE copies, loaders): drops compiled code that decoded those bytes.
     // Thread-safe. Writes through GuestMemory::Write must be followed by this when they may hit code.

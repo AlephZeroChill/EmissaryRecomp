@@ -107,6 +107,7 @@ Bus Runtime::MakeBus(void* user, bool entry) const noexcept {
     bus.slowStore = entry ? &SlowStoreEntry : &SlowStoreRuntime;
     bus.invalidate = entry ? &InvalidateEntry : &InvalidateRuntime;
     bus.timebase = entry ? &TimebaseEntry : &TimebaseRuntime;
+    bus.dmaWrite = entry ? &DmaWriteEntry : &DmaWriteRuntime;
     bus.user = user;
     return bus;
 }
@@ -821,6 +822,30 @@ void Runtime::SetStoreHandler(StoreHandler fn, void* user) noexcept {
     storeSeq_.store(seq + 2u, std::memory_order_release);
 }
 
+void Runtime::SetDmaWriteHandler(DmaWriteHandler fn, void* user) noexcept {
+    std::lock_guard<std::mutex> lock(callbackMu_);
+    const uint32_t seq = dmaWriteSeq_.load(std::memory_order_relaxed);
+    dmaWriteSeq_.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    dmaWriteFn_.store(fn, std::memory_order_relaxed);
+    dmaWriteUser_.store(user, std::memory_order_relaxed);
+    dmaWriteSeq_.store(seq + 2u, std::memory_order_release);
+}
+
+void Runtime::NotifyDmaWrite(uint32_t address, uint32_t size) const noexcept {
+    DmaWriteHandler fn = nullptr;
+    void* user = nullptr;
+    for (;;) {
+        const uint32_t seq1 = dmaWriteSeq_.load(std::memory_order_acquire);
+        if (seq1 & 1u) continue;
+        fn = dmaWriteFn_.load(std::memory_order_relaxed);
+        user = dmaWriteUser_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (dmaWriteSeq_.load(std::memory_order_relaxed) == seq1) break;
+    }
+    if (fn) fn(user, address, size);
+}
+
 void Runtime::MmioStore(uint32_t address, const uint8_t* bytes, uint32_t size) const noexcept {
     StoreHandler fn = nullptr;
     void* user = nullptr;
@@ -987,6 +1012,15 @@ uint64_t Runtime::TimebaseEntry(void* user) noexcept {
     return e->rt->ReadTimebase();
 }
 uint64_t Runtime::TimebaseRuntime(void* user) noexcept { return static_cast<Runtime*>(user)->ReadTimebase(); }
+
+void Runtime::DmaWriteEntry(void* user, uint32_t address, uint32_t size) noexcept {
+    Entry* e = static_cast<Entry*>(user);
+    e->rt->PipeDrain(*e);  // preserve ordering with preceding gather-pipe writes
+    e->rt->NotifyDmaWrite(address, size);
+}
+void Runtime::DmaWriteRuntime(void* user, uint32_t address, uint32_t size) noexcept {
+    static_cast<Runtime*>(user)->NotifyDmaWrite(address, size);
+}
 
 void PerfMapAdd(const void* code, size_t size, const char* prefix, uint32_t pc) noexcept {
 #if defined(__linux__)

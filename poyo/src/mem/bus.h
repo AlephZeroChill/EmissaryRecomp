@@ -20,6 +20,8 @@ struct Bus {
     void (*invalidate)(void* user, uint32_t address, uint32_t size) noexcept = nullptr;
     // mftb: the time base (the embedder's deterministic clock).
     uint64_t (*timebase)(void* user) noexcept = nullptr;
+    // Locked-cache DMA store into guest RAM (LC -> RAM): notify the embedder after the bytes land.
+    void (*dmaWrite)(void* user, uint32_t address, uint32_t size) noexcept = nullptr;
     void* user = nullptr;
 
     uint8_t* Host(uint32_t address) const noexcept { return base + (address & layout::kWindowMask); }

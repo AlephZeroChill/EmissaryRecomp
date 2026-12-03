@@ -167,6 +167,7 @@ public:
     void SetLeafHook(uint32_t pc, HookFn fn, void* user) noexcept override;
     void ClearHook(uint32_t pc) noexcept override;
     void SetStoreHandler(StoreHandler fn, void* user) noexcept override;
+    void SetDmaWriteHandler(DmaWriteHandler fn, void* user) noexcept override;
     void InvalidateRange(uint32_t address, uint32_t size) noexcept override;
     void InvalidateIfChanged(uint32_t address, uint32_t size) noexcept override;
     void Write(uint32_t address, const void* data, uint32_t size) noexcept override;
@@ -376,6 +377,9 @@ private:
     // An MMIO store (layout.h kMmioOffset): to the embedder's handler, never to memory.
     void MmioStore(uint32_t address, const uint8_t* bytes, uint32_t size) const noexcept;
     static uint64_t TimebaseRuntime(void* user) noexcept;
+    static void DmaWriteEntry(void* user, uint32_t address, uint32_t size) noexcept;
+    static void DmaWriteRuntime(void* user, uint32_t address, uint32_t size) noexcept;
+    void NotifyDmaWrite(uint32_t address, uint32_t size) const noexcept;
     bool SlowStore(Entry* e, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept;
     // The write-gather pipe (engine.h StoreHandler, jit_abi.h): a store to the pipe address joins e's buffer (draining
     // it first when the bytes do not fit); PipeDrain hands the pending bytes to the store handler as one run. Every
@@ -402,6 +406,9 @@ private:
     std::atomic<uint32_t> storeSeq_{0};
     std::atomic<StoreHandler> storeFn_{nullptr};
     std::atomic<void*> storeUser_{nullptr};
+    std::atomic<uint32_t> dmaWriteSeq_{0};
+    std::atomic<DmaWriteHandler> dmaWriteFn_{nullptr};
+    std::atomic<void*> dmaWriteUser_{nullptr};
     uint32_t pipe_ = 0;  // EngineOptions::gatherPipeAddress (0: no pipe), validated by Init
 
     static uint64_t MonoNowNs() noexcept {
