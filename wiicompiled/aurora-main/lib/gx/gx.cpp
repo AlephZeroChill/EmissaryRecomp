@@ -1403,10 +1403,35 @@ GXState::CopyTextureRef* find_copy_texture_for_texobj(const GXTexObj_& obj) noex
 // and its bubbles), so the overlay can show its own controls panel there (settings_overlay.cpp).
 std::atomic<u32> g_spmMarkerFrames[8];
 
+static std::atomic<u64> s_guestTexRamWriteEpoch{0};
+static u64 s_seenGuestTexRamWriteEpoch = 0;
+
+static bool take_guest_tex_ram_write() noexcept {
+  const u64 cur = s_guestTexRamWriteEpoch.load(std::memory_order_acquire);
+  if (cur == s_seenGuestTexRamWriteEpoch) LIKELY {
+    return false;
+  }
+  s_seenGuestTexRamWriteEpoch = cur;
+  return true;
+}
+
+extern "C" void aurora_notify_tex_ram_write() {
+  s_guestTexRamWriteEpoch.fetch_add(1, std::memory_order_release);
+}
+
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {
   ZoneScoped;
   if (gfx::texture_replacement::take_button_icon_style_change()) UNLIKELY {
     invalidate_static_texture_cache();
+  }
+  if (take_guest_tex_ram_write()) UNLIKELY {
+    invalidate_static_texture_cache();
+    s_lastTextureResolveIdentityValid.fill(false);
+    s_lastNoCopyResolveRevision.fill(0);
+    s_lastStaticSourceResolveKeyValid.fill(false);
+    s_lastStaticSourceNoCopyRevision.fill(0);
+    g_gxState.texMapDirtyMask = 0xFFu;
+    g_gxState.stateDirty = true;
   }
   const u32 sampledMask = static_cast<u32>(info.sampledTextures.to_ulong());
   if (sampledMask == 0) {
