@@ -1141,8 +1141,19 @@ bool present_presentation_job(const PresentationJob& job) {
         presented = true;
         gx::note_presented_slot(job.sequence, job.slot);
         {
+          // Late: over 2 ms past its time. An inserted frame of a frame whose slots come faster than the screen
+          // refreshes (180 on 144 Hz: job.spaced false) may also wait up to a refresh for a swapchain image in its
+          // acquire (V-Sync with Mailbox in exclusive fullscreen: the image a newer present replaced comes back at the
+          // next refresh). That is the screen taking its pictures at its own pace, as it does above its refresh, not
+          // a machine behind; counted, it had the controller drop such a frame's slots (180 -> 120 on 144 Hz, bug
+          // #465). Later than a refresh and 2 ms still counts (a GPU behind holds the acquire longer).
+          std::chrono::nanoseconds lateAfter = std::chrono::milliseconds(2);
+          if (!job.spaced) {
+            lateAfter += std::chrono::nanoseconds(
+                static_cast<int64_t>(g_displayPeriodNanos.load(std::memory_order_acquire)));
+          }
           const bool late = job.interpolated && job.presentAt != PresentClock::time_point{} &&
-                            presentStarted - job.presentAt > std::chrono::milliseconds(2);
+                            presentStarted - job.presentAt > lateAfter;
           if (late) g_lateSlotsForController.fetch_add(1, std::memory_order_relaxed);
           pacing_note_present(presentStarted, job, late);
         }

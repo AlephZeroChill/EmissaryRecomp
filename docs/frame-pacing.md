@@ -45,8 +45,9 @@ kept up; the picture didn't:
   `AURORA_PREDICT_ROLLBACK_HOLD=1` restores the old hold. The frame is still counted (`rollback frames` in `frames:`).
 - **Online slot controller** (`gx::report_presentation_health`, from aurora.cpp `end_frame`, one look per presented
   paced frame). A frame misses when its image came over 2 ms past its hold after the game thread waited for the
-  previous frame's encode, an inserted frame presented over 2 ms late, inserted frames were dropped for a newer frame,
-  or the presenter's queue overflowed. A quarter of a second's frames missing lowers the target one even step, never
+  previous frame's encode, an inserted frame presented over 2 ms late (a refresh and 2 ms when the frame's slots come
+  faster than the refresh: 180 on 144 Hz waits in the swapchain acquire for the screen, bug #465), inserted frames
+  were dropped for a newer frame, or the presenter's queue overflowed. A quarter of a second's frames missing lowers the target one even step, never
   below one inserted frame; restoring is as before (clean windows, doubling backoff). The log line gives the counts
   by reason. `AURORA_PACING_CONTROLLER=0` turns it off.
 - **Even steps** (`even_slot_count`, both controllers): on a fixed-refresh screen whose refresh is a whole multiple of
