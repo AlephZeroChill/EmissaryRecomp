@@ -113,8 +113,11 @@ enum class RelocKind : uint8_t {
     LinkSlotRel32,   // a 32-bit field relative to the per-target data-arena uint64_t link slot (`symbol` = canonical pc)
     HotToColdRel32,  // a 32-bit RIP-relative branch in hot code targeting `symbol` bytes into cold code
     ColdToHotRel32,  // a 32-bit RIP-relative branch in cold code targeting `symbol` bytes into hot code
-    A64Adrp,         // an AArch64 ADRP + ADD/LDR pair targeting data-arena offset `symbol`
+    A64Adrp,         // an AArch64 ADRP + ADD/LDRB pair targeting data-arena offset `symbol`
     A64Branch26,     // an AArch64 B/BL targeting code-arena offset `symbol`
+    A64LinkSlotAdrp, // an AArch64 ADRP + LDR_X pair targeting per-target data-arena uint64_t link slot (`symbol` = canon)
+    A64HotToColdB26, // an AArch64 B in hot code targeting `symbol` bytes into cold code
+    A64ColdToHotB26, // an AArch64 B in cold code targeting `symbol` bytes into hot code
 };
 struct Reloc {
     uint32_t offset;        // from the start of the region's hot (cold == false) or cold (cold == true) code

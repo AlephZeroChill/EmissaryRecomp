@@ -251,3 +251,51 @@ TEST(A64BranchRangeAndLabelErrors) {
         CHECK(i.words().empty());
     }
 }
+
+TEST(A64NeonFpParityEncodings) {
+    Emitter e;
+    e.Frinti(FSize::D, 3, 4);
+    e.Frinti(FSize::S, 3, 4);
+    e.Fmla2D(3, 4, 5);
+    e.Fmls2D(3, 4, 5);
+    e.Add2D(3, 4, 5);
+    e.Shl2D(3, 4, 35);
+    e.Cmeq2D(3, 4, 5);
+    e.Bic16B(3, 4, 5);
+    e.Uminv4S(3, 4);
+    e.Umaxv4S(3, 4);
+    e.Rev32_8B(3, 4);
+    e.Rev32_16B(3, 4);
+    e.Rev64_8B(3, 4);
+    e.Rev64_16B(3, 4);
+    e.Rev16_8B(3, 4);
+    e.Ext8B(3, 4, 5, 4);
+    e.Fmul2S(3, 4, 5);
+    e.Fcvtzs2S(3, 4);
+    e.Scvtf2D(3, 4);
+    e.Smin2S(3, 4, 5);
+    e.Smax2S(3, 4, 5);
+    e.Fcmeq2S(3, 4, 5);
+    e.Dup2SFromGpr(3, 4);
+    e.Dup2S(3, 4, 0);
+    e.Uxtl8H(3, 4);
+    e.Sxtl8H(3, 4);
+    e.Uxtl4S(3, 4);
+    e.Sxtl4S(3, 4);
+    e.Uxtl2D(3, 4);
+    e.Sxtl2D(3, 4);
+    e.Sqxtn4H(3, 4);
+    e.Sqxtun4H(3, 4);
+    e.Sqxtn8B(3, 4);
+    e.Sqxtun8B(3, 4);
+    CHECK(e.Finish());
+    const uint32_t expected[] = {
+        0x1E67C083u, 0x1E27C083u, 0x4E65CC83u, 0x4EE5CC83u, 0x4EE58483u, 0x4F635483u, 0x6EE58C83u, 0x4E651C83u,
+        0x6EB1A883u, 0x6EB0A883u, 0x2E200883u, 0x6E200883u, 0x0E200883u, 0x4E200883u, 0x0E201883u, 0x2E052083u,
+        0x2E25DC83u, 0x0EA1B883u, 0x4E61D883u, 0x0EA56C83u, 0x0EA56483u, 0x0E25E483u, 0x0E040C83u, 0x0E040483u,
+        0x2F08A483u, 0x0F08A483u, 0x2F10A483u, 0x0F10A483u, 0x2F20A483u, 0x0F20A483u, 0x0E614883u, 0x2E612883u,
+        0x0E214883u, 0x2E212883u,
+    };
+    CHECK_EQ(e.words().size(), sizeof(expected) / sizeof(expected[0]));
+    for (size_t i = 0; i < e.words().size(); ++i) CHECK_EQ(e.words()[i], expected[i]);
+}

@@ -242,6 +242,7 @@ public:
     void Fneg(FSize s, V d, V n);
     void Fabs(FSize s, V d, V n);
     void Fsqrt(FSize s, V d, V n);
+    void Frinti(FSize s, V d, V n);  // round to integral in current FPCR rounding mode
     void FcvtDS(V d, V n);  // fcvt dd, sn
     void FcvtSD(V d, V n);  // fcvt sd, dn
     void Fcmp(FSize s, V n, V m);
@@ -282,6 +283,38 @@ public:
     void Fcvtl2D(V d, V n);  // fcvtl vd.2d, vn.2s
     void Fcvtn2S(V d, V n);  // fcvtn vd.2s, vn.2d
     void Movi2DZero(V d);    // movi vd.2d, #0
+    void Fmla2D(V d, V n, V m);
+    void Fmls2D(V d, V n, V m);
+    void Add2D(V d, V n, V m);
+    void Shl2D(V d, V n, uint32_t shift);
+    void Cmeq2D(V d, V n, V m);
+    void Bic16B(V d, V n, V m);
+    void Uminv4S(V d, V n);
+    void Umaxv4S(V d, V n);
+    void Rev32_8B(V d, V n);
+    void Rev32_16B(V d, V n);
+    void Rev64_8B(V d, V n);
+    void Rev64_16B(V d, V n);
+    void Rev16_8B(V d, V n);
+    void Ext8B(V d, V n, V m, uint32_t imm3);
+    void Fmul2S(V d, V n, V m);
+    void Fcvtzs2S(V d, V n);
+    void Scvtf2D(V d, V n);
+    void Smin2S(V d, V n, V m);
+    void Smax2S(V d, V n, V m);
+    void Fcmeq2S(V d, V n, V m);
+    void Dup2SFromGpr(V d, R n);
+    void Dup2S(V d, V n, uint32_t i);
+    void Uxtl8H(V d, V n);
+    void Sxtl8H(V d, V n);
+    void Uxtl4S(V d, V n);
+    void Sxtl4S(V d, V n);
+    void Uxtl2D(V d, V n);
+    void Sxtl2D(V d, V n);
+    void Sqxtn4H(V d, V n);
+    void Sqxtun4H(V d, V n);
+    void Sqxtn8B(V d, V n);
+    void Sqxtun8B(V d, V n);
 
     // ---- system
     void MrsFpcr(R t);

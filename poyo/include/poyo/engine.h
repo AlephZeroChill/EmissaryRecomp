@@ -80,7 +80,11 @@ using TimebaseFn = uint64_t (*)(void* user) noexcept;
 using DmaWriteHandler = void (*)(void* user, uint32_t address, uint32_t size) noexcept;
 
 struct EngineOptions {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    uint64_t codeBytes = 128ull << 20;  // 128 MiB: every offset fits AArch64's +-128 MiB B/BL reach
+#else
     uint64_t codeBytes = 256ull << 20;  // code arena
+#endif
     uint64_t dataBytes = 32ull << 20;   // data arena
     bool jit = true;                    // false: run the IR interpreter (no native code)
     uint64_t hostStackBudget = 512u << 10;  // host stack bytes guest calls may nest into before the return stack resets

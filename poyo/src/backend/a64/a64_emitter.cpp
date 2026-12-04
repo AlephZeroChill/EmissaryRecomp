@@ -522,6 +522,7 @@ void Emitter::FmovReg(FSize s, V d, V n) { Fp1(0x0, s, d, n); }
 void Emitter::Fabs(FSize s, V d, V n) { Fp1(0x1, s, d, n); }
 void Emitter::Fneg(FSize s, V d, V n) { Fp1(0x2, s, d, n); }
 void Emitter::Fsqrt(FSize s, V d, V n) { Fp1(0x3, s, d, n); }
+void Emitter::Frinti(FSize s, V d, V n) { Fp1(0xF, s, d, n); }
 void Emitter::FcvtDS(V d, V n) { Fp1(0x5, FSize::S, d, n); }
 void Emitter::FcvtSD(V d, V n) { Fp1(0x4, FSize::D, d, n); }
 void Emitter::FmovToGpr(FSize s, R d, V n) { FpInt(0x1E260000u, s == FSize::D, s, d, n); }
@@ -599,6 +600,47 @@ void Emitter::Fcmeq2D(V d, V n, V m) { Vec3(0x4E60E400u, d, n, m); }
 void Emitter::Fcvtl2D(V d, V n) { Vec2(0x0E617800u, d, n); }
 void Emitter::Fcvtn2S(V d, V n) { Vec2(0x0E616800u, d, n); }
 void Emitter::Movi2DZero(V d) { Emit(0x6F00E400u | Rd(d)); }
+void Emitter::Fmla2D(V d, V n, V m) { Vec3(0x4E60CC00u, d, n, m); }
+void Emitter::Fmls2D(V d, V n, V m) { Vec3(0x4EE0CC00u, d, n, m); }
+void Emitter::Add2D(V d, V n, V m) { Vec3(0x4EE08400u, d, n, m); }
+void Emitter::Shl2D(V d, V n, uint32_t shift) {
+    if (shift > 63) return Bad("shl2d shift");
+    Emit(0x4F405400u | (shift << 16) | Rn(n) | Rd(d));
+}
+void Emitter::Cmeq2D(V d, V n, V m) { Vec3(0x6EE08C00u, d, n, m); }
+void Emitter::Bic16B(V d, V n, V m) { Vec3(0x4E601C00u, d, n, m); }
+void Emitter::Uminv4S(V d, V n) { Vec2(0x6EB1A800u, d, n); }
+void Emitter::Umaxv4S(V d, V n) { Vec2(0x6EB0A800u, d, n); }
+void Emitter::Rev32_8B(V d, V n) { Vec2(0x2E200800u, d, n); }
+void Emitter::Rev32_16B(V d, V n) { Vec2(0x6E200800u, d, n); }
+void Emitter::Rev64_8B(V d, V n) { Vec2(0x0E200800u, d, n); }
+void Emitter::Rev64_16B(V d, V n) { Vec2(0x4E200800u, d, n); }
+void Emitter::Rev16_8B(V d, V n) { Vec2(0x0E201800u, d, n); }
+void Emitter::Ext8B(V d, V n, V m, uint32_t imm3) {
+    if (imm3 > 7) return Bad("ext8b index");
+    Emit(0x2E000000u | Rm(m) | (imm3 << 11) | Rn(n) | Rd(d));
+}
+void Emitter::Fmul2S(V d, V n, V m) { Vec3(0x2E20DC00u, d, n, m); }
+void Emitter::Fcvtzs2S(V d, V n) { Vec2(0x0EA1B800u, d, n); }
+void Emitter::Scvtf2D(V d, V n) { Vec2(0x4E61D800u, d, n); }
+void Emitter::Smin2S(V d, V n, V m) { Vec3(0x0EA06C00u, d, n, m); }
+void Emitter::Smax2S(V d, V n, V m) { Vec3(0x0EA06400u, d, n, m); }
+void Emitter::Fcmeq2S(V d, V n, V m) { Vec3(0x0E20E400u, d, n, m); }
+void Emitter::Dup2SFromGpr(V d, R n) { Emit(0x0E040C00u | Rn(n) | Rd(d)); }
+void Emitter::Dup2S(V d, V n, uint32_t i) {
+    if (i > 3) return Bad("lane index");
+    Emit(0x0E000400u | (((i << 3) | 4u) << 16) | Rn(n) | Rd(d));
+}
+void Emitter::Uxtl8H(V d, V n) { Vec2(0x2F08A400u, d, n); }
+void Emitter::Sxtl8H(V d, V n) { Vec2(0x0F08A400u, d, n); }
+void Emitter::Uxtl4S(V d, V n) { Vec2(0x2F10A400u, d, n); }
+void Emitter::Sxtl4S(V d, V n) { Vec2(0x0F10A400u, d, n); }
+void Emitter::Uxtl2D(V d, V n) { Vec2(0x2F20A400u, d, n); }
+void Emitter::Sxtl2D(V d, V n) { Vec2(0x0F20A400u, d, n); }
+void Emitter::Sqxtn4H(V d, V n) { Vec2(0x0E614800u, d, n); }
+void Emitter::Sqxtun4H(V d, V n) { Vec2(0x2E612800u, d, n); }
+void Emitter::Sqxtn8B(V d, V n) { Vec2(0x0E214800u, d, n); }
+void Emitter::Sqxtun8B(V d, V n) { Vec2(0x2E212800u, d, n); }
 
 // ---------------------------------------------------------------------------------------------------------------
 // system

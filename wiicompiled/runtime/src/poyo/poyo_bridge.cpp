@@ -1878,6 +1878,10 @@ void WriteCrashSummaryAsyncSafe(uintptr_t hostPc, uintptr_t hostSp, uintptr_t ho
     if (inRegion && hostRbx > 0x10000u && (hostRbx & 7u) == 0) {
         s = reinterpret_cast<const State*>(hostRbx - 0x80u);
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (inRegion && hostRbx > 0x10000u && (hostRbx & 7u) == 0) {
+        s = reinterpret_cast<const State*>(hostRbx);
+    }
 #else
     (void)hostRbx;
 #endif

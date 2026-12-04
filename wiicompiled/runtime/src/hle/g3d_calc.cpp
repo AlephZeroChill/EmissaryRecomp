@@ -2526,7 +2526,7 @@ inline bool PlainSingleBits(uint32_t bits) {
     return mag == 0 || mag - 0x00800000u < 0x7F000000u;
 }
 inline double PoyoHermite(uint32_t r2, double dD, double spanD, double v0D, double v1D, double s0D, double s1D) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     if (MkwHostNiActiveInline()) [[likely]] {
         const float d = static_cast<float>(dD), span = static_cast<float>(spanD);
         const float v0 = static_cast<float>(v0D), v1 = static_cast<float>(v1D);

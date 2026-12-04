@@ -1285,6 +1285,11 @@ LONG ReportFatalSehAndExit(EXCEPTION_POINTERS* info) {
         hostSp = static_cast<uintptr_t>(info->ContextRecord->Rsp);
         hostRbx = static_cast<uintptr_t>(info->ContextRecord->Rbx);
     }
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    if (info && info->ContextRecord) {
+        hostSp = static_cast<uintptr_t>(info->ContextRecord->Sp);
+        hostRbx = static_cast<uintptr_t>(info->ContextRecord->X27);
+    }
 #endif
     PoyoBridge::WriteCrashSummaryAsyncSafe(hostPc, hostSp, hostRbx, faultAddr);
 #else
@@ -1355,9 +1360,11 @@ void ReportUnhandledSignalFault(int sig, int siCode, void* faultAddress, const H
             }
 #elif defined(__linux__) && defined(__aarch64__)
             hostSp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+            hostRbx = static_cast<uintptr_t>(uc->uc_mcontext.regs[27]);
 #elif defined(__APPLE__) && defined(__aarch64__)
             if (uc->uc_mcontext) {
                 hostSp = static_cast<uintptr_t>(arm_thread_state64_get_sp(uc->uc_mcontext->__ss));
+                hostRbx = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__x[27]);
             }
 #endif
         }

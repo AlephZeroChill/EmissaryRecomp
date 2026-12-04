@@ -16,8 +16,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif defined(__linux__) && defined(__x86_64__)
-#include <execinfo.h>
+#elif (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
+#include <unwind.h>
 #endif
 
 using namespace rt_test;
@@ -1265,20 +1265,30 @@ TEST(Runtime_CrashDiagnosticsAndUnwind) {
                 c->unwoundPastTrampoline = true;
             }
         }
-#elif defined(__linux__) && defined(__x86_64__)
-        void* bt[32]{};
-        const int n = backtrace(bt, 32);
-        bool sawTramp = false;
-        for (int i = 0; i < n; ++i) {
-            poyo::CodeLocation loc;
-            if (c->engine->DescribeHostCode(reinterpret_cast<uintptr_t>(bt[i]), loc)) {
-                ++c->unwoundPoyoFrames;
-                if (loc.kind == poyo::CodeKind::Stub && loc.name && std::strcmp(loc.name, "poyo_stub_trampoline") == 0)
-                    sawTramp = true;
-            } else if (sawTramp) {
-                c->unwoundPastTrampoline = true;
-            }
-        }
+#elif (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
+        struct TraceCtx {
+            DiagCtx* c;
+            bool sawTramp = false;
+            int count = 0;
+        } tc{c};
+        _Unwind_Backtrace(
+            [](struct _Unwind_Context* uc, void* arg) -> _Unwind_Reason_Code {
+                auto* t = static_cast<TraceCtx*>(arg);
+                if (t->count++ >= 32) return _URC_END_OF_STACK;
+                const uintptr_t ip = _Unwind_GetIP(uc);
+                if (ip == 0) return _URC_NO_REASON;
+                poyo::CodeLocation loc;
+                if (t->c->engine->DescribeHostCode(ip, loc)) {
+                    ++t->c->unwoundPoyoFrames;
+                    if (loc.kind == poyo::CodeKind::Stub && loc.name &&
+                        std::strcmp(loc.name, "poyo_stub_trampoline") == 0)
+                        t->sawTramp = true;
+                } else if (t->sawTramp) {
+                    t->c->unwoundPastTrampoline = true;
+                }
+                return _URC_NO_REASON;
+            },
+            &tc);
 #endif
         c->checked = true;
         s.gpr[3] = 40;
@@ -1326,7 +1336,7 @@ TEST(Runtime_CrashDiagnosticsAndUnwind) {
     CHECK(mloc.zone == poyo::MemZone::DispatchTable);
     CHECK_EQ(mloc.guestAddress, 0x80005000u);
 
-#if (defined(_WIN32) && POYO_HOST_X64) || (defined(__linux__) && defined(__x86_64__))
+#if (defined(_WIN32) && POYO_HOST_X64) || ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__)))
     // Host unwinder walked through hookStub + 3 JIT regions + trampoline back into C++!
     CHECK(ctx.unwoundPoyoFrames >= 5u);
     CHECK(ctx.unwoundPastTrampoline);

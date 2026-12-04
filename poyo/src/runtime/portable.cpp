@@ -129,6 +129,55 @@ bool Apply(uint8_t* hotBytes, uint32_t hotSize, uint8_t* coldBytes, uint32_t col
                 Put32(f, (Get32(f) & ~kImm26Mask) | (static_cast<uint32_t>(delta >> 2) & kImm26Mask));
                 break;
             }
+            case backend::RelocKind::A64LinkSlotAdrp: {
+                if (kX64) return Fail(why, "AArch64 relocation on another host");
+                if ((r.offset & 3u) || r.offset > size || size - r.offset < 8)
+                    return Fail(why, "AArch64 link-slot adrp relocation out of bounds");
+                if (!at.linkSlot) return Fail(why, "link slot callback missing");
+                if (r.symbol >= layout::kWindowSize || (r.symbol & 3u) != 0 || guest::Canonical(r.symbol) != r.symbol)
+                    return Fail(why, "bad link slot target");
+                const uint32_t slot = at.linkSlot(at.linkSlotUser, r.symbol);
+                if (slot == ExecMemory::kNoSpace) {
+                    if (full) *full = true;
+                    return Fail(why, "data arena full");
+                }
+                if ((slot & 7u) != 0) return Fail(why, "AArch64 link slot misaligned");
+                const int64_t target = data + slot;
+                const int64_t here = rx + offset + r.offset;
+                const int64_t pages = (target >> 12) - (here >> 12);
+                if (pages < -(int64_t{1} << 20) || pages >= (int64_t{1} << 20)) return Fail(why, "adrp out of reach");
+                const uint32_t v = static_cast<uint32_t>(pages);
+                uint8_t* f = bytes + r.offset;
+                Put32(f, (Get32(f) & ~kAdrpMask) | ((v & 3u) << 29) | (((v >> 2) & 0x7FFFFu) << 5));
+                Put32(f + 4, (Get32(f + 4) & ~kImm12Mask) | (static_cast<uint32_t>((target & 0xFFF) >> 3) << 10));
+                break;
+            }
+            case backend::RelocKind::A64HotToColdB26: {
+                if (kX64) return Fail(why, "AArch64 relocation on another host");
+                if (r.cold || coldSize == 0 || r.symbol > coldSize || (r.symbol & 3u))
+                    return Fail(why, "cold target out of cold bytes");
+                if ((r.offset & 3u) || r.offset > hotSize || hotSize - r.offset < 4)
+                    return Fail(why, "AArch64 hot-to-cold branch out of bounds");
+                const int64_t delta = (rx + coldOffset + r.symbol) - (rx + hotOffset + r.offset);
+                if ((delta & 3) || delta < -(int64_t{1} << 27) || delta >= (int64_t{1} << 27))
+                    return Fail(why, "hot-to-cold branch out of reach");
+                uint8_t* f = hotBytes + r.offset;
+                Put32(f, (Get32(f) & ~kImm26Mask) | (static_cast<uint32_t>(delta >> 2) & kImm26Mask));
+                break;
+            }
+            case backend::RelocKind::A64ColdToHotB26: {
+                if (kX64) return Fail(why, "AArch64 relocation on another host");
+                if (!r.cold || coldSize == 0 || r.symbol > hotSize || (r.symbol & 3u))
+                    return Fail(why, "hot target out of hot bytes");
+                if ((r.offset & 3u) || r.offset > coldSize || coldSize - r.offset < 4)
+                    return Fail(why, "AArch64 cold-to-hot branch out of bounds");
+                const int64_t delta = (rx + hotOffset + r.symbol) - (rx + coldOffset + r.offset);
+                if ((delta & 3) || delta < -(int64_t{1} << 27) || delta >= (int64_t{1} << 27))
+                    return Fail(why, "cold-to-hot branch out of reach");
+                uint8_t* f = coldBytes + r.offset;
+                Put32(f, (Get32(f) & ~kImm26Mask) | (static_cast<uint32_t>(delta >> 2) & kImm26Mask));
+                break;
+            }
             default: return Fail(why, "unknown relocation kind");
         }
     }

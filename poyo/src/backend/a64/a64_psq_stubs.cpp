@@ -65,26 +65,27 @@ void EmitPsqStubs(Emitter& e, backend::StubOffsets& out) {
             e.Ret();
             e.Bind(flt);
             if (!w) {
-                e.LdStReg(LS::LDR_X, 13, kMem, 16);
-                e.Rev32(13, 13);
-                e.FmovFromGpr(FSize::D, 31, 13);
+                e.LdStReg(LS::LDR_D, 31, kMem, 16);
+                e.Rev32_8B(31, 31);
                 e.Fcvtl2D(31, 31);
             } else {
-                e.LdStReg(LS::LDR_W, 13, kMem, 16);
-                e.Rev(false, 13, 13);
-                e.FmovFromGpr(FSize::S, 31, 13);
+                e.LdStReg(LS::LDR_S, 31, kMem, 16);
+                e.Rev32_8B(31, 31);
                 e.FcvtDS(31, 31);
                 e.FmovImm(FSize::D, 30, kFmovOne);
                 e.InsD(31, 1, 30, 0);
             }
             e.Ret();
             e.Bind(ints);
-            // d30 = 2^-s: double bits (1023 - s) << 52, s = the signed 6-bit scale in bits 24-29.
+            // d30 (or v30.2d for W=0) = 2^-s: double bits (1023 - s) << 52, s = the signed 6-bit scale in bits 24-29.
             e.Sbfx(false, 13, 17, 24, 6);
             e.MovImm32(14, 1023);
             e.SubReg(false, 14, 14, 13);
             e.LslImm(true, 14, 14, 52);
-            e.FmovFromGpr(FSize::D, 30, 14);
+            if (!w)
+                e.DupDFromGpr(30, 14);
+            else
+                e.FmovFromGpr(FSize::D, 30, 14);
             e.AddReg(true, 15, kMem, 16);
             Label perType[4];
             for (Label& l : perType) l = e.NewLabel();
@@ -97,18 +98,40 @@ void EmitPsqStubs(Emitter& e, backend::StubOffsets& out) {
             const uint32_t types[4] = {kU8, kU16, kS8, kS16};
             for (int k = 0; k < 4; ++k) {
                 e.Bind(perType[k]);
-                const uint32_t t = types[k], size = (t == kU8 || t == kS8) ? 1u : 2u;
-                LoadElem(e, 13, t, 0);
-                e.Scvtf(false, FSize::D, 31, 13);  // exact
-                e.Fmul(FSize::D, 31, 31, 30);      // exact (never tiny, never rounded)
+                const uint32_t t = types[k];
                 if (!w) {
-                    LoadElem(e, 14, t, size);
-                    e.Scvtf(false, FSize::D, 29, 14);
-                    e.Fmul(FSize::D, 29, 29, 30);
+                    if (t == kU8 || t == kS8) {
+                        e.LdSt(LS::LDRH, 13, 15, 0);
+                        e.FmovFromGpr(FSize::S, 31, 13);
+                        if (t == kU8) {
+                            e.Uxtl8H(31, 31);
+                            e.Uxtl4S(31, 31);
+                            e.Uxtl2D(31, 31);
+                        } else {
+                            e.Sxtl8H(31, 31);
+                            e.Sxtl4S(31, 31);
+                            e.Sxtl2D(31, 31);
+                        }
+                    } else {
+                        e.LdSt(LS::LDR_S, 31, 15, 0);
+                        e.Rev16_8B(31, 31);
+                        if (t == kU16) {
+                            e.Uxtl4S(31, 31);
+                            e.Uxtl2D(31, 31);
+                        } else {
+                            e.Sxtl4S(31, 31);
+                            e.Sxtl2D(31, 31);
+                        }
+                    }
+                    e.Scvtf2D(31, 31);
+                    e.Fmul2D(31, 31, 30);
                 } else {
+                    LoadElem(e, 13, t, 0);
+                    e.Scvtf(false, FSize::D, 31, 13);  // exact
+                    e.Fmul(FSize::D, 31, 31, 30);      // exact (never tiny, never rounded)
                     e.FmovImm(FSize::D, 29, kFmovOne);
+                    e.InsD(31, 1, 29, 0);
                 }
-                e.InsD(31, 1, 29, 0);
                 e.Ret();
             }
         }
@@ -144,17 +167,20 @@ void EmitPsqStubs(Emitter& e, backend::StubOffsets& out) {
             e.Bind(none);
             e.Ret();  // types 1-3: nothing stored
             e.Bind(ints);
-            // s29 = 2^s: single bits (127 + s) << 23, s the signed 6-bit scale in bits 8-13.
+            // s29 (or v29.2s for W=0) = 2^s: single bits (127 + s) << 23, s the signed 6-bit scale in bits 8-13.
             e.Sbfx(false, 13, 17, 8, 6);
             e.AddImm(false, 13, 13, 127);
             e.LslImm(false, 13, 13, 23);
-            e.FmovFromGpr(FSize::S, 29, 13);
-            e.FcvtSD(30, 31);
-            e.Fmul(FSize::S, 30, 30, 29);
             if (!w) {
-                e.DupDScalar(28, 31, 1);
-                e.FcvtSD(28, 28);
-                e.Fmul(FSize::S, 28, 28, 29);
+                e.Dup2SFromGpr(29, 13);
+                e.Fcvtn2S(30, 31);
+                e.Fmul2S(30, 30, 29);
+                e.Fcmeq2S(28, 30, 30);  // ~0 iff ordered, 0 iff NaN (W=0: NaN -> hi)
+                e.Fcvtzs2S(30, 30);
+            } else {
+                e.FmovFromGpr(FSize::S, 29, 13);
+                e.FcvtSD(30, 31);
+                e.Fmul(FSize::S, 30, 30, 29);
             }
             Label perType[4];
             for (Label& l : perType) l = e.NewLabel();
@@ -170,17 +196,32 @@ void EmitPsqStubs(Emitter& e, backend::StubOffsets& out) {
                 const uint32_t t = types[k], es = (t == kU8 || t == kS8) ? 1u : 2u;
                 const int32_t lo = t == kS8 ? -128 : t == kS16 ? -32768 : 0;
                 const uint32_t hi = t == kU8 ? 255u : t == kS8 ? 127u : t == kU16 ? 65535u : 32767u;
-                e.MovImm32(14, static_cast<uint32_t>(lo));
-                e.MovImm32(15, hi);
-                ClampToType(e, 13, 30, w);
                 if (w) {
+                    e.MovImm32(14, static_cast<uint32_t>(lo));
+                    e.MovImm32(15, hi);
+                    ClampToType(e, 13, 30, true);
                     e.Mov(false, 17, 13);
                     e.B(store[es == 1 ? 0 : 1]);
                 } else {
-                    ClampToType(e, 12, 28, false);
-                    e.AndImm(false, 12, 12, es == 1 ? 0xFFu : 0xFFFFu);
-                    e.Bfi(false, 12, 13, 8 * es, 8 * es);  // the first element in the high bytes
-                    e.Mov(false, 17, 12);
+                    e.MovImm32(15, hi);
+                    e.Dup2SFromGpr(29, 15);
+                    e.Bsl16B(28, 30, 29);
+                    if (t == kU16) {
+                        e.Sqxtun4H(30, 28);
+                    } else if (t == kS16) {
+                        e.Sqxtn4H(30, 28);
+                    } else if (t == kU8) {
+                        e.Sqxtn4H(30, 28);
+                        e.Sqxtun8B(30, 30);
+                    } else {
+                        e.Sqxtn4H(30, 28);
+                        e.Sqxtn8B(30, 30);
+                    }
+                    e.FmovToGpr(FSize::S, 17, 30);
+                    if (es == 1)
+                        e.Rev16(false, 17, 17);
+                    else
+                        e.RorImm(false, 17, 17, 16);
                     e.B(store[es == 1 ? 1 : 2]);
                 }
             }
@@ -190,7 +231,11 @@ void EmitPsqStubs(Emitter& e, backend::StubOffsets& out) {
                 const Label slow = e.NewLabel();
                 e.Bind(store[i]);
                 e.AndImm(false, 13, 16, layout::kWindowMask);
-                if (size > 1) {
+                if (size == 8) {
+                    e.AndImm(false, 14, 13, 63);
+                    e.CmpImm(false, 14, 56);
+                    e.BCond(Cond::HI, slow);
+                } else if (size > 1) {
                     e.TstImm(false, 13, size - 1);
                     e.BCond(Cond::NE, slow);
                 }

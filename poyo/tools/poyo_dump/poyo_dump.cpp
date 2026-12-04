@@ -15,6 +15,7 @@
 #include "ir/print.h"
 #include "ir/regalloc.h"
 #include "mem/guest_memory.h"
+#include "poyo/engine.h"
 #include "runtime/jit_abi.h"
 
 #include <algorithm>
@@ -116,7 +117,7 @@ struct Pipeline {
         be = backend::CreateA64Backend();
 #endif
         std::string err;
-        exec = ExecMemory::Create(256ull << 20, 16ull << 20, &err);
+        exec = ExecMemory::Create(EngineOptions{}.codeBytes, 16ull << 20, &err);
         if (!exec) return std::fprintf(stderr, "exec: %s\n", err.c_str()), false;
         backend::RuntimeSymbols sym;
         sym.lookup = &DummyLookup;
@@ -125,7 +126,8 @@ struct Pipeline {
         return true;
     }
 
-    bool Compile(const Bus& bus, uint32_t pc, bool print, uint32_t* guestInsns, uint32_t* hostBytes) {
+    bool Compile(const Bus& bus, uint32_t pc, bool print, uint32_t* guestInsns, uint32_t* hostBytes,
+                 uint32_t* coldBytes = nullptr) {
         ir::Function f;
         frontend::RegionOptions opt;
         std::string err;
@@ -194,6 +196,7 @@ struct Pipeline {
         }
         *guestInsns = insns;
         *hostBytes = cc.size;
+        if (coldBytes) *coldBytes = cc.coldSize;
         return true;
     }
 };
@@ -239,14 +242,15 @@ int main(int argc, char** argv) {
             }
         std::sort(entries.begin(), entries.end());
         entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
-        uint64_t g = 0, h = 0, n = 0;
+        uint64_t g = 0, h = 0, c = 0, n = 0;
         for (uint32_t pc : entries) {
             if (n >= limit) break;
-            uint32_t gi = 0, hb = 0;
-            if (p.Compile(bus, pc, false, &gi, &hb)) g += gi, h += hb, ++n;
+            uint32_t gi = 0, hb = 0, cb = 0;
+            if (p.Compile(bus, pc, false, &gi, &hb, &cb)) g += gi, h += hb, c += cb, ++n;
         }
-        std::printf("%" PRIu64 " regions, %" PRIu64 " guest instructions, %" PRIu64 " host bytes (%.2f bytes/insn)\n",
-                    n, g, h, g ? double(h) / double(g) : 0.0);
+        std::printf("%" PRIu64 " regions, %" PRIu64 " guest instructions, %" PRIu64 " hot bytes (%.2f bytes/insn), %" PRIu64
+                    " cold bytes (%.2f bytes/insn)\n",
+                    n, g, h, g ? double(h) / double(g) : 0.0, c, g ? double(c) / double(g) : 0.0);
         const double tries = static_cast<double>(n + g_times.allocFailures);
         const double* ns = g_times.ns;
         std::printf("  allocation failures: %" PRIu64 "\n  compile time per region: frontend %.1f us, passes %.1f us, "

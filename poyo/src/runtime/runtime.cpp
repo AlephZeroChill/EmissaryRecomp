@@ -29,7 +29,7 @@
 #include <unistd.h>
 #endif
 
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 extern "C" {
 void __register_frame(const void* fde);
 void __deregister_frame(const void* fde);
@@ -74,9 +74,9 @@ struct Runtime::UnwindState {
 #if defined(_WIN32) && POYO_HOST_X64
     RUNTIME_FUNCTION* winEntries = nullptr;
     bool registered = false;
-#elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#elif (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
     struct EhRecord {
-        alignas(8) uint8_t bytes[96]{};
+        alignas(8) uint8_t bytes[128]{};
         const uint8_t* handle = nullptr;
     };
     EhRecord records[6]{};
@@ -1400,9 +1400,9 @@ void Runtime::RegisterHostUnwind() noexcept {
     unwind_ = std::make_unique<UnwindState>();
     unwind_->winEntries = entries;
     unwind_->registered = count != 0 && RtlAddFunctionTable(entries, count, static_cast<DWORD64>(base));
-#elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#elif (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
     unwind_ = std::make_unique<UnwindState>();
-    auto addEh = [&](uint32_t begin, uint32_t end, uint32_t cfa, uint8_t ripOff, bool saved) {
+    auto addEh = [&](uint32_t begin, uint32_t end, uint32_t cfa, uint32_t retOff, bool saved) {
         if (begin >= end || unwind_->count >= 6) return;
         UnwindState::EhRecord& rec = unwind_->records[unwind_->count++];
         std::memset(rec.bytes, 0, sizeof rec.bytes);
@@ -1420,9 +1420,10 @@ void Runtime::RegisterHostUnwind() noexcept {
         *p++ = 0;                                // augmentation = ""
         *p++ = 1;                                // code alignment factor = 1
         *p++ = 0x78;                             // data alignment factor = -8 (SLEB128)
+#if defined(__x86_64__)
         *p++ = 16;                               // return address register = rip
         *p++ = 0x0C; *p++ = 7; emitUleb128(cfa); // DW_CFA_def_cfa rsp, cfa
-        *p++ = 0x80 | 16; *p++ = ripOff;         // DW_CFA_offset rip, CFA - 8 * ripOff
+        *p++ = 0x80 | 16; emitUleb128(retOff);   // DW_CFA_offset rip, CFA - 8 * retOff
         if (saved) {
             // SysV trampoline pushes: rbx(3), rbp(6), r12(12), r13(13), r14(14), r15(15) at CFA - 16 .. CFA - 56.
             static constexpr uint8_t kRegs[6] = {3, 6, 12, 13, 14, 15};
@@ -1431,6 +1432,20 @@ void Runtime::RegisterHostUnwind() noexcept {
                 *p++ = static_cast<uint8_t>(2 + i);
             }
         }
+#else
+        *p++ = 30;                                // return address register = x30 (LR)
+        *p++ = 0x0C; *p++ = 31; emitUleb128(cfa); // DW_CFA_def_cfa sp(31), cfa
+        *p++ = 0x80 | 30; emitUleb128(retOff);    // DW_CFA_offset x30, CFA - 8 * retOff
+        if (saved) {
+            // AArch64 trampoline frame (kFrame = 160): x29 at [sp+0] (CFA-160), x30 at [sp+8] (CFA-152),
+            // x19..x28 at [sp+16..88] (CFA-144 .. CFA-72).
+            *p++ = 0x80 | 29; emitUleb128(20);
+            for (unsigned i = 0; i < 10; ++i) {
+                *p++ = static_cast<uint8_t>(0x80 | (19 + i));
+                emitUleb128(18 - i);
+            }
+        }
+#endif
         while ((p - rec.bytes) % 8 != 0) *p++ = 0;  // DW_CFA_nop
         const uint32_t cieLen = static_cast<uint32_t>(p - rec.bytes) - 4;
         std::memcpy(rec.bytes, &cieLen, 4);
@@ -1444,13 +1459,14 @@ void Runtime::RegisterHostUnwind() noexcept {
         std::memcpy(fde + 8, &pcBegin, 8);
         std::memcpy(fde + 16, &pcRange, 8);
         // fde + 24 .. 27: 0 terminator
-#if defined(__APPLE__)
+#if defined(__APPLE__) || !defined(__GLIBC__)
         rec.handle = fde;
 #else
         rec.handle = rec.bytes;
 #endif
         __register_frame(rec.handle);
     };
+#if defined(__x86_64__)
     // Guest 16-byte frame layout on x86-64: [rsp+0] = host_ret, [rsp+8] = retpc.
     // Using CFA = rsp + 16 and rip = *(CFA - 16) = *(rsp + 0) unwinds BOTH direct JIT crashes AND C++ callbacks
     // (compileStub / hookStub / leafHookFallback / EmitLeafHookStub), advancing rsp past retpc into the caller frame.
@@ -1462,6 +1478,20 @@ void Runtime::RegisterHostUnwind() noexcept {
         addEh(stubs_.gqrCallBegin, stubs_.gqrCallEnd, stubs_.helperFrameBytes + 8u, 1, false);
     }
     addEh(stubs_.end, static_cast<uint32_t>(exec_->codeCapacity()), 16, 2, false);
+#else
+    // Guest 16-byte frame layout on AArch64: [sp+0] = retpc, [sp+8] = saved x30.
+    // CFA = sp + 16 and x30 = *(CFA - 8) = *(sp + 8) unwinds every region, stub, and leaf hook past retpc;
+    // the outermost guest frame skips trampoline's sentinel frame too, leaving trampoline at CFA = sp + 160.
+    addEh(0, stubs_.trampCallBegin, 16, 1, false);
+    addEh(stubs_.trampCallBegin, stubs_.trampEnd, 160, 19, true);
+    if (stubs_.helperFrameBytes != 0) {
+        // kStubStore* / kStubGqrWrite: SP -= helperFrameBytes, x30 saved at [SP + 96] = CFA - (helperFrameBytes - 96).
+        const uint32_t lrOff = (stubs_.helperFrameBytes - 96u) / 8u;
+        addEh(stubs_.storeCallBegin, stubs_.storeCallEnd, stubs_.helperFrameBytes, lrOff, false);
+        addEh(stubs_.gqrCallBegin, stubs_.gqrCallEnd, stubs_.helperFrameBytes, lrOff, false);
+    }
+    addEh(stubs_.end, static_cast<uint32_t>(exec_->codeCapacity()), 16, 1, false);
+#endif
 #endif
 }
 
@@ -1469,7 +1499,7 @@ void Runtime::UnregisterHostUnwind() noexcept {
     if (!unwind_) return;
 #if defined(_WIN32) && POYO_HOST_X64
     if (unwind_->registered && unwind_->winEntries) RtlDeleteFunctionTable(unwind_->winEntries);
-#elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#elif (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
     for (size_t i = 0; i < unwind_->count; ++i)
         if (unwind_->records[i].handle) __deregister_frame(unwind_->records[i].handle);
 #endif
