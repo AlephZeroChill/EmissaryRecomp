@@ -79,6 +79,8 @@ bool UiBlocksInput();
 void ApplyDolphinControls(PADStatus* statuses, bool peek = false);
 // A port Dolphin's controls drive: its Rumble/Motor takes the game's motor command (true: done).
 bool DolphinControlsRumble(int32_t chan, bool on);
+// A replay or a spectated game is armed or plays (the core's Gprb::Session::IsPlayback): nobody plays here.
+bool Playback();
 bool DolphinControlsActive();
 int DolphinControlsSiDevice(int port);
 std::string DolphinControlsDevice(int port);

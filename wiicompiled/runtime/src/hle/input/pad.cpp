@@ -766,9 +766,17 @@ extern "C" uint32_t PAD__Recalibrate_HLE(uint32_t mask)
 // Brawl (RSBE01): GameCube controllers are its main input.
 PPC_NATIVE_OVERRIDE(80215D5C, PAD__Recalibrate_HLE, uint32_t, (uint32_t mask), (mask));
 
+// PADControlMotor(chan, command): the motor of in-game port `chan`. Brawl Online's P+ plugin replaces this function
+// (PPOnline online.cpp, hkPadControlMotor: online only this player's port rumbles, in a replay or a watched game
+// nothing), but this native override skips the guest code, so the plugin's patch never runs here. A replay or a
+// spectated game (the core's playback) rumbles nothing, as in Dolphin's playback (SI_DeviceGCController.cpp): its
+// ports are the recorded players', and a hit in one rumbled this computer's controller in the same port (Sarah's
+// board, 2026-12-04: "my controller rumbles when i spectate a game through emissary"). Stops still go out, so a
+// motor running when a playback starts stops.
 extern "C" void PAD__ControlMotor_HLE(int32_t chan, uint32_t command)
 {
-    if (command == PAD_MOTOR_RUMBLE && !g_rumbleEnabled.load(std::memory_order_relaxed)) {
+    if (command == PAD_MOTOR_RUMBLE &&
+        (!g_rumbleEnabled.load(std::memory_order_relaxed) || BrawlOnlineCore::Playback())) {
         command = PAD_MOTOR_STOP;
     }
     if (BrawlOnlineCore::DolphinControlsRumble(chan, command == PAD_MOTOR_RUMBLE)) return;

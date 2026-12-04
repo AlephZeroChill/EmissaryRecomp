@@ -959,6 +959,7 @@ bool DolphinControlsRumble(int32_t chan, bool on) {
     return true;
 }
 
+bool Playback() { return Enabled() && B::CorePlayback(); }
 bool DolphinControlsActive() { return Enabled() && B::DolphinControlsActive(); }
 int DolphinControlsSiDevice(int port) { return Enabled() ? B::DolphinControlsSiDevice(port) : 0; }
 std::string DolphinControlsDevice(int port) {
