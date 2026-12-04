@@ -146,6 +146,11 @@ void SetWindowIconFromFile(SDL_Window* window, const std::optional<std::filesyst
 #endif
 
 void ServiceGuestTimingDuringAuroraFrameWait() {
+#if MKW_POYO
+    // Poyo leaf hooks, MmioStore, and DmaWrite execute while Entry::inCode == 1 and cannot re-enter
+    // Engine::Call without risking a ReclaimWorldLocked deadlock.
+    if (PoyoBridge::InNonReentrantCall()) return;
+#endif
     // Aurora can block inside FIFO drains before control returns to GX HLE, for as long as a
     // whole display period. Keep VI retraces, alarms and audio moving at wall-clock cadence here
     // while still suppressing guest rescheduling and recursive Aurora work.

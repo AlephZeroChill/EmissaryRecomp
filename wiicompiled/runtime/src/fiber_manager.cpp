@@ -47,17 +47,23 @@ void GuestFiberManager::PurgePendingFibers() {
     std::vector<void*> statesToFree;
     {
         std::lock_guard<GuestThreadGuard> lock(s_guard);
-        toDelete.swap(s_fibersPendingDelete);
-#if MKW_POYO
-        for (void* f : toDelete) {
-            if (f && !HostContext::IsCurrent(f)) {
-                if (auto it = s_fiberPoyoStates.find(f); it != s_fiberPoyoStates.end()) {
-                    statesToFree.push_back(it->second);
-                    s_fiberPoyoStates.erase(it);
-                }
+        std::vector<void*> stillCurrent;
+        for (void* f : s_fibersPendingDelete) {
+            if (!f) continue;
+            if (HostContext::IsCurrent(f)) {
+                // Keep the currently executing exiting fiber queued so the next switch destroys it and frees its State.
+                stillCurrent.push_back(f);
+                continue;
             }
-        }
+            toDelete.push_back(f);
+#if MKW_POYO
+            if (auto it = s_fiberPoyoStates.find(f); it != s_fiberPoyoStates.end()) {
+                statesToFree.push_back(it->second);
+                s_fiberPoyoStates.erase(it);
+            }
 #endif
+        }
+        s_fibersPendingDelete.swap(stillCurrent);
     }
 #if MKW_POYO
     for (void* st : statesToFree) {
@@ -65,10 +71,8 @@ void GuestFiberManager::PurgePendingFibers() {
     }
 #endif
     for (void* f : toDelete) {
-        if (f && !HostContext::IsCurrent(f)) {
-            SaveStates::ForgetFiber(f);
-            HostContext::Destroy(f);
-        }
+        SaveStates::ForgetFiber(f);
+        HostContext::Destroy(f);
     }
 }
 
@@ -245,6 +249,21 @@ void GuestFiberManager::Shutdown() {
         }
     }
     s_fibers.clear();
+
+    for (void* f : s_fibersPendingDelete) {
+        if (f && !HostContext::IsCurrent(f)) {
+            SaveStates::ForgetFiber(f);
+            ReleaseFiberPoyoStateLocked(f);
+            HostContext::Destroy(f);
+        }
+    }
+    s_fibersPendingDelete.clear();
+#if MKW_POYO
+    for (auto& [f, st] : s_fiberPoyoStates) {
+        PoyoBridge::FreeFiberState(st);
+    }
+    s_fiberPoyoStates.clear();
+#endif
 
     if (s_schedulerFiber) {
         HostContext::ShutdownScheduler(s_schedulerFiber);

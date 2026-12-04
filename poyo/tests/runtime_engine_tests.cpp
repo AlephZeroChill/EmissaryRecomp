@@ -1251,7 +1251,7 @@ TEST(Runtime_CrashDiagnosticsAndUnwind) {
     auto diagHook = [](State& s, void* user) noexcept -> HookResult {
         auto* c = static_cast<DiagCtx*>(user);
         c->guestDepth = c->engine->WalkGuestFrames(s, 0, c->frames, 8);
-#if defined(_WIN32) && defined(__x86_64__)
+#if defined(_WIN32) && POYO_HOST_X64
         void* bt[32]{};
         const USHORT n = RtlCaptureStackBackTrace(0, 32, bt, nullptr);
         bool sawTramp = false;
@@ -1299,6 +1299,10 @@ TEST(Runtime_CrashDiagnosticsAndUnwind) {
     CHECK(ctx.frames[1].returnPc > kFnB && ctx.frames[1].returnPc < kFnB + 0x40);
     CHECK(ctx.frames[2].returnPc > kFnA && ctx.frames[2].returnPc < kFnA + 0x40);
 
+    // After EnterNative returns, kSlotResetSp/kSlotFrameSp are cleared so WalkGuestFrames sees 0 frames.
+    poyo::GuestFrame postFrames[4]{};
+    CHECK_EQ(m->engine->WalkGuestFrames(s, 0, postFrames, 4), 0u);
+
     // DescribeHostCode maps each recorded host return back to its exact region.
     poyo::CodeLocation loc;
     CHECK(m->engine->DescribeHostCode(ctx.frames[0].hostReturn, loc));
@@ -1322,9 +1326,156 @@ TEST(Runtime_CrashDiagnosticsAndUnwind) {
     CHECK(mloc.zone == poyo::MemZone::DispatchTable);
     CHECK_EQ(mloc.guestAddress, 0x80005000u);
 
-#if (defined(_WIN32) || defined(__linux__)) && defined(__x86_64__)
+#if (defined(_WIN32) && POYO_HOST_X64) || (defined(__linux__) && defined(__x86_64__))
     // Host unwinder walked through hookStub + 3 JIT regions + trampoline back into C++!
     CHECK(ctx.unwoundPoyoFrames >= 5u);
     CHECK(ctx.unwoundPastTrampoline);
+
+    // Also verify SetLeafHook unwinds cleanly through EmitLeafHookStub + 3 JIT regions + trampoline!
+    DiagCtx leafCtx{m->engine.get()};
+    m->engine->SetLeafHook(kHookPc, diagHook, &leafCtx);
+    State sLeaf = NewState();
+    CHECK(m->engine->Call(sLeaf, kFnA).kind == ExitKind::Returned);
+    CHECK_EQ(sLeaf.gpr[3], 43u);
+    CHECK(leafCtx.checked);
+    CHECK(leafCtx.unwoundPoyoFrames >= 5u);
+    CHECK(leafCtx.unwoundPastTrampoline);
 #endif
+
+    // Verify background Precompile workers still run with host unwind enabled (SameStubs must match on Win64 too).
+    constexpr uint32_t kPrePc = 0x80009000u;
+    {
+        Asm a(kPrePc);
+        a.li(r3, 77);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+    }
+    const uint32_t preList[1] = {kPrePc};
+    m->engine->Precompile(preList, 1);
+    m->engine->WaitForPrecompile();
+    const poyo::CompileStats st = m->engine->GetCompileStats();
+    CHECK(st.precompiled >= 1u);
+}
+
+TEST(Runtime_BugPassRegressions) {
+    auto writeBe32 = [](poyo::GuestMemory& mem, uint32_t addr, uint32_t v) {
+        const uint32_t be = poyo::Bswap32(v);
+        mem.Write(addr, &be, 4);
+    };
+    auto writeBe64 = [](poyo::GuestMemory& mem, uint32_t addr, uint64_t v) {
+        const uint64_t be = poyo::Bswap64(v);
+        mem.Write(addr, &be, 8);
+    };
+    auto putWords = [&](poyo::GuestMemory& mem, uint32_t pc, const std::vector<uint32_t>& words) {
+        for (size_t i = 0; i < words.size(); ++i) writeBe32(mem, pc + static_cast<uint32_t>(4 * i), words[i]);
+    };
+
+    // 1. SpecializeSda across Op::Interp (lwarx r2, 0, r5 then lwz r3, 0(r2)) must NOT fold r2 to stale SDA2.
+    {
+        auto m = Machine::Create(Mode::Native);
+        constexpr uint32_t kPc = 0x80004000u;
+        constexpr uint32_t kSda2 = 0x80020000u;
+        constexpr uint32_t kNewR2 = 0x80021000u;
+        constexpr uint32_t kPtrSlot = 0x80022000u;
+        writeBe32(m->engine->memory(), kPtrSlot, kNewR2);
+        writeBe32(m->engine->memory(), kSda2, 0x11111111u);
+        writeBe32(m->engine->memory(), kNewR2, 0x22222222u);
+        // lwarx r2, 0, r5 (XO=20, primary 31); lwz r3, 0(r2); blr
+        const uint32_t lwarxR2R5 = (31u << 26) | (2u << 21) | (0u << 16) | (5u << 11) | (20u << 1);
+        const uint32_t lwzR3R2 = (32u << 26) | (3u << 21) | (2u << 16);
+        putWords(m->engine->memory(), kPc, {lwarxR2R5, lwzR3R2, poyo_test::ppc::kBlr});
+        State s = NewState();
+        s.gpr[2] = kSda2;
+        s.gpr[13] = 0x80030000u;
+        s.gpr[5] = kPtrSlot;
+        CHECK(m->engine->Call(s, kPc).kind == ExitKind::Returned);
+        CHECK_EQ(s.gpr[2], kNewR2);
+        CHECK_EQ(s.gpr[3], 0x22222222u);
+    }
+
+    // 2. ForwardGuestMemory must NOT eliminate a RAM reload after an MMIO store whose StoreHandler DMAs into RAM.
+    {
+        auto m = Machine::Create(Mode::Native);
+        constexpr uint32_t kPc = 0x80004200u;
+        constexpr uint32_t kRamAddr = 0x80024000u;
+        writeBe32(m->engine->memory(), kRamAddr, 0xAAAAAAAAu);
+        struct DmaCtx {
+            poyo::GuestMemory* mem;
+            uint32_t ramAddr;
+        } dctx{&m->engine->memory(), kRamAddr};
+        m->engine->SetStoreHandler(
+            [](void* user, uint32_t, const uint8_t*, uint32_t) noexcept {
+                auto* d = static_cast<DmaCtx*>(user);
+                const uint32_t be = poyo::Bswap32(0xBBBBBBBBu);
+                d->mem->Write(d->ramAddr, &be, 4);
+            },
+            &dctx);
+        Asm a(kPc);
+        a.LoadImm(r4, kRamAddr);
+        a.LoadImm(r5, 0xCC006000u);
+        a.lwz(r6, 0, r4);
+        a.stw(r6, 0, r5);
+        a.lwz(r3, 0, r4);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+        State s = NewState();
+        CHECK(m->engine->Call(s, kPc).kind == ExitKind::Returned);
+        CHECK_EQ(s.gpr[6], 0xAAAAAAAAu);
+        CHECK_EQ(s.gpr[3], 0xBBBBBBBBu);
+    }
+
+    // 3. stswx with XER[25:31] == 0 at a misaligned MMIO address must be a no-op (zero StoreHandler calls).
+    {
+        auto m = Machine::Create(Mode::Native);
+        constexpr uint32_t kPc = 0x80004400u;
+        uint32_t stores = 0;
+        m->engine->SetStoreHandler(
+            [](void* user, uint32_t, const uint8_t*, uint32_t) noexcept { ++(*static_cast<uint32_t*>(user)); },
+            &stores);
+        // stswx r3, 0, r4 (primary 31, XO=661)
+        const uint32_t stswx = (31u << 26) | (3u << 21) | (0u << 16) | (4u << 11) | (661u << 1);
+        putWords(m->engine->memory(), kPc, {stswx, poyo_test::ppc::kBlr});
+        State s = NewState();
+        s.gpr[4] = 0xCC006001u;
+        s.xerByteCount = 0;
+        CHECK(m->engine->Call(s, kPc).kind == ExitKind::Returned);
+        CHECK_EQ(stores, 0u);
+    }
+
+    // 4. 4x Load32 batch with all 16 FPRs/XMMs live must NOT hit "out of vector temporaries".
+    {
+        auto m = Machine::Create(Mode::Native);
+        constexpr uint32_t kPc = 0x80004600u;
+        constexpr uint32_t kBuf = 0x80026000u;
+        for (uint32_t i = 0; i < 4; ++i) writeBe32(m->engine->memory(), kBuf + 4 * i, 0x1000u + i);
+        std::vector<uint32_t> insns;
+        // Load 16 distinct doubles into f0..f15 from kBuf+0x40.. (making 16 XMMs live across the 4x Load32).
+        for (uint32_t f = 0; f < 16; ++f) {
+            writeBe64(m->engine->memory(), kBuf + 0x40 + 8 * f, 0x3FF0000000000000ull + (uint64_t{f} << 48));
+            // lfd f, (0x40 + 8*f)(r4)
+            insns.push_back((50u << 26) | (f << 21) | (4u << 16) | static_cast<uint16_t>(0x40 + 8 * f));
+        }
+        // 4 contiguous lwz into r5..r8 (triggers EmitSwap32x4Copy on SSSE3/AVX)
+        for (uint32_t i = 0; i < 4; ++i)
+            insns.push_back((32u << 26) | ((5u + i) << 21) | (4u << 16) | static_cast<uint16_t>(4 * i));
+        // Use all 16 FPRs after the loads so all 16 XMMs stay live across the 4x Load32 batch
+        for (uint32_t f = 1; f < 16; ++f) {
+            // fadd f0, f0, f (primary 63, XO=21)
+            insns.push_back((63u << 26) | (0u << 21) | (0u << 16) | (f << 11) | (21u << 1));
+        }
+        auto addInsn = [](uint32_t d, uint32_t a, uint32_t b) -> uint32_t {
+            return (31u << 26) | (d << 21) | (a << 16) | (b << 11) | (266u << 1);
+        };
+        insns.push_back(addInsn(3, 5, 6));
+        insns.push_back(addInsn(3, 3, 7));
+        insns.push_back(addInsn(3, 3, 8));
+        insns.push_back(poyo_test::ppc::kBlr);
+        putWords(m->engine->memory(), kPc, insns);
+        State s = NewState();
+        s.gpr[4] = kBuf;
+        CHECK(m->engine->Call(s, kPc).kind == ExitKind::Returned);
+        CHECK_EQ(s.gpr[3], 0x4006u);
+    }
 }

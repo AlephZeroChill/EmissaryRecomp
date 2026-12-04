@@ -178,11 +178,39 @@ bool FoldBswapLoads(Function& f) {
 
     if (swaps.empty()) return false;
 
+    // Only replace a load with LoadRev* when every use of the source load is part of a recognized byte-swap,
+    // so we never duplicate a guest memory load (preserving single-load consistency under concurrent DMA).
+    std::vector<uint32_t> useCount(nv, 0);
+    for (const Block& blk : f.blocks) {
+        for (ValueId v : blk.insts) {
+            const Inst& in = f.insts[v];
+            if (in.op == Op::Phi) {
+                for (uint32_t k = 0; k < in.a; ++k) {
+                    const ValueId pv = f.phiArgs[static_cast<size_t>(in.imm) + k];
+                    if (pv < nv) ++useCount[pv];
+                }
+            } else {
+                ValueId ops[3];
+                const uint32_t nops = ValueOperands(in, ops);
+                for (uint32_t k = 0; k < nops; ++k)
+                    if (ops[k] < nv) ++useCount[ops[k]];
+            }
+        }
+    }
+    std::unordered_map<ValueId, uint32_t> swapUsesPerSrc;
+    for (const auto& [swapVal, src] : swaps) {
+        // Each 16-bit bswap uses src twice (shl + shr), each 32-bit bswap uses src 4 times; skip if src has extra uses.
+        const uint32_t expectedUses = (f.insts[src].op == Op::Load32) ? 4u : 2u;
+        swapUsesPerSrc[src] += expectedUses;
+    }
+
     // Emit one LoadRev* right next to each source load and map the swapped value to it.
     std::unordered_map<ValueId, ValueId> revForSrc;
     std::vector<ValueId> repl(nv, kNoValue);
+    bool foldedAny = false;
 
     for (const auto& [swapVal, src] : swaps) {
+        if (useCount[src] != swapUsesPerSrc[src]) continue;
         ValueId revId = kNoValue;
         auto it = revForSrc.find(src);
         if (it != revForSrc.end()) {
@@ -203,8 +231,10 @@ bool FoldBswapLoads(Function& f) {
             revForSrc[src] = revId;
         }
         repl[swapVal] = revId;
+        foldedAny = true;
     }
 
+    if (!foldedAny) return false;
     ApplyValueMap(f, repl);
     return true;
 }
@@ -246,7 +276,7 @@ uint32_t EliminateDeadCallStores(Function& f, ReadGuestWordFn readWord, void* re
             uint32_t w = 0;
             if (!readWord(readUser, pc, &w)) break;
             const isa::Opcode op = isa::Decode(w);
-            if (op == isa::Opcode::Invalid) break;
+            if (op == isa::Opcode::Invalid || op == isa::Opcode::Eciwx) break;
             const uint64_t fl = isa::Info(op).flags;
             if (fl & kStopMask) break;
             if (fl & isa::kOpSpr) {

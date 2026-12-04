@@ -71,7 +71,7 @@ constexpr uint64_t kCodeHashSeed2 = 0x9E3779B97F4A7C15ull;
 }  // namespace
 
 struct Runtime::UnwindState {
-#if defined(_WIN32) && defined(__x86_64__)
+#if defined(_WIN32) && POYO_HOST_X64
     RUNTIME_FUNCTION* winEntries = nullptr;
     bool registered = false;
 #elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
@@ -79,7 +79,7 @@ struct Runtime::UnwindState {
         alignas(8) uint8_t bytes[96]{};
         const uint8_t* handle = nullptr;
     };
-    EhRecord records[3]{};
+    EhRecord records[6]{};
     size_t count = 0;
 #endif
 };
@@ -126,8 +126,24 @@ bool Runtime::Init(std::string* error) noexcept {
     }
     codeBaseAddr_ = reinterpret_cast<uintptr_t>(exec_->codeBase());
     codeCapacityBytes_ = exec_->codeCapacity();
-    hotSpans_ = std::make_unique<CodeSpanEntry[]>(kMaxCodeSpans);
-    coldSpans_ = std::make_unique<CodeSpanEntry[]>(kMaxCodeSpans);
+    dataResetOffset_ = stubs_.dataEnd;
+#if defined(_WIN32) && POYO_HOST_X64
+    // Reserve a dedicated leaf-hook stub range right after stubs_.end (without altering stubs_.end so precompile
+    // workers' SameStubs check still matches!) so Win64 unwind tables can give leaf stubs their exact 32-byte shadow
+    // frame instead of the compiled-region rule.
+    constexpr uint32_t kWin64LeafArenaBytes = 16384;
+    if (exec_->codeCapacity() > stubs_.end + kWin64LeafArenaBytes + 65536) {
+        const uint32_t leafOff = exec_->AllocCode(kWin64LeafArenaBytes, 16);
+        if (leafOff != ExecMemory::kNoSpace) {
+            leafArenaBegin_ = leafOff;
+            leafArenaEnd_ = exec_->codeUsed();
+            leafArenaCursor_ = leafArenaBegin_;
+        }
+    }
+#endif
+    hotSpans_ = std::make_unique<AtomicCodeSpan[]>(kMaxCodeSpans);
+    coldSpans_ = std::make_unique<AtomicCodeSpan[]>(kMaxCodeSpans);
+    leafSpans_ = std::make_unique<AtomicCodeSpan[]>(kMaxLeafSpans);
     RecordStubSpans(backend.get());
     RegisterHostUnwind();
     PerfMapEmitStubs(*exec_, stubs_, backend.get());
@@ -351,7 +367,7 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
     return r;
 }
 
-Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative) noexcept {
+Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative, bool recordHot) noexcept {
     const bool native = allowNative && backend_ && !arenaFull_;
     const uint32_t id = pcMap_.Find(guest::Canonical(pc));
     if (id != FlatMap::kNone) {
@@ -362,7 +378,7 @@ Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative) noexcept {
     if (!native) {
         if (backend_) ++counters_.irFallbacks;
         Region* r = BuildIrLocked(pc);
-        if (r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
+        if (recordHot && r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
         return r;
     }
     bool exhausted = false;
@@ -373,7 +389,7 @@ Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative) noexcept {
         reclaimPending_ = true;
         return nullptr;
     }
-    if (r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
+    if (recordHot && r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
     return r;
 }
 
@@ -691,10 +707,15 @@ void Runtime::ReclaimLocked() noexcept {
         });
     }
     if (exec_) {
+        const uint32_t g = spanGen_.load(std::memory_order_relaxed);
+        spanGen_.store(g + 1u, std::memory_order_release);  // odd: DescribeHostCode sees reclaim in progress
         hotSpanCount_.store(0, std::memory_order_release);
         coldSpanCount_.store(0, std::memory_order_release);
-        exec_->Reset(stubs_.end);
-        exec_->ResetData(stubs_.dataEnd);  // keeps the backend's constants and Win64 unwind table
+        leafSpanCount_.store(0, std::memory_order_release);
+        leafArenaCursor_ = leafArenaBegin_;
+        exec_->Reset(leafArenaEnd_ != 0 ? leafArenaEnd_ : stubs_.end);
+        exec_->ResetData(dataResetOffset_);  // keeps the backend's constants and Win64 unwind table
+        spanGen_.store(g + 2u, std::memory_order_release);  // even: readable again
     }
     arenaFull_ = false;
     reclaimPending_ = false;
@@ -708,9 +729,12 @@ uint32_t Runtime::PublishHookLocked(uint32_t canon, HookEntry& h) noexcept {
     if (!backend_) return 0;
     if (h.leaf && h.leafStub == 0 && exec_ && !arenaFull_) {
         const uint32_t pipeDelta = pipe_ ? static_cast<uint32_t>(kGatherPipeBufferBytes - 8) : 0u;
-        h.leafStub = backend_->EmitLeafHookStub(*exec_, stubs_, reinterpret_cast<const void*>(h.fn), h.user, pipeDelta);
-        if (h.leafStub != 0 && exec_->codeUsed() > h.leafStub) {
-            const uint32_t sz = exec_->codeUsed() - h.leafStub;
+        uint32_t sz = 0;
+        const bool useLeafArena = leafArenaEnd_ > leafArenaBegin_;
+        h.leafStub = backend_->EmitLeafHookStub(*exec_, stubs_, reinterpret_cast<const void*>(h.fn), h.user, pipeDelta,
+                                                useLeafArena ? &leafArenaCursor_ : nullptr,
+                                                useLeafArena ? leafArenaEnd_ : 0u, &sz);
+        if (h.leafStub != 0 && sz > 0) {
             RecordCodeSpanLocked(h.leafStub, sz, canon | 0x80000000u, CodeKind::LeafHook, false);
             PerfMapAdd(exec_->Executable(h.leafStub), static_cast<size_t>(sz), "poyo_leaf", canon | 0x80000000u);
         }
@@ -848,8 +872,10 @@ void Runtime::ClearHook(uint32_t pc) noexcept {
     hooks_.Erase(canon);
     hookPcs_.erase(std::lower_bound(hookPcs_.begin(), hookPcs_.end(), canon));
     hookFns_[i] = {nullptr, nullptr, false, 0};
-    PublishHooksLocked();
+    // Unpublish the dispatch entry BEFORE publishing the updated hook snapshot so DriveLookup's lock-free fast path
+    // never observes !snap->Find(canon) while DispatchEntry still holds oldStub (a leaf-hook trampoline).
     if (backend_) UnpublishLocked(canon, oldStub);
+    PublishHooksLocked();
     // The RunOriginal region decoded the word (its entry). Regions that end at the pc without decoding it stay: their
     // exit there now reaches the guest code through dispatch.
     InvalidateLocked(canon, 4, kNil);
@@ -1162,12 +1188,18 @@ void Runtime::RecordStubSpans(const backend::Backend* backend) noexcept {
 void Runtime::RecordCodeSpanLocked(uint32_t offset, uint32_t size, uint32_t entryPc, CodeKind kind,
                                    bool cold) noexcept {
     if (size == 0) return;
-    auto& slab = cold ? coldSpans_ : hotSpans_;
-    auto& countAtom = cold ? coldSpanCount_ : hotSpanCount_;
+    const bool inLeafArena = (kind == CodeKind::LeafHook && leafArenaEnd_ > leafArenaBegin_ &&
+                              offset >= leafArenaBegin_ && offset < leafArenaEnd_);
+    auto& slab = inLeafArena ? leafSpans_ : (cold ? coldSpans_ : hotSpans_);
+    auto& countAtom = inLeafArena ? leafSpanCount_ : (cold ? coldSpanCount_ : hotSpanCount_);
+    const uint32_t limit = inLeafArena ? kMaxLeafSpans : kMaxCodeSpans;
     if (!slab) return;
     const uint32_t n = countAtom.load(std::memory_order_relaxed);
-    if (n >= kMaxCodeSpans) return;
-    slab[n] = {offset, size, entryPc, kind, nullptr};
+    if (n >= limit) return;
+    const uint64_t offSize = uint64_t{offset} | (uint64_t{size} << 32);
+    const uint64_t meta = uint64_t{entryPc} | (uint64_t{static_cast<uint8_t>(kind)} << 32);
+    slab[n].offSize.store(offSize, std::memory_order_relaxed);
+    slab[n].meta.store(meta, std::memory_order_relaxed);
     countAtom.store(n + 1, std::memory_order_release);
 }
 
@@ -1187,24 +1219,40 @@ bool Runtime::DescribeHostCode(uintptr_t hostPc, CodeLocation& out) const noexce
         }
         return false;
     }
-    auto search = [&](const CodeSpanEntry* arr, uint32_t n) noexcept -> bool {
+    auto search = [&](const AtomicCodeSpan* arr, uint32_t n) noexcept -> bool {
         if (!arr || n == 0) return false;
         uint32_t lo = 0, hi = n;
         while (lo < hi) {
             const uint32_t mid = lo + ((hi - lo) >> 1);
-            if (arr[mid].offset <= off) lo = mid + 1;
+            const uint32_t midOff = static_cast<uint32_t>(arr[mid].offSize.load(std::memory_order_relaxed));
+            if (midOff <= off) lo = mid + 1;
             else hi = mid;
         }
         if (lo == 0) return false;
-        const CodeSpanEntry& e = arr[lo - 1];
-        if (off - e.offset < e.size) {
-            out = {e.kind, e.entryPc, off - e.offset, e.size, e.name};
+        const uint64_t os = arr[lo - 1].offSize.load(std::memory_order_relaxed);
+        const uint32_t eOff = static_cast<uint32_t>(os);
+        const uint32_t eSize = static_cast<uint32_t>(os >> 32);
+        if (off >= eOff && off - eOff < eSize) {
+            const uint64_t m = arr[lo - 1].meta.load(std::memory_order_relaxed);
+            out = {static_cast<CodeKind>(m >> 32), static_cast<uint32_t>(m), off - eOff, eSize, nullptr};
             return true;
         }
         return false;
     };
-    if (search(hotSpans_.get(), hotSpanCount_.load(std::memory_order_acquire))) return true;
-    return search(coldSpans_.get(), coldSpanCount_.load(std::memory_order_acquire));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint32_t gen1 = spanGen_.load(std::memory_order_acquire);
+        if (gen1 & 1u) return false;
+        bool found = false;
+        if (leafArenaEnd_ > leafArenaBegin_ && off >= leafArenaBegin_ && off < leafArenaEnd_) {
+            found = search(leafSpans_.get(), leafSpanCount_.load(std::memory_order_acquire));
+        } else {
+            found = search(hotSpans_.get(), hotSpanCount_.load(std::memory_order_acquire)) ||
+                    search(coldSpans_.get(), coldSpanCount_.load(std::memory_order_acquire));
+        }
+        if (spanGen_.load(std::memory_order_acquire) == gen1) return found;
+        out = {};
+    }
+    return false;
 }
 
 bool Runtime::DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) const noexcept {
@@ -1254,8 +1302,8 @@ bool Runtime::DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) cons
     return false;
 }
 
-size_t Runtime::WalkGuestFrames(const State& state, uintptr_t hostSp, GuestFrame* out,
-                                size_t maxFrames) const noexcept {
+POYO_NO_SANITIZE("address") size_t Runtime::WalkGuestFrames(const State& state, uintptr_t hostSp, GuestFrame* out,
+                                                            size_t maxFrames) const noexcept {
     if (!out || maxFrames == 0) return 0;
     uintptr_t sp = hostSp != 0 ? hostSp : static_cast<uintptr_t>(state.scratch[abi::kSlotFrameSp]);
     const uintptr_t resetSp = static_cast<uintptr_t>(state.scratch[abi::kSlotResetSp]);
@@ -1284,18 +1332,23 @@ size_t Runtime::WalkGuestFrames(const State& state, uintptr_t hostSp, GuestFrame
 
 void Runtime::RegisterHostUnwind() noexcept {
     if (!exec_ || stubs_.trampEnd <= stubs_.trampCallBegin) return;
-#if defined(_WIN32) && defined(__x86_64__)
+#if defined(_WIN32) && POYO_HOST_X64
     const uintptr_t base = reinterpret_cast<uintptr_t>(exec_->codeBase());
-    const uint32_t tableOff = exec_->AllocData(256, 16);
+    constexpr uint32_t kTableBytes = 512;
+    const uint32_t tableOff = exec_->AllocData(kTableBytes, 16);
     if (tableOff == ExecMemory::kNoSpace) return;
     uint8_t* const tablePtr = exec_->Data(tableOff);
     const uintptr_t tableAddr = reinterpret_cast<uintptr_t>(tablePtr);
-    if (tableAddr < base || (tableAddr + 256 - base) > 0xFFFFFFFFull || exec_->codeCapacity() > 0xFFFFFFFFull) return;
-    stubs_.dataEnd = exec_->dataUsed();  // preserve unwind table across ResetData()
+    if (tableAddr < base || (tableAddr + kTableBytes - base) > 0xFFFFFFFFull || exec_->codeCapacity() > 0xFFFFFFFFull)
+        return;
+    // Preserve the unwind table across ResetData() without mutating stubs_.dataEnd (precompile workers compare
+    // w.stubs.dataEnd == stubs_.dataEnd in SameStubs).
+    dataResetOffset_ = exec_->dataUsed();
 
     auto rva = [&](const void* p) -> uint32_t { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) - base); };
+    constexpr DWORD kMaxWinEntries = 12;
     auto* entries = reinterpret_cast<RUNTIME_FUNCTION*>(tablePtr);
-    uint8_t* next = tablePtr + 8 * sizeof(RUNTIME_FUNCTION);
+    uint8_t* next = tablePtr + kMaxWinEntries * sizeof(RUNTIME_FUNCTION);
     DWORD count = 0;
     auto writeInfo = [&](uint32_t allocBytes, const uint8_t* pushes, size_t pushCount) -> uint32_t {
         uint16_t codes[12]{};
@@ -1322,19 +1375,26 @@ void Runtime::RegisterHostUnwind() noexcept {
         return rva(at);
     };
     auto add = [&](uint32_t begin, uint32_t end, uint32_t unwindRva) {
-        if (begin < end && count < 8) entries[count++] = {begin, end, unwindRva};
+        if (begin < end && count < kMaxWinEntries) entries[count++] = {begin, end, unwindRva};
     };
     const uint32_t infoShadow32 = writeInfo(32, nullptr, 0);
     // Trampoline pushes: rbx(3), rbp(5), rdi(7), rsi(6), r12(12), r13(13), r14(14), r15(15), then sub rsp, 168 + push 8.
     static constexpr uint8_t kTrampPushes[8] = {15, 14, 13, 12, 6, 7, 5, 3};
     const uint32_t infoTramp = writeInfo(176, kTrampPushes, 8);
     const uint32_t infoRegion = writeInfo(8, nullptr, 0);
+    const uint32_t infoHelper = stubs_.helperFrameBytes ? writeInfo(stubs_.helperFrameBytes, nullptr, 0) : 0;
     add(stubs_.compileCallBegin, stubs_.compileCallEnd, infoShadow32);
     add(stubs_.hookCallBegin, stubs_.hookCallEnd, infoShadow32);
     if (stubs_.leafFallbackCallEnd > stubs_.leafFallbackCallBegin)
         add(stubs_.leafFallbackCallBegin, stubs_.leafFallbackCallEnd, infoShadow32);
+    if (infoHelper != 0 && stubs_.storeCallEnd > stubs_.storeCallBegin)
+        add(stubs_.storeCallBegin, stubs_.storeCallEnd, infoHelper);
+    if (infoHelper != 0 && stubs_.gqrCallEnd > stubs_.gqrCallBegin)
+        add(stubs_.gqrCallBegin, stubs_.gqrCallEnd, infoHelper);
     add(stubs_.trampCallBegin, stubs_.trampEnd, infoTramp);
-    add(stubs_.end, static_cast<uint32_t>(exec_->codeCapacity()), infoRegion);
+    if (leafArenaEnd_ > leafArenaBegin_) add(leafArenaBegin_, leafArenaEnd_, infoShadow32);
+    const uint32_t regionStart = leafArenaEnd_ != 0 ? leafArenaEnd_ : stubs_.end;
+    add(regionStart, static_cast<uint32_t>(exec_->codeCapacity()), infoRegion);
     std::sort(entries, entries + count,
               [](const RUNTIME_FUNCTION& a, const RUNTIME_FUNCTION& b) { return a.BeginAddress < b.BeginAddress; });
     unwind_ = std::make_unique<UnwindState>();
@@ -1342,19 +1402,27 @@ void Runtime::RegisterHostUnwind() noexcept {
     unwind_->registered = count != 0 && RtlAddFunctionTable(entries, count, static_cast<DWORD64>(base));
 #elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
     unwind_ = std::make_unique<UnwindState>();
-    auto addEh = [&](uint32_t begin, uint32_t end, uint8_t cfa, bool saved) {
-        if (begin >= end || unwind_->count >= 3) return;
+    auto addEh = [&](uint32_t begin, uint32_t end, uint32_t cfa, uint8_t ripOff, bool saved) {
+        if (begin >= end || unwind_->count >= 6) return;
         UnwindState::EhRecord& rec = unwind_->records[unwind_->count++];
         std::memset(rec.bytes, 0, sizeof rec.bytes);
         uint8_t* p = rec.bytes + 4;
+        auto emitUleb128 = [&](uint32_t v) {
+            do {
+                uint8_t b = static_cast<uint8_t>(v & 0x7Fu);
+                v >>= 7;
+                if (v != 0) b |= 0x80u;
+                *p++ = b;
+            } while (v != 0);
+        };
         *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0;  // CIE id = 0
         *p++ = 1;                                // version = 1
         *p++ = 0;                                // augmentation = ""
         *p++ = 1;                                // code alignment factor = 1
         *p++ = 0x78;                             // data alignment factor = -8 (SLEB128)
         *p++ = 16;                               // return address register = rip
-        *p++ = 0x0C; *p++ = 7; *p++ = cfa;       // DW_CFA_def_cfa rsp, cfa
-        *p++ = 0x80 | 16; *p++ = 1;              // DW_CFA_offset rip, CFA - 8
+        *p++ = 0x0C; *p++ = 7; emitUleb128(cfa); // DW_CFA_def_cfa rsp, cfa
+        *p++ = 0x80 | 16; *p++ = ripOff;         // DW_CFA_offset rip, CFA - 8 * ripOff
         if (saved) {
             // SysV trampoline pushes: rbx(3), rbp(6), r12(12), r13(13), r14(14), r15(15) at CFA - 16 .. CFA - 56.
             static constexpr uint8_t kRegs[6] = {3, 6, 12, 13, 14, 15};
@@ -1383,15 +1451,23 @@ void Runtime::RegisterHostUnwind() noexcept {
 #endif
         __register_frame(rec.handle);
     };
-    addEh(0, stubs_.trampCallBegin, 8, false);
-    addEh(stubs_.trampCallBegin, stubs_.trampEnd, 72, true);
-    addEh(stubs_.end, static_cast<uint32_t>(exec_->codeCapacity()), 16, false);
+    // Guest 16-byte frame layout on x86-64: [rsp+0] = host_ret, [rsp+8] = retpc.
+    // Using CFA = rsp + 16 and rip = *(CFA - 16) = *(rsp + 0) unwinds BOTH direct JIT crashes AND C++ callbacks
+    // (compileStub / hookStub / leafHookFallback / EmitLeafHookStub), advancing rsp past retpc into the caller frame.
+    // The outermost guest frame skips trampoline's pushed kSentinelPc too, leaving trampoline at CFA = rsp + 64.
+    addEh(0, stubs_.trampCallBegin, 16, 2, false);
+    addEh(stubs_.trampCallBegin, stubs_.trampEnd, 64, 1, true);
+    if (stubs_.helperFrameBytes != 0) {
+        addEh(stubs_.storeCallBegin, stubs_.storeCallEnd, stubs_.helperFrameBytes + 8u, 1, false);
+        addEh(stubs_.gqrCallBegin, stubs_.gqrCallEnd, stubs_.helperFrameBytes + 8u, 1, false);
+    }
+    addEh(stubs_.end, static_cast<uint32_t>(exec_->codeCapacity()), 16, 2, false);
 #endif
 }
 
 void Runtime::UnregisterHostUnwind() noexcept {
     if (!unwind_) return;
-#if defined(_WIN32) && defined(__x86_64__)
+#if defined(_WIN32) && POYO_HOST_X64
     if (unwind_->registered && unwind_->winEntries) RtlDeleteFunctionTable(unwind_->winEntries);
 #elif (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
     for (size_t i = 0; i < unwind_->count; ++i)

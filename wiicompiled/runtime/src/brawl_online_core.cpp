@@ -245,12 +245,6 @@ void DumpGuestCpu() {
     for (int i = 0; i < 32; i += 8)
         std::fprintf(stderr, "[brawl-online]  r%-2d %08x %08x %08x %08x %08x %08x %08x %08x\n", i, c->gpr[i], c->gpr[i + 1],
                      c->gpr[i + 2], c->gpr[i + 3], c->gpr[i + 4], c->gpr[i + 5], c->gpr[i + 6], c->gpr[i + 7]);
-#if MKW_POYO
-    std::ostringstream bt;
-    PoyoBridge::FormatGuestBacktrace(bt);
-    const std::string btText = bt.str();
-    if (!btText.empty()) std::fputs(btText.c_str(), stderr);
-#endif
     std::fflush(stderr);
 }
 
@@ -720,8 +714,15 @@ void RunLoop(CpuContext* ctx, Pass pass) {
             // the loop's hooks while the throttle paces it): one retrace, the game's other threads
             // and the deterministic clock run meanwhile. The loop's registers are kept.
             const CpuContext kept = *ctx;
+#if MKW_POYO
+            uint8_t keptArch[PoyoBridge::kArchStateBytes];
+            PoyoBridge::SaveArchState(keptArch);
+#endif
             InvokeIndirectCpu(0x801E892Cu, ctx);  // VIWaitForRetrace
             *ctx = kept;
+#if MKW_POYO
+            PoyoBridge::LoadArchState(keptArch);
+#endif
             return;
         }
         case B::Action::Call:

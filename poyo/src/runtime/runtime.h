@@ -130,6 +130,8 @@ struct Entry {
     std::atomic<uint8_t> hasFrames{0};  // 1 while inside trampoline: guest frames in [topSp, resetSp) (valid while !inCode)
     uintptr_t topSp = 0;                // topmost guest frame at the last C++ boundary (State scratch kSlotFrameSp)
     uintptr_t resetSp = 0;              // the sentinel frame (kSlotResetSp)
+    void (*releaseIr)(void*) noexcept = nullptr;  // releases held IrLoop Region::irRefs if abandoned
+    void* releaseIrCtx = nullptr;
     // The write-gather pipe's buffer (EngineOptions::gatherPipeAddress, jit_abi.h "Write-gather pipe"): compiled code
     // and SlowStore append at State scratch kSlotPipeCursor; [pipe, cursor) is pending until Runtime::PipeDrain. Per
     // activation, so concurrent host threads never share one. Left uninitialized (only [pipe, cursor) is ever read).
@@ -308,7 +310,7 @@ private:
     bool HookInRangesLocked(const std::vector<ir::CodeRange>& code) const noexcept;
     // The live region for pc, building one if needed. allowNative: compile natively when possible. Returns nullptr
     // only when a native compile ran out of arena (the caller decides between a flush and an IR region).
-    Region* FindOrBuildLocked(uint32_t pc, bool allowNative) noexcept;
+    Region* FindOrBuildLocked(uint32_t pc, bool allowNative, bool recordHot = true) noexcept;
     // original: build the RunOriginal region of the hooked pc (registered in originals_, never persisted).
     Region* CompileNativeLocked(uint32_t pc, bool* exhausted, bool original = false) noexcept;
     Region* BuildIrLocked(uint32_t pc, bool original = false) noexcept;
@@ -519,16 +521,28 @@ private:
         CodeKind kind = CodeKind::None;
         const char* name = nullptr;
     };
-    static constexpr uint32_t kMaxCodeSpans = 65536;
+    struct AtomicCodeSpan {
+        std::atomic<uint64_t> offSize{0};  // low 32 = offset, high 32 = size
+        std::atomic<uint64_t> meta{0};     // low 32 = entryPc, high 32 = CodeKind
+    };
+    static constexpr uint32_t kMaxCodeSpans = 131072;
+    static constexpr uint32_t kMaxLeafSpans = 512;
     uintptr_t codeBaseAddr_ = 0;
     uint64_t codeCapacityBytes_ = 0;
     uintptr_t memBaseAddr_ = 0;
+    uint32_t dataResetOffset_ = 0;
+    uint32_t leafArenaBegin_ = 0;
+    uint32_t leafArenaEnd_ = 0;
+    uint32_t leafArenaCursor_ = 0;
     CodeSpanEntry stubSpans_[32]{};
     uint32_t stubSpanCount_ = 0;
-    std::unique_ptr<CodeSpanEntry[]> hotSpans_;
-    std::unique_ptr<CodeSpanEntry[]> coldSpans_;
+    std::unique_ptr<AtomicCodeSpan[]> hotSpans_;
+    std::unique_ptr<AtomicCodeSpan[]> coldSpans_;
+    std::unique_ptr<AtomicCodeSpan[]> leafSpans_;
+    std::atomic<uint32_t> spanGen_{0};  // seqlock: odd during reclaim reset, even when readable
     std::atomic<uint32_t> hotSpanCount_{0};
     std::atomic<uint32_t> coldSpanCount_{0};
+    std::atomic<uint32_t> leafSpanCount_{0};
     void RecordCodeSpanLocked(uint32_t offset, uint32_t size, uint32_t entryPc, CodeKind kind,
                               bool cold = false) noexcept;
     void RecordStubSpans(const backend::Backend* backend) noexcept;

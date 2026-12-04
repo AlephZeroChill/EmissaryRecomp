@@ -118,28 +118,49 @@ uint32_t EnvU32(const char* name, uint32_t fallback) {
 }
 
 // ---- States
-std::unique_ptr<State> NewOwnedState() {
-    auto s = std::make_unique<State>();
-    s->msr = 0x0000B032u;  // what the boot leaves: FP, ME, IR/DR on (no guest code reads it before OSInit)
-    return s;
+// Each fiber / thread State is wrapped in FiberContext so cooperative guest fibers carry their own hook-nesting and
+// bypass/wrap flags across SwitchToThread (preventing fiber-to-fiber bleed and OSExitThread leaks) with zero hook overhead.
+struct FiberContext {
+    State state;
+    uint32_t hookDepth = 0;
+    uint32_t bypass = 0;
+    uint32_t wrapping = 0;
+};
+static_assert(offsetof(FiberContext, state) == 0);
+
+std::unique_ptr<FiberContext> NewOwnedState() {
+    auto fc = std::make_unique<FiberContext>();
+    fc->state.msr = 0x0000B032u;  // what the boot leaves: FP, ME, IR/DR on (no guest code reads it before OSInit)
+    return fc;
 }
 
 // The State the running guest thread's registers live in: its fiber's (fiber_manager.cpp), the innermost hook's
 // (a native's guest calls use the registers that hook handed over), or the host thread's own (RAII-owned so
 // exiting host threads never leak their State).
-thread_local std::unique_ptr<State> t_threadState;
+thread_local std::unique_ptr<FiberContext> t_threadState;
 thread_local State* t_current = nullptr;
+thread_local uint32_t t_hookDepth = 0;
+thread_local uint32_t t_bypass = 0;
+thread_local uint32_t t_wrapping = 0;
+thread_local uint64_t t_guestCallEpoch = 0;
+thread_local uint32_t t_inNonReentrant = 0;
+
+struct NonReentrantScope {
+    NonReentrantScope() noexcept { ++t_inNonReentrant; }
+    ~NonReentrantScope() noexcept { --t_inNonReentrant; }
+};
+
 State* Current() {
     if (t_current == nullptr) {
         if (!t_threadState) t_threadState = NewOwnedState();
-        t_current = t_threadState.get();  // this host thread's (the main thread before any fiber, a callback thread)
+        t_current = &t_threadState->state;  // this host thread's (the main thread before any fiber, a callback thread)
     }
     return t_current;
 }
 
 // States for calls with a register file of their own (CallGuest with a context that is not the persistent one),
 // reused by depth and freed automatically when the host thread exits.
-thread_local std::vector<std::unique_ptr<State>> t_tempStates;
+thread_local std::vector<std::unique_ptr<FiberContext>> t_tempStates;
 thread_local size_t t_tempDepth = 0;
 
 // ---- registers
@@ -306,7 +327,6 @@ inline void SyncHostNiMirror(uint32_t fpscr) noexcept {
 // The hook's registers in the persistent context (where every native runs), the native, and what it changed back.
 // The innermost hook's State is the one a native's own guest calls run on (CallGuest).
 // Only nested hooks (t_hookDepth > 0) save/restore the 1,200-byte persistent CpuContext; outermost hooks skip it.
-thread_local uint32_t t_hookDepth = 0;
 struct HookScope {
     State& s;
     State* previous;
@@ -314,8 +334,13 @@ struct HookScope {
     bool nested;
     CpuContext saved;
     uint64_t entryCrv[8];
+    uint64_t entryCallEpoch;
     explicit HookScope(State& state)
-        : s(state), previous(t_current), prevCtx(g_currentCpuContext), nested(t_hookDepth++ > 0) {
+        : s(state),
+          previous(t_current),
+          prevCtx(g_currentCpuContext),
+          nested(t_hookDepth++ > 0),
+          entryCallEpoch(t_guestCallEpoch) {
         CpuContext& cpu = GetPersistentCpuContext();
         if (nested) [[unlikely]] saved = cpu;
         t_current = &s;
@@ -325,7 +350,12 @@ struct HookScope {
         SyncHostNiMirror(s.fpscr);
     }
     ~HookScope() {
-        FromContextWithSavedCrv(GetPersistentCpuContext(), s, entryCrv);
+        // Fast CR skip is sound only when no nested CallGuest mutated s.cr directly during this hook.
+        if (t_guestCallEpoch == entryCallEpoch) [[likely]] {
+            FromContextWithSavedCrv(GetPersistentCpuContext(), s, entryCrv);
+        } else {
+            FromContext(GetPersistentCpuContext(), s, false);
+        }
         if (nested) [[unlikely]] GetPersistentCpuContext() = saved;
         --t_hookDepth;
         g_currentCpuContext = prevCtx;
@@ -454,8 +484,7 @@ bool NotePossibleCodePatch(uint32_t address, uint32_t size) {
     return false;
 }
 
-// CallGuestOriginal's target: the hook there lets the next call through to the guest code, once.
-thread_local uint32_t t_bypass = 0;
+// CallGuestOriginal's target (t_bypass is declared with FiberContext TLS above).
 
 // Optional hook call counter (BRAWL_POYO_HOOK_STATS=1): prints top 35 native hooks to stderr.
 struct NativeHookBinding {
@@ -555,6 +584,7 @@ bool PureLeafUsesFp(uint32_t a) noexcept {
 
 template <bool HasFp>
 poyo::HookResult FastLeafTypedHook(State& s, void* user) noexcept {
+    NonReentrantScope nonReentrant;
     const auto* info = static_cast<const TranslatedFunctionInfo*>(user);
     CpuContext cpu;  // pure AbiTrampoline leaf only reads gpr[1], gpr[3..10] (and fpr[1..8] if HasFp)
     cpu.gpr[1] = s.gpr[1];
@@ -789,6 +819,7 @@ poyo::HookResult LeafGameMathHook(State& s, void* user) noexcept {
 }
 
 poyo::HookResult LeafAxfxJoinHook(State&, void*) noexcept {
+    NonReentrantScope nonReentrant;
     AxfxAsync::EffectsChanged();
     return poyo::HookResult::RunOriginal;
 }
@@ -802,8 +833,9 @@ bool IsPureLeafTypedNative(const TranslatedFunctionInfo* info) {
         return false;
     // Pure GX state / draw / display-list HLE functions.
     if (std::strncmp(info->name, "GX__", 4) == 0 || std::strncmp(info->name, "__GX__", 6) == 0) return true;
-    // Pure cache-maintenance and time helpers.
-    if (a == 0x801D76BCu || a == 0x801D76E8u || a == 0x801D7718u || a == 0x801D7748u || a == 0x801D7774u ||
+    // Pure cache-maintenance and time helpers (DCStoreRange_HLE 0x801D7718 excluded because FillScreenPicture reads
+    // TryGetCpuContext()->lr).
+    if (a == 0x801D76BCu || a == 0x801D76E8u || a == 0x801D7748u || a == 0x801D7774u ||
         a == 0x801D7950u || a == 0x801D7974u || a == 0x801D7998u || a == 0x801D7A38u || a == 0x801E1B34u)
         return true;
     return false;
@@ -1229,7 +1261,7 @@ void PrecompileLinkedModule(uint32_t header) {
 // linker links .rel modules in place and we apply known mod fixes and queue AOT compilation for the module.
 // The hook runs the original function in a nested call (the hook fires again there and lets it through) and acts
 // after it returns.
-thread_local uint32_t t_wrapping = 0;
+// Re-entry guard for WrapHook (t_wrapping is declared with FiberContext TLS above).
 poyo::HookResult WrapHook(State& s, void* user) noexcept {
     const uint32_t pc = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(user));
     if (t_wrapping == pc) return poyo::HookResult::RunOriginal;
@@ -1264,6 +1296,7 @@ constexpr uint32_t kGatherPipe = 0xCC008000u;
 bool g_pipe = false;
 
 void MmioStore(void*, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept {
+    NonReentrantScope nonReentrant;
     if (g_pipe && address == kGatherPipe) {
         try {
             GX_HLE_FIFO_WriteBurst(bytes, size);
@@ -1303,7 +1336,14 @@ void MmioStore(void*, uint32_t address, const uint8_t* bytes, uint32_t size) noe
 }
 
 void DmaWrite(void*, uint32_t address, uint32_t size) noexcept {
-    GxNotifyGuestRamDmaWrite(address, size);
+    NonReentrantScope nonReentrant;
+    try {
+        GxNotifyGuestRamDmaWrite(address, size);
+    } catch (const std::exception& e) {
+        Fatal(std::string("GX DMA write notify threw: ") + e.what());
+    } catch (...) {
+        Fatal("GX DMA write notify threw");
+    }
 }
 
 // mftb / mftbu (the engine does not say which): the deterministic clock's guest read, which steps it, as the
@@ -1383,6 +1423,8 @@ uint32_t LoadBootImage() {
     }
     g_dolTextSpans = poyo::loader::DolTextSpans(image);
     g_dolEntries = entries;
+    BrawlDirtyMemory::guardedCodeMin = g_textMin < g_textMax ? static_cast<uint32_t>(g_textMin) : UINT32_MAX;
+    BrawlDirtyMemory::guardedCodeMax = g_textMin < g_textMax ? static_cast<uint32_t>(g_textMax) : 0u;
     std::sort(g_dolEntries.begin(), g_dolEntries.end());
     g_dolEntries.erase(std::unique(g_dolEntries.begin(), g_dolEntries.end()), g_dolEntries.end());
     // Also queue vtable / callback / jump-table code pointers from main.dol's data sections for AOT compilation
@@ -1589,20 +1631,26 @@ void InstallHooks() {
 
 void CallGuest(uint32_t target, CpuContext* ctx) {
     State* s = nullptr;
+    State* prevCurrent = t_current;
     const bool own = ctx != &GetPersistentCpuContext();
     if (own) {
         if (t_tempDepth == t_tempStates.size()) t_tempStates.push_back(NewOwnedState());
-        s = t_tempStates[t_tempDepth++].get();
+        s = &t_tempStates[t_tempDepth++]->state;
+        t_current = s;
     } else {
         s = Current();
     }
+    ++t_guestCallEpoch;
     FromContext(*ctx, *s, own);
     const uint32_t lr = ctx->lr;
     const poyo::RunResult r = Drive(*s, target, true);
     if (r.kind != poyo::ExitKind::Returned) GuestExitFatal(*s, target, r.kind);
     s->lr = lr;  // as the guest function's blr leaves it: the caller's link register
     ToContext(*s, *ctx);
-    if (own) --t_tempDepth;
+    if (own) {
+        t_current = prevCurrent;
+        --t_tempDepth;
+    }
 }
 
 void CallGuestOriginal(uint32_t target, CpuContext* ctx) {
@@ -1629,18 +1677,13 @@ void IcInvalidate(uint32_t address, uint32_t size) {
 
 void WriteCode(uint32_t address, const void* data, uint32_t size) {
     if (!g_engine || size == 0) return;
-    const bool touchesCode = g_memory->AnyPolicy(address, size, poyo::layout::kPolicyCode);
+    // Always write under Poyo's engine lock (never bypass with unlocked g_memory->Write) so concurrent Precompile
+    // workers cannot snapshot torn/stale bytes on pages that have not yet published kPolicyCode.
     if (t_deferCodeInv) {
-        if (touchesCode) {
-            t_deferredInv.emplace_back(address, size);
-            g_engine->WriteDeferred(address, data, size);
-        } else {
-            g_memory->Write(address, data, size);
-        }
-    } else if (touchesCode) {
-        g_engine->Write(address, data, size);
+        t_deferredInv.emplace_back(address, size);
+        g_engine->WriteDeferred(address, data, size);
     } else {
-        g_memory->Write(address, data, size);
+        g_engine->Write(address, data, size);
     }
     if (NotePossibleCodePatch(address, size) && !t_deferCodeInv) RefreshCodeGuardsNow();
     const bool prev = t_inWriteCode;
@@ -1680,15 +1723,35 @@ bool AxfxAsyncEnabled() {
     return enabled;
 }
 
-void* NewFiberState() { return NewOwnedState().release(); }
+bool InNonReentrantCall() noexcept { return t_inNonReentrant != 0; }
+
+void* NewFiberState() { return &NewOwnedState().release()->state; }
 void FreeFiberState(void* state) {
     if (!state) return;
-    auto* s = static_cast<State*>(state);
-    if (g_engine) g_engine->AbandonState(*s);
-    delete s;
+    auto* fc = reinterpret_cast<FiberContext*>(state);
+    if (g_engine) g_engine->AbandonState(fc->state);
+    delete fc;
 }
 void* CurrentState() { return t_current; }
-void SetCurrentState(void* state) { t_current = static_cast<State*>(state); }
+void SetCurrentState(void* state) {
+    if (t_current) {
+        auto* out = reinterpret_cast<FiberContext*>(t_current);
+        out->hookDepth = t_hookDepth;
+        out->bypass = t_bypass;
+        out->wrapping = t_wrapping;
+    }
+    t_current = static_cast<State*>(state);
+    if (t_current) {
+        auto* in = reinterpret_cast<FiberContext*>(t_current);
+        t_hookDepth = in->hookDepth;
+        t_bypass = in->bypass;
+        t_wrapping = in->wrapping;
+    } else {
+        t_hookDepth = 0;
+        t_bypass = 0;
+        t_wrapping = 0;
+    }
+}
 
 void SaveArchState(void* out) { std::memcpy(out, Current(), kArchStateBytes); }
 void LoadArchState(const void* in) { std::memcpy(static_cast<void*>(Current()), in, kArchStateBytes); }
@@ -1808,10 +1871,10 @@ void WriteCrashSummaryAsyncSafe(uintptr_t hostPc, uintptr_t hostSp, uintptr_t ho
     }
 
     // Prefer the pinned x86-64 CTX register (rbx - 0x80) only inside JIT regions (never during trampoline prologue/epilogue).
-    const State* s = nullptr;
-#if defined(__x86_64__) || defined(_M_X64)
     const bool inRegion = inPoyo && (loc.kind == poyo::CodeKind::Region || loc.kind == poyo::CodeKind::RegionCold ||
                                      loc.kind == poyo::CodeKind::RegionOriginal);
+    const State* s = nullptr;
+#if defined(__x86_64__) || defined(_M_X64)
     if (inRegion && hostRbx > 0x10000u && (hostRbx & 7u) == 0) {
         s = reinterpret_cast<const State*>(hostRbx - 0x80u);
     }
@@ -1839,24 +1902,26 @@ void WriteCrashSummaryAsyncSafe(uintptr_t hostPc, uintptr_t hostSp, uintptr_t ho
     }
 
     poyo::GuestFrame frames[24]{};
-    const size_t nFrames = g_engine->WalkGuestFrames(*s, inPoyo ? hostSp : 0, frames, 24);
-    if (nFrames > 0) {
+    // Only pass live hostSp when faulting inside a JIT region (stubs/leaf hooks have their own frames on RSP).
+    const size_t nFrames = g_engine->WalkGuestFrames(*s, inRegion ? hostSp : 0, frames, 24);
+    for (size_t base = 0; base < nFrames; base += 8) {
         FaultReport::Message msg;
-        msg.Text("[poyo] guest frames:");
-        for (size_t i = 0; i < nFrames; ++i) {
+        msg.Text(base == 0 ? "[poyo] guest frames:" : "[poyo]              ");
+        const size_t end = base + 8 < nFrames ? base + 8 : nFrames;
+        for (size_t i = base; i < end; ++i) {
             msg.Text(i ? " <- " : " ").Hex(frames[i].returnPc);
             if (frames[i].callerEntryPc != 0) msg.Text("(in ").Hex(frames[i].callerEntryPc).Text(")");
         }
         msg.Write();
     }
 
-    // Walk PowerPC EABI back-chain (0(r1) -> 4(sp)) directly from backed MEM1/MEM2 (bounds + cycle guarded).
+    // Walk PowerPC EABI back-chain (0(r1) -> 4(sp)) directly from backed MEM1/MEM2 (bounds + cycle + wrap guarded).
     uint32_t sp = s->gpr[1];
     uint32_t nextSp = 0;
-    if (ReadBackedGuest32(sp, nextSp) && nextSp > sp) {
+    if (ReadBackedGuest32(sp, nextSp) && nextSp > sp && nextSp <= 0xFFFFFFFBu) {
         FaultReport::Message msg;
         msg.Text("[poyo] guest backchain:");
-        for (int depth = 0; depth < 16 && nextSp > sp; ++depth) {
+        for (int depth = 0; depth < 16 && nextSp > sp && nextSp <= 0xFFFFFFFBu; ++depth) {
             uint32_t savedLr = 0;
             if (!ReadBackedGuest32(nextSp + 4u, savedLr)) break;
             msg.Text(depth ? " <- " : " ").Hex(savedLr);
@@ -1902,10 +1967,10 @@ void FormatGuestBacktrace(std::ostream& os, const void* statePtr) noexcept {
     }
     uint32_t sp = s->gpr[1];
     uint32_t nextSp = 0;
-    if (ReadBackedGuest32(sp, nextSp) && nextSp > sp) {
+    if (ReadBackedGuest32(sp, nextSp) && nextSp > sp && nextSp <= 0xFFFFFFFBu) {
         os << "[poyo] guest EABI backchain (r1=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0')
            << sp << std::dec << std::nouppercase << "):\n";
-        for (int depth = 0; depth < 24 && nextSp > sp; ++depth) {
+        for (int depth = 0; depth < 24 && nextSp > sp && nextSp <= 0xFFFFFFFBu; ++depth) {
             uint32_t savedLr = 0;
             if (!ReadBackedGuest32(nextSp + 4u, savedLr)) break;
             os << "  #" << std::setw(2) << std::setfill(' ') << depth << " sp=0x" << std::hex << std::uppercase

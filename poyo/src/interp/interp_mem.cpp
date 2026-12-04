@@ -55,6 +55,7 @@ void LoadString(State& s, const Bus& bus, uint32_t ea, uint32_t n, uint32_t rd) 
 // Interpreter::Helper_StoreString (stswi / stswx): only aligned word writes, merging the bytes around a misaligned
 // start or end with what memory holds, exactly as Dolphin does it (its MMU would widen sub-word uncached writes).
 void StoreString(State& s, const Bus& bus, uint32_t ea, uint32_t n, uint32_t r) noexcept {
+    if (n == 0) return;
     const uint32_t misalignBytes = ea & 3u;
     const uint32_t misalignBits = misalignBytes * 8u;
     uint32_t address = ea & ~3u;

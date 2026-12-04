@@ -57,8 +57,9 @@ bool HasAsymBarrier() noexcept {
 // Dead IR regions are freed at the end of an activation; a guest that never leaves Run frees them at an IR dispatch
 // once this many have piled up (those an IR frame still holds stay).
 constexpr size_t kRetiredLimit = 1024;
-// The trampoline-managed scratch slots an activation saves and restores (nested Run / Call from a hook).
-constexpr uint32_t kSavedSlots = abi::kSlotExitReason + 1;
+// The trampoline-managed scratch slots an activation saves and restores (nested Run / Call from a hook),
+// including kSlotFlags and kSlotFrameSp so nested activations do not clobber outer WalkGuestFrames state.
+constexpr uint32_t kSavedSlots = abi::kSlotFrameSp + 1;
 
 ExitKind MapReason(uint64_t reason) noexcept {
     switch (static_cast<ir::ExitReason>(reason & 0xFF)) {
@@ -90,6 +91,11 @@ void Runtime::AbandonState(const State& state) noexcept {
         for (Entry* cur = activations_; cur;) {
             Entry* const next = cur->nextActive;
             if (cur->state == &state) {
+                if (cur->releaseIr) {
+                    cur->releaseIr(cur->releaseIrCtx);
+                    cur->releaseIr = nullptr;
+                    cur->releaseIrCtx = nullptr;
+                }
                 UnregisterActivationLocked(*cur);
                 if (active_.fetch_sub(1, std::memory_order_seq_cst) == 1) lastActive = true;
             }
@@ -186,6 +192,8 @@ POYO_NO_SANITIZE("function") uint32_t Runtime::EnterNative(Entry& e, State& s, u
     s.pc = pc;  // the trampoline enters with NPC = State::pc (the hook stub reads it)
     const uint32_t status = trampoline_(&s, memory_->base(), offset);
     // Out of compiled code: the activation's frames are gone (the exit stub dropped them).
+    s.scratch[abi::kSlotResetSp] = 0;
+    s.scratch[abi::kSlotFrameSp] = 0;
     e.hasFrames.store(0, std::memory_order_release);
     LeaveCodeFast(e);
     return status;
@@ -193,10 +201,12 @@ POYO_NO_SANITIZE("function") uint32_t Runtime::EnterNative(Entry& e, State& s, u
 
 uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) noexcept {
     // Lock-free fast path for already-compiled, unhooked native regions (avoids mutex_ on HLE -> guest Call bursts).
+    // Establish inCode == 1 via TryEnterCodeFast BEFORE reading DispatchEntry / hookSnap_ so a concurrent
+    // ReclaimWorldLocked cannot recycle the code arena, rewrite frames, or free hookSnaps_ underneath us.
     if (!original && !StopRequested(e) && !reclaiming_.load(std::memory_order_relaxed)) {
         const uint32_t aligned = pc & ~3u;
         if (aligned == abi::kSentinelPc) return stubs_.sentinelStub;
-        if (guest::IsFetchable(aligned)) {
+        if (guest::IsFetchable(aligned) && TryEnterCodeFast(e, s)) {
             const uint32_t canon = guest::Canonical(aligned);
             const uint32_t offset = ObserveOffset(memory_->DispatchEntry(canon));
             if (offset != 0 && offset != stubs_.hookStub && offset != stubs_.sentinelStub) {
@@ -204,10 +214,10 @@ uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) no
                 const HookSnapshot* snap = hookSnap_.load(std::memory_order_acquire);
                 if (!snap || !snap->Find(canon, &tmp)) {
                     e.hasFrames.store(1, std::memory_order_release);
-                    if (TryEnterCodeFast(e, s)) return offset;
-                    e.hasFrames.store(0, std::memory_order_release);
+                    return offset;
                 }
             }
+            LeaveCodeFast(e);
         }
     }
     auto lock = LockForeground();
@@ -320,6 +330,29 @@ bool Runtime::IrLoop(Entry& e, State& s, uint32_t pc, bool original, RunResult* 
         for (const Frame& f : stack) release(f.region);
         stack.clear();
     };
+    struct IrCleanupGuard {
+        Entry& entry;
+        std::vector<Frame>& frames;
+        Region*& curRef;
+        static void ReleaseAll(void* ctx) noexcept {
+            auto* self = static_cast<IrCleanupGuard*>(ctx);
+            for (const Frame& f : self->frames) f.region->irRefs.fetch_sub(1, std::memory_order_release);
+            self->frames.clear();
+            if (self->curRef) {
+                self->curRef->irRefs.fetch_sub(1, std::memory_order_release);
+                self->curRef = nullptr;
+            }
+        }
+        IrCleanupGuard(Entry& e_, std::vector<Frame>& f_, Region*& c_) noexcept
+            : entry(e_), frames(f_), curRef(c_) {
+            entry.releaseIr = &ReleaseAll;
+            entry.releaseIrCtx = this;
+        }
+        ~IrCleanupGuard() noexcept {
+            entry.releaseIr = nullptr;
+            entry.releaseIrCtx = nullptr;
+        }
+    } irGuard{e, stack, cur};
     const auto finish = [&](ExitKind kind) {
         dropStack();
         e.current = kNil;

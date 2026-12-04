@@ -140,7 +140,7 @@ bool ReadLinkedRel(const GuestMemory& memory, uint32_t moduleAddress, RelModule&
         out.sections.push_back(s);
     }
     const auto entry = [&](uint32_t v, uint8_t section) {
-        if (v == 0 || v >= 0x80000000u || section >= out.sections.size()) return v;
+        if (section == 0 || v >= 0x80000000u || section >= out.sections.size()) return v;
         return v + out.sections[section].offset;
     };
     out.prolog = entry(out.prolog, out.prologSection);

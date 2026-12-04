@@ -2365,18 +2365,50 @@ void Emitter::ScanBlockFusions(BlockId b) {
             }
             // Reject if `u` could alter MXCSR (for rounding ops) or overwrite `x`'s location.
             const uint8_t ufl = GetOpInfo(uin.op).flags;
+            const bool isCallOrBarrier =
+                (ufl & (kOpBarrier | kOpTerminator)) != 0 || (uin.flags & kFlagBarrier) != 0 ||
+                uin.op == Op::Call || uin.op == Op::CallIndirect || uin.op == Op::CallHelper ||
+                uin.op == Op::Interp || uin.op == Op::SyncFpEnv;
             if (needsMxcsr) {
-                if ((ufl & (kOpBarrier | kOpTerminator)) || uin.op == Op::CallHelper || uin.op == Op::Interp ||
-                    (uin.op == Op::StoreReg && uin.imm == static_cast<uint64_t>(Reg::Fpscr)))
-                    break;
+                if (isCallOrBarrier || (uin.op == Op::StoreReg && uin.imm == static_cast<uint64_t>(Reg::Fpscr))) break;
             }
             if (lx.kind == LocKind::Vec) {
-                if (uin.op == Op::Call || uin.op == Op::CallIndirect || uin.op == Op::CallHelper ||
-                    uin.op == Op::Interp)
+                if (isCallOrBarrier) break;
+                // Ops that may invoke a C++ thunk or cold helper clobbering caller-saved XMMs without seeing
+                // deferredVecRef_ (cold lambdas emit after the block loop).
+                switch (uin.op) {
+                case Op::Dcbz:
+                case Op::Icbi:
+                case Op::DcbFlush:
+                case Op::FRes:
+                case Op::FRsqrte:
+                case Op::PsRes:
+                case Op::PsRsqrte:
+                case Op::FMadd:
+                case Op::FMsub:
+                case Op::FNmadd:
+                case Op::FNmsub:
+                case Op::FMaddS:
+                case Op::FMsubS:
+                case Op::FNmaddS:
+                case Op::FNmsubS:
+                case Op::PsMadd:
+                case Op::PsMadds0:
+                case Op::PsMadds1:
+                case Op::PsMsub:
+                case Op::PsNmadd:
+                case Op::PsNmsub:
+                case Op::PsqLoad:
+                case Op::PsqStore:
+                    j = n;  // break out of scan loop
+                    continue;
+                default:
                     break;
+                }
                 if (a_.loc[u].kind == LocKind::Vec && a_.loc[u].reg == lx.reg) break;
                 if (t_.clobberVec[static_cast<size_t>(uin.op)] & (uint64_t{1} << lx.reg)) break;
             } else if (lx.kind == LocKind::Spill || lx.kind == LocKind::StateRemat) {
+                if (lx.kind == LocKind::StateRemat && isCallOrBarrier) break;
                 if (uin.op == Op::StoreReg && lx.kind == LocKind::StateRemat) {
                     const Reg r = static_cast<Reg>(uin.imm);
                     const int32_t rDisp = Disp(RegStateOffset(r));
@@ -3120,7 +3152,8 @@ bool Emitter::Run(std::string* error) {
                         const ValueId ev = binsts[ii + j];
                         if (ev < a_.liveAcross.size()) {
                             const uint32_t lv = static_cast<uint32_t>(a_.liveAcross[ev].vecRegs);
-                            vProtect_ |= lv;
+                            // Keep live XMMs out of the free pool so TakeV prefers unused XMMs, but do NOT
+                            // set vProtect_ — spilling a live XMM across this integer-only Load32 batch is safe.
                             vFree_ &= ~lv;
                         }
                     }

@@ -298,7 +298,7 @@ void AdviseHugePages(uint8_t* p, uint64_t size) noexcept {
 bool Commit(void*, uint64_t, Access) noexcept { return true; }
 
 void SetJitWritable(bool writable) noexcept {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(__aarch64__)
     // Per thread, takes effect immediately (APRR / SPRR register switch, no syscall): enabled = executable, not
     // writable. The call itself orders this thread's later instruction fetch, so no extra barrier is needed.
     pthread_jit_write_protect_np(writable ? 0 : 1);

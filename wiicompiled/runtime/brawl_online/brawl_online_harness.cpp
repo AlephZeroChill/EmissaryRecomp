@@ -837,13 +837,13 @@ LONG CALLBACK LastChanceHandler(EXCEPTION_POINTERS* e) {
     uintptr_t faultAddr = 0;
     if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2) {
         faultAddr = static_cast<uintptr_t>(e->ExceptionRecord->ExceptionInformation[1]);
+        const ULONG_PTR access = e->ExceptionRecord->ExceptionInformation[0];
+        const char* accessStr = access == 0 ? "read" : access == 1 ? "write" : access == 8 ? "execute" : "fault";
         char jitMem[96]{};
         if (BrawlOnlineBridge::FormatJitHostMemory(faultAddr, jitMem, sizeof(jitMem))) {
-            std::fprintf(stderr, " (%s 0x%llx [%s])", e->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
-                         (unsigned long long)faultAddr, jitMem);
+            std::fprintf(stderr, " (%s 0x%llx [%s])", accessStr, (unsigned long long)faultAddr, jitMem);
         } else {
-            std::fprintf(stderr, " (%s 0x%llx)", e->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
-                         (unsigned long long)faultAddr);
+            std::fprintf(stderr, " (%s 0x%llx)", accessStr, (unsigned long long)faultAddr);
         }
     }
     void* frames[48];

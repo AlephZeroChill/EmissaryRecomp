@@ -473,6 +473,9 @@ bool ForwardRegLoads(Function& f) {
                 if (k == inst.a) {
                     drop.push_back(v);
                     changed = true;
+                } else if (RegStateSize(static_cast<Reg>(inst.imm)) == 1) {
+                    // 1-byte State slots truncate on store and zero-extend on load; never forward raw I32 directly.
+                    k = kNoValue;
                 } else {
                     k = inst.a;
                 }
@@ -1904,11 +1907,16 @@ bool ForwardGuestMemory(Function& f) {
                 } else {
                     m = resolveMem(in.a, 0, ssz);
                 }
-                size_t kept = 0;
-                for (size_t k = 0; k < known.size(); ++k) {
-                    if (provablyDisjoint(known[k].addr, m)) known[kept++] = known[k];
+                if (m.root == kConstRoot && !m.constRam) {
+                    // A constant non-RAM store (MMIO / slowStore) can update other MMIO registers or DMA into RAM.
+                    known.clear();
+                } else {
+                    size_t kept = 0;
+                    for (size_t k = 0; k < known.size(); ++k) {
+                        if (provablyDisjoint(known[k].addr, m)) known[kept++] = known[k];
+                    }
+                    known.resize(kept);
                 }
-                known.resize(kept);
                 // Store-to-load forwarding is sound for provably-RAM constant addresses (no unbacked drops / MMIO).
                 if (m.constRam) {
                     const Op fwdOp = forwardLoadOpForStore(in.op);

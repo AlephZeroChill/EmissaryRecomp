@@ -50,6 +50,9 @@ struct StubOffsets {
     uint32_t compileCallBegin = 0, compileCallEnd = 0;
     uint32_t hookCallBegin = 0, hookCallEnd = 0;
     uint32_t leafFallbackCallBegin = 0, leafFallbackCallEnd = 0;
+    uint32_t storeCallBegin = 0, storeCallEnd = 0;
+    uint32_t gqrCallBegin = 0, gqrCallEnd = 0;
+    uint32_t helperFrameBytes = 0;
     uint32_t trampCallBegin = 0, trampEnd = 0;
     // Data arena: the backend's read-only constants (tables, masks; no data lives in code pages), allocated by
     // EmitStubs at [constData, dataEnd). Compile addresses them through RegionEnv::stubs; ResetData(dataEnd) keeps them.
@@ -144,12 +147,16 @@ public:
     // Optional per-leaf-hook fast trampoline in `exec` (0 = not supported or arena full; caller falls back to
     // stubs.hookStub). Calls `fn(State&, user)` directly without entering Runtime::HookFromCode.
     virtual uint32_t EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs, const void* fn, void* user,
-                                      uint32_t pipeEmptyDelta) noexcept {
+                                      uint32_t pipeEmptyDelta, uint32_t* leafCursor = nullptr, uint32_t leafLimit = 0,
+                                      uint32_t* outSize = nullptr) noexcept {
         (void)exec;
         (void)stubs;
         (void)fn;
         (void)user;
         (void)pipeEmptyDelta;
+        (void)leafCursor;
+        (void)leafLimit;
+        (void)outSize;
         return 0;
     }
     // Name of backend-private helper stub `index` (for perf maps; null if unused).

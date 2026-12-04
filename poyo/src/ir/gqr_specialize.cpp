@@ -74,6 +74,7 @@ uint32_t SpecializeGqr(Function& f, const GqrAssumption& assume) {
 
 void MergeCodeRange(std::vector<CodeRange>& ranges, uint32_t start, uint32_t end) {
     start &= ~3u;
+    if (end > 0xFFFFFFFCu) return;
     end = (end + 3u) & ~3u;
     if (end <= start) return;
     ranges.push_back({start, end});
@@ -105,15 +106,22 @@ uint32_t SpecializeSda(Function& f, const SdaAssumption& assume) {
     uint8_t written = 0;
     std::vector<uint8_t> entryLike(f.insts.size(), 0);
     for (const Block& blk : f.blocks) {
-        bool clean = blk.barrierEntry;
+        uint8_t cleanMask = blk.barrierEntry ? 3u : 0u;
         for (ValueId v : blk.insts) {
             const Inst& in = f.insts[v];
             if (in.op == Op::StoreReg) {
-                if (const int n = sdaOf(in); n >= 0) written |= static_cast<uint8_t>(1u << n);
+                if (const int n = sdaOf(in); n >= 0) {
+                    const uint8_t bit = static_cast<uint8_t>(1u << n);
+                    written |= bit;
+                    cleanMask &= static_cast<uint8_t>(~bit);
+                }
             } else if (in.op == Op::LoadReg) {
-                if (sdaOf(in) >= 0) entryLike[v] = clean;
+                if (const int n = sdaOf(in); n >= 0) entryLike[v] = (cleanMask >> n) & 1u;
+            } else if (in.op == Op::Interp) {
+                // Op::Interp (e.g. lwarx, lswx, mfspr, mfsr, eciwx) may write State::gpr[2/13] directly.
+                written |= 3u;
             }
-            if ((in.flags & kFlagBarrier) || (GetOpInfo(in.op).flags & kOpBarrier)) clean = false;
+            if ((in.flags & kFlagBarrier) || (GetOpInfo(in.op).flags & kOpBarrier)) cleanMask = 0;
         }
     }
 
@@ -144,7 +152,8 @@ uint32_t FoldReadOnlySda2(Function& f, FoldReadFn readBytes, void* user) {
     const uint32_t r2 = f.sdaAssumed[0];
     if (r2 == 0) return 0;
 
-    // Collect constant-address stores so we never fold a word that the region itself statically writes.
+    // Collect constant-address stores so we never fold a word that the region itself writes.
+    // If the region contains any dynamic/guarded/PSQ/dcbz/Interp store, bail out to avoid same-region aliasing.
     struct Span {
         uint64_t lo, hi;
     };
@@ -152,11 +161,14 @@ uint32_t FoldReadOnlySda2(Function& f, FoldReadFn readBytes, void* user) {
     for (const Block& blk : f.blocks) {
         for (ValueId v : blk.insts) {
             const Inst& in = f.insts[v];
+            if (in.op == Op::Dcbz || in.op == Op::PsqStore || in.op == Op::PsqStoreK || in.op == Op::Interp) return 0;
             const uint32_t sz = StoreBytes(in.op);
             if (sz == 0) continue;
             if (!IsGuardedStore(in) && in.a != kNoValue && f.insts[in.a].op == Op::ConstI32) {
                 const uint64_t addr = static_cast<uint32_t>(f.insts[in.a].imm);
                 constStores.push_back({addr, addr + sz});
+            } else {
+                return 0;
             }
         }
     }

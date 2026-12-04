@@ -519,7 +519,7 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
                 const ir::Inst& term = f.insts[b.insts.back()];
                 if (term.op != ir::Op::Exit) continue;
                 const uint32_t target = static_cast<uint32_t>(term.imm);
-                if (target == pc || (target & 3u) != 0) continue;
+                if (target == pc || (target & 3u) != 0 || !guest::IsFetchable(target)) continue;
                 const bool inFwd = target > pc && (target - pc) < opt.followWindow;
                 const bool inBack = target < pc && (pc - target) < kBackWindow;
                 if (!inFwd && !inBack) continue;
@@ -615,8 +615,9 @@ void Runtime::PrecompileOne(Worker& w, uint32_t pc) noexcept {
     if (!EnsureWorkerExec(w)) {
         // No private arena: compile on this thread under the engine lock (the guest's own path).
         auto lock = LockBackground();
+        WaitWorldLocked(lock);
         if (pcMap_.Find(canon) == FlatMap::kNone && stagedMap_.Find(canon) == FlatMap::kNone &&
-            !FindHookLocked(canon) && FindOrBuildLocked(pc, true))
+            !FindHookLocked(canon) && FindOrBuildLocked(pc, true, /*recordHot=*/false))
             ++counters_.precompiled;
         else
             ++counters_.precompileSkipped;

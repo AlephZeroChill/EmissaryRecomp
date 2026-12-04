@@ -77,9 +77,12 @@ void FindCallTargets(const GuestMemory& memory, const std::vector<CodeSpan>& tex
 }
 
 std::vector<CodeSpan> RelDataSpans(const RelModule& linked) {
+    constexpr uint32_t kMaxRelSection = 0x05000000u;  // largest RAM bank (80 MiB)
     std::vector<CodeSpan> spans;
     for (const RelSection& s : linked.sections)
-        if (!s.exec && !s.bss && s.offset != 0 && s.size >= 4) spans.push_back({s.offset, s.offset + s.size});
+        if (!s.exec && !s.bss && s.offset != 0 && s.size >= 4 && s.size <= kMaxRelSection &&
+            uint64_t{s.offset} + s.size < 0x100000000ull)
+            spans.push_back({s.offset, s.offset + s.size});
     return spans;
 }
 

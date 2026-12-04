@@ -112,7 +112,8 @@ public:
     bool Compile(const ir::Function& f, const ir::Allocation& alloc, const RegionEnv& env, CompiledCode& out,
                  std::string* error) noexcept override;
     uint32_t EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs, const void* fn, void* user,
-                              uint32_t pipeEmptyDelta) noexcept override;
+                              uint32_t pipeEmptyDelta, uint32_t* leafCursor = nullptr, uint32_t leafLimit = 0,
+                              uint32_t* outSize = nullptr) noexcept override;
     const char* HelperStubName(size_t index) const noexcept override {
         static constexpr const char* kNames[kStubCount] = {
             "poyo_stub_store1",      "poyo_stub_store2",    "poyo_stub_store4",   "poyo_stub_store8",
@@ -186,8 +187,8 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
     g.mov(arg1d, eax);
     s.CallAbs(reinterpret_cast<const void*>(symbols.lookup));
-    const uint32_t compileCallEnd = s.Pos();
     if (kShadowBytes) g.add(rsp, kShadowBytes);
+    const uint32_t compileCallEnd = s.Pos();
     g.cmp(eax, 0x7FFFFFFF);  // patched: the exit stub's offset
     const uint32_t exitCmpField = s.Pos() - 4;
     g.je(stopL);
@@ -240,8 +241,8 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
     g.mov(arg1d, eax);
     s.CallAbs(reinterpret_cast<const void*>(symbols.hook));
-    const uint32_t hookCallEnd = s.Pos();
     if (kShadowBytes) g.add(rsp, kShadowBytes);
+    const uint32_t hookCallEnd = s.Pos();
     g.test(eax, eax);
     g.jnz(hookGoL);
     g.mov(eax, dword[rbx + Disp(offsetof(State, lr))]);
@@ -267,8 +268,8 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         g.mov(arg1d, ebp);
         g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
         s.CallAbs(reinterpret_cast<const void*>(symbols.hookFallback));
-        leafFallbackCallEnd = s.Pos();
         if (kShadowBytes) g.add(rsp, kShadowBytes);
+        leafFallbackCallEnd = s.Pos();
         // Fall through directly into hookGoL with eax = target offset (or exitOff -> stopL).
     }
     const uint32_t hookGoOff = s.Pos();
@@ -324,6 +325,9 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
 
     // --- helper stubs (x64_internal.h HelperStub)
     uint32_t helpers[kStubCount] = {};
+    uint32_t storeCallBegin = 0, storeCallEnd = 0;
+    uint32_t gqrCallBegin = 0, gqrCallEnd = 0;
+    uint32_t helperFrameBytes = 0;
     {
         // Stores: fast paths before saving caller-saved registers:
         //   1. Computed-address gather-pipe store (symbols.gatherPipe != 0): append big-endian bytes to the
@@ -446,7 +450,9 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         const uint32_t pushed = 8 + 8 * static_cast<uint32_t>(ints.size());
         const uint32_t pad = (pushed % 16) ? 8 : 0;
         const uint32_t frame = kShadowBytes + 16 * static_cast<uint32_t>(vecs.size()) + pad;
+        helperFrameBytes = frame + 8u * static_cast<uint32_t>(ints.size());
         if (frame) g.sub(rsp, frame);
+        storeCallBegin = s.Pos();
         for (size_t i = 0; i < vecs.size(); ++i) g.movups(xword[rsp + kShadowBytes + 16 * i], Xmm(vecs[i]));
         if (kWin64) {
             g.mov(r9d, ecx);
@@ -460,6 +466,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         }
         s.CallAbs(reinterpret_cast<const void*>(&PoyoThunkStore));
         for (size_t i = 0; i < vecs.size(); ++i) g.movups(Xmm(vecs[i]), xword[rsp + kShadowBytes + 16 * i]);
+        storeCallEnd = s.Pos();
         if (frame) g.add(rsp, frame);
         for (size_t i = ints.size(); i-- > 0;) g.pop(Reg64(ints[i]));
         g.ret();
@@ -530,6 +537,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         if (symbols.gqrWrite) {
             for (int r : ints) g.push(Reg64(r));
             if (frame) g.sub(rsp, frame);
+            gqrCallBegin = s.Pos();
             for (size_t i = 0; i < vecs.size(); ++i) g.movups(xword[rsp + kShadowBytes + 16 * i], Xmm(vecs[i]));
             if (kWin64) {
                 g.mov(edx, ecx);
@@ -540,6 +548,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
             }
             s.CallAbs(reinterpret_cast<const void*>(symbols.gqrWrite));
             for (size_t i = 0; i < vecs.size(); ++i) g.movups(Xmm(vecs[i]), xword[rsp + kShadowBytes + 16 * i]);
+            gqrCallEnd = s.Pos();
             if (frame) g.add(rsp, frame);
             for (size_t i = ints.size(); i-- > 0;) g.pop(Reg64(ints[i]));
         }
@@ -579,6 +588,11 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     out.hookCallEnd = hookCallEnd;
     out.leafFallbackCallBegin = leafFallbackCallBegin;
     out.leafFallbackCallEnd = leafFallbackCallEnd;
+    out.storeCallBegin = storeCallBegin;
+    out.storeCallEnd = storeCallEnd;
+    out.gqrCallBegin = gqrCallBegin;
+    out.gqrCallEnd = gqrCallEnd;
+    out.helperFrameBytes = helperFrameBytes;
     out.trampCallBegin = trampCallBegin;
     out.trampEnd = trampEnd;
     out.constData = constData;
@@ -679,7 +693,8 @@ bool X64Backend::Compile(const ir::Function& f, const ir::Allocation& alloc, con
 }
 
 uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs, const void* fn, void* user,
-                                      uint32_t pipeEmptyDelta) noexcept {
+                                      uint32_t pipeEmptyDelta, uint32_t* leafCursor, uint32_t leafLimit,
+                                      uint32_t* outSize) noexcept {
     if (!fn || stubs.leafHookFallback == 0) return 0;
     CodeWriter g(256);
     g.setDefaultJmpNEAR(true);
@@ -726,8 +741,20 @@ uint32_t X64Backend::EmitLeafHookStub(ExecMemory& exec, const StubOffsets& stubs
 
     if (!g.ok()) return 0;
     const uint32_t size = g.getSize();
-    const uint32_t off = exec.AllocCode(size, 16);
-    if (off == ExecMemory::kNoSpace) return 0;
+    uint32_t off = ExecMemory::kNoSpace;
+    if (leafCursor && leafLimit > *leafCursor) {
+        const uint32_t aligned = (*leafCursor + 15u) & ~15u;
+        if (aligned <= leafLimit && size <= leafLimit - aligned) {
+            off = aligned;
+            *leafCursor = aligned + size;
+        } else {
+            return 0;  // reserved leaf-hook unwind arena full: fall back to hookStub
+        }
+    } else {
+        off = exec.AllocCode(size, 16);
+        if (off == ExecMemory::kNoSpace) return 0;
+    }
+    if (outSize) *outSize = size;
 
     auto patchRel32 = [&](uint32_t dispPos, uint32_t targetOff) -> bool {
         const int64_t rel = static_cast<int64_t>(targetOff) - static_cast<int64_t>(uint64_t{off} + dispPos + 4);

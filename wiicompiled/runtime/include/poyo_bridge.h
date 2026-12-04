@@ -83,6 +83,9 @@ bool NativeCodeIntact(uint32_t address);
 bool NativeBodyEnabled(uint32_t address);
 // True when Poyo's async AXFX join hooks are enabled (single source of truth for axfx_native.cpp).
 bool AxfxAsyncEnabled();
+// True while executing inside a non-reentrant Poyo callback (leaf hook, MmioStore, or DmaWrite) where Entry::inCode
+// is still 1 and calling back into Engine::Call would risk a ReclaimWorldLocked deadlock.
+bool InNonReentrantCall() noexcept;
 
 // ---- Crash & hang diagnostics (Format* / WriteCrashSummaryAsyncSafe are lock-free, allocation-free, and signal-safe).
 // Formats a host instruction pointer inside Poyo's code arena (e.g. "poyo 0x8019A874+0x14C" or "poyo_stub_store4+0x12").
