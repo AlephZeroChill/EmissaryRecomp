@@ -574,6 +574,77 @@ char *SDL_SYS_GetCurrentDirectory(void)
 [==[            if (computePipeline->header.numUniformBuffers > i) {]==]
 [==[            if (computePipeline->header.numUniformBuffers > i &&
                 commandBuffer->computeUniformBuffers[i] != NULL) { /* WiiCompiled */]==])
+  # Direct3D 12, a removed device, descriptor heaps (Brawl Online bug report #467: a GTX 1650 on Direct3D 12 crashed
+  # with exit code 1 at an NVIDIA driver reset, read 0x0 in BindGraphicsResources from aurora's clear draw on the
+  # frame worker). A command buffer takes its shader-visible descriptor heaps from a pool, and makes a new one when the
+  # pool is empty (more command buffers in flight than before, as after a 158 ms present stall); CreateDescriptorHeap
+  # fails on a removed device, so SetGPUDescriptorHeaps read ->handle through NULL. Now a missing heap leaves the
+  # command buffer with none: writing descriptors does nothing, and a draw or dispatch without heaps is not recorded.
+  # The failed creation set the "[DXGI_ERROR_DEVICE_REMOVED]" error, and the submit that follows fails, which is how
+  # aurora learns the device is gone and rebuilds it.
+  _aurora_sdl3_replace("${_d3d12}" "D3D12 removed device (no descriptor heaps)"
+[==[    commandBuffer->gpuDescriptorHeaps[0] = viewHeap;
+    commandBuffer->gpuDescriptorHeaps[1] = samplerHeap;
+
+    heaps[0] = viewHeap->handle;]==]
+[==[    if (viewHeap == NULL || samplerHeap == NULL) { /* WiiCompiled: a removed device, AuroraSDL3Patches.cmake */
+        commandBuffer->gpuDescriptorHeaps[0] = NULL;
+        commandBuffer->gpuDescriptorHeaps[1] = NULL;
+        return;
+    }
+
+    commandBuffer->gpuDescriptorHeaps[0] = viewHeap;
+    commandBuffer->gpuDescriptorHeaps[1] = samplerHeap;
+
+    heaps[0] = viewHeap->handle;]==])
+  _aurora_sdl3_replace("${_d3d12}" "D3D12 removed device (descriptor write without a heap)"
+[==[    if (commandBuffer->gpuDescriptorHeaps[heapType]->currentDescriptorIndex >= commandBuffer->gpuDescriptorHeaps[heapType]->maxDescriptors) {
+        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+    }
+
+    heap = commandBuffer->gpuDescriptorHeaps[heapType];
+]==]
+[==[    if (commandBuffer->gpuDescriptorHeaps[heapType] == NULL || /* WiiCompiled */
+        commandBuffer->gpuDescriptorHeaps[heapType]->currentDescriptorIndex >= commandBuffer->gpuDescriptorHeaps[heapType]->maxDescriptors) {
+        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+    }
+
+    heap = commandBuffer->gpuDescriptorHeaps[heapType];
+    if (heap == NULL) { /* WiiCompiled: a removed device, AuroraSDL3Patches.cmake */
+        gpuBaseDescriptor->ptr = 0;
+        return;
+    }
+]==])
+  _aurora_sdl3_replace("${_d3d12}" "D3D12 removed device (bind waits for descriptor heaps)"
+[==[    /* Acquire GPU descriptor heaps if we haven't yet */
+    if (commandBuffer->gpuDescriptorHeaps[0] == NULL) {
+        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+    }
+]==]
+[==[    /* Acquire GPU descriptor heaps if we haven't yet */
+    if (commandBuffer->gpuDescriptorHeaps[0] == NULL) {
+        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+        if (commandBuffer->gpuDescriptorHeaps[0] == NULL) { /* WiiCompiled: keeps the bind flags for a later try */
+            return;
+        }
+    }
+]==])
+  _aurora_sdl3_replace("${_d3d12}" "D3D12 removed device (no draw without descriptor heaps)"
+[==[    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+]==]
+[==[    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (d3d12CommandBuffer->gpuDescriptorHeaps[0] == NULL) { /* WiiCompiled: a removed device */
+        return;
+    }
+]==])
+  _aurora_sdl3_replace("${_d3d12}" "D3D12 removed device (no dispatch without descriptor heaps)"
+[==[    D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer);
+]==]
+[==[    D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer);
+    if (d3d12CommandBuffer->gpuDescriptorHeaps[0] == NULL) { /* WiiCompiled: a removed device */
+        return;
+    }
+]==])
   _aurora_sdl3_replace("${_d3d12}" "D3D12 removed device (test hook)"
 [==[static bool D3D12_Submit(
     SDL_GPUCommandBuffer *commandBuffer)

@@ -96,9 +96,10 @@ static gpu::Texture make_gpu_texture(const GpuTexture& entry) noexcept {
 }
 
 // Our IDs (1 + index) in this frame's draw lists, as the textures' handles; an image whose texture failed draws
-// nothing rather than reading a handle that isn't one.
+// nothing rather than reading a handle that isn't one. So does an image with no texture at all (ID 0), which the
+// backend would bind as a NULL texture.
 static void resolve_texture_ids(ImDrawData* data) noexcept {
-  if (data == nullptr || g_gpuTextures.empty()) {
+  if (data == nullptr) {
     return;
   }
   for (ImDrawList* list : data->CmdLists) {
@@ -107,7 +108,11 @@ static void resolve_texture_ids(ImDrawData* data) noexcept {
         continue;
       }
       const auto id = static_cast<uintptr_t>(cmd.TexRef._TexID);
-      if (id == 0 || id > g_gpuTextures.size()) {
+      if (id == 0) {
+        cmd.ElemCount = 0;
+        continue;
+      }
+      if (id > g_gpuTextures.size()) {
         continue;
       }
       const auto& texture = g_gpuTextures[id - 1]->texture;
@@ -365,10 +370,10 @@ ImTextureID add_texture(uint32_t width, uint32_t height, const uint8_t* data) no
   entry->width = width;
   entry->height = height;
   entry->rgba.assign(data, data + size_t{width} * height * 4);
+  // Kept even when the texture failed (a lost device): the caller keeps this ID for good, and restore_device_objects
+  // makes the texture on the new device. Returning 0 left the menus with an image ImGui drew as a NULL texture once
+  // the device was back (found testing Brawl Online bug report #467).
   entry->texture = make_gpu_texture(*entry);
-  if (!entry->texture) {
-    return ImTextureID{};
-  }
   g_gpuTextures.push_back(std::move(entry));
   return static_cast<ImTextureID>(g_gpuTextures.size());
 }
