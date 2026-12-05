@@ -726,7 +726,7 @@ std::vector<std::string> WrapWords(ImFont* font, float px, const std::string& te
 }
 
 // The focused row's explanation under the list, in two lines at most (smaller when it is long: a cheat's notes).
-void HintDraw(const MK::Canvas& c, const std::string& text, uint32_t color) {
+void HintDraw(const MK::Canvas& c, const std::string& text, uint32_t color, float hintY = kHintY) {
     if (text.empty()) return;
     const float x0 = kRowX0 + 6, width = kRowX1 - kRowX0 - 12;
     if (MK::HaveVectorFonts()) {
@@ -738,12 +738,12 @@ void HintDraw(const MK::Canvas& c, const std::string& text, uint32_t color) {
             if (lines.size() <= 2) break;
         }
         for (size_t i = 0; i < std::min<size_t>(lines.size(), 2); ++i)
-            MK::VText(c, font, lines[i], x0, kHintY - (size + 4.0f) * i, size, color, color, 0);
+            MK::VText(c, font, lines[i], x0, hintY - (size + 4.0f) * i, size, color, color, 0);
         return;
     }
     const auto lines = GameLayout::WrapText(*MK::MenuFont(), GameLayout::Utf16(text), 15, width);
     for (size_t i = 0; i < std::min<size_t>(lines.size(), 2); ++i)
-        GameLayout::DrawText(c.list, c.view, *MK::MenuFont(), lines[i], x0, kHintY - 17.0f * i, 15, color, color, 1.0f, 0, 1);
+        GameLayout::DrawText(c.list, c.view, *MK::MenuFont(), lines[i], x0, hintY - 17.0f * i, 15, color, color, 1.0f, 0, 1);
 }
 
 // A controller button or a key, as the footer and the header show them: `kind` 0 a round face button (A, B), 1 a
@@ -812,7 +812,136 @@ int StepRowsTab(int tab, int step) {
     return tab;
 }
 
+// ---- the first start's settings box ----
+// Brawl Online's build asks for the main video settings once, on the title card at its first start (Sarah's board,
+// 2026-12-04: "the first time someone opens emissary, we should prompt with some basic settings ... it only appears
+// once, for every player after this update rolls out, and then never again"). The rows are the Graphics tab's own, so
+// each change applies and is saved as it is made there; closing the box in any way (OK, Escape, B, START) writes
+// [video] first_time_settings_shown, and the game goes on past the title card. Never for a replay's or a spectated
+// game's program, the harness or scripted runs. BRAWL_FIRST_TIME_SETTINGS=1 shows it anyway (screenshots), =0 never.
+// Decided once in InitializeRuntimeSettings; read from the game thread too (NotifyStrapInputAccepted).
+struct FirstTimeSettingsState {
+    std::atomic<bool> open{false};
+    std::atomic<bool> strapDeferred{false};  // the title card would have lifted while the box was up
+    int focus = 0;                           // its rows, then OK (kFirstTimeOk)
+} g_firstTime;
+constexpr const char* kFirstTimeLabels[] = {"Display", "Resolution", "Frame rate"};
+constexpr int kFirstTimeOk = 3;
+
+bool FirstTimeSettingsWanted() {
+#if MKW_BRAWL_ONLINE_CORE
+    if (const char* force = std::getenv("BRAWL_FIRST_TIME_SETTINGS")) return force[0] == '1';
+    if (RuntimeConfigFile::FirstTimeSettingsShown()) return false;
+    for (const char* name : {"BRAWL_ONLINE_REPLAY_COMM", "BRAWL_ONLINE_HARNESS_PORT", "BRAWL_PAD_SCRIPT", "NSMBW_INPUT_SCRIPT",
+                             "BRAWL_OPTIONS_TAB", "BRAWL_VIDEO_SWEEP", "BRAWL_TITLE_HOLD"})
+        if (std::getenv(name) != nullptr) return false;
+    std::error_code ec;
+    return !std::filesystem::exists("input_script.txt", ec);
+#else
+    return false;
+#endif
+}
+
+bool FirstTimeSettingsOpen() { return g_firstTime.open.load(std::memory_order_acquire); }
+
+std::vector<MenuRow> FirstTimeRows() {
+    std::vector<MenuRow> all, rows;
+    GraphicsRows(all);
+    for (const char* label : kFirstTimeLabels)
+        for (MenuRow& row : all)
+            if (row.label == label) rows.push_back(std::move(row));
+    return rows;
+}
+
+void CloseFirstTimeSettings() {
+    std::string chosen;
+    for (const MenuRow& row : FirstTimeRows()) chosen += " " + row.label + "=" + row.value;
+    RuntimeConfigFile::SetFirstTimeSettingsShown();
+    RT_LOGF(RT_TAG_CONFIG, "first-time settings closed:%s\n", chosen.c_str());
+    g_firstTime.open.store(false, std::memory_order_release);
+    if (g_firstTime.strapDeferred.exchange(false)) NotifyStrapInputAccepted();
+}
+
+void DrawFirstTimeSettings() {
+    if (!FirstTimeSettingsOpen()) return;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->Pos);
+    ImGui::SetNextWindowSize(vp->Size);
+    ImGui::SetNextWindowBgAlpha(0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    bool close = false;
+    if (ImGui::Begin("##first-time-settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav |
+                                                           ImGuiWindowFlags_NoScrollWithMouse)) {
+        // The options menu's layout units and rows, its row column centred in the window.
+        constexpr float kMid = (kRowX0 + kRowX1) * 0.5f;
+        constexpr float kBoxX0 = kRowX0 - 34, kBoxX1 = kRowX1 + 34, kBoxTop = 152, kBoxBottom = -150;
+        constexpr float kFirstRowY = 72, kHintTop = -46, kLaterY = -88, kOkY = -122;
+        MK::Canvas c{ImGui::GetWindowDrawList(), GameLayout::GameView(), static_cast<float>(ImGui::GetTime())};
+        c.view.scale = std::min(vp->Size.y / 480.0f, vp->Size.x / 1000.0f);
+        c.view.centerX = std::round(vp->Pos.x + vp->Size.x * 0.5f - kMid * c.view.scale);
+        c.view.centerY = std::round(vp->Pos.y + vp->Size.y * 0.5f);
+        ImGui::SetWindowFocus();
+        // The title card stays behind it, a little darker.
+        c.list->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), IM_COL32(6, 4, 14, 110));
+        MK::Plate(c, kBoxX0, kBoxBottom, kBoxX1, kBoxTop, 0x14182AFFu, 10.0f, 0.97f);
+        MK::Text(c, *MK::TitleFont(), "First time settings", kMid, 124, 34, 0xFFF3B0FFu, MK::kOrange, 1, kBoxX1 - kBoxX0 - 60, true);
+        c.list->AddRectFilledMultiColor(c.P(kBoxX0 + 30, 102.5f), c.P(kMid, 99), MK::Col(MK::kOrange, 0.0f), MK::Col(MK::kOrange),
+                                        MK::Col(MK::kOrange), MK::Col(MK::kOrange, 0.0f));
+        c.list->AddRectFilledMultiColor(c.P(kMid, 102.5f), c.P(kBoxX1 - 30, 99), MK::Col(MK::kOrange), MK::Col(MK::kOrange, 0.0f),
+                                        MK::Col(MK::kOrange, 0.0f), MK::Col(MK::kOrange));
+
+        MK::Nav nav = MK::ReadNav();
+        nav.confirm = nav.confirm && !nav.start;
+        std::vector<MenuRow> rows = FirstTimeRows();
+        const int count = static_cast<int>(rows.size());
+        const ImGuiIO& io = ImGui::GetIO();
+        const float mouseX = (io.MousePos.x - c.view.centerX) / c.view.scale;
+        const bool mouseMoved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
+        g_firstTime.focus = std::clamp(g_firstTime.focus, 0, kFirstTimeOk);
+        for (int i = 0; i < count; ++i) {
+            const float y = kFirstRowY - i * kRowStep;
+            const ImVec2 lo = c.P(kRowX0 - 7, y + kRowHalf), hi = c.P(kRowX1 + 7, y - kRowHalf);
+            const bool hovered = ImGui::IsMouseHoveringRect(lo, hi);
+            if (hovered && mouseMoved) g_firstTime.focus = i;
+            MenuRow& row = rows[static_cast<size_t>(i)];
+            MenuRowDraw(c, row, y, g_firstTime.focus == i, hovered);
+            if (!hovered || !ImGui::IsMouseClicked(ImGuiMouseButton_Left) || !row.enabled || !row.change) continue;
+            // As in the menu: a choice's arrows step back and forward through it, the rest of its row forward.
+            g_firstTime.focus = i;
+            row.change(mouseX >= kValX0 && mouseX < kValX0 + 34 ? -1 : mouseX > kValX1 - 34 && mouseX <= kValX1 + 8 ? 1 : 0);
+        }
+        if (g_firstTime.focus < count) HintDraw(c, rows[static_cast<size_t>(g_firstTime.focus)].hint, MK::kDim, kHintTop);
+        MK::Body(c, "Press ESC to edit these settings later.", kMid, kLaterY, 15, MK::kSnow, 1, kBoxX1 - kBoxX0 - 60);
+        int focus = g_firstTime.focus;
+        if (MK::Button(c, kFirstTimeOk, focus, nav.confirm && g_firstTime.focus == kFirstTimeOk, kMid - 80, kOkY - 15, kMid + 80,
+                       kOkY + 15, "OK", MK::kOrange, true, 24.0f))
+            close = true;
+        g_firstTime.focus = focus;
+
+        if (nav.back || nav.start) {
+            close = true;
+        } else if (nav.up) {
+            g_firstTime.focus = (g_firstTime.focus + kFirstTimeOk) % (kFirstTimeOk + 1);
+        } else if (nav.down) {
+            g_firstTime.focus = (g_firstTime.focus + 1) % (kFirstTimeOk + 1);
+        } else if (g_firstTime.focus < count) {
+            MenuRow& row = rows[static_cast<size_t>(g_firstTime.focus)];
+            if (row.enabled && row.change) {
+                if (nav.left) row.change(-1);
+                else if (nav.right) row.change(1);
+                else if (nav.confirm) row.change(0);
+            }
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    if (close) CloseFirstTimeSettings();
+}
+
 void DrawOptionsMenu() {
+    if (FirstTimeSettingsOpen()) return;  // it reads the controllers (DrawFirstTimeSettings)
     if (!g_topBarVisible) {
         g_menu.inRows = false;
         g_menu.quitArmed = false;

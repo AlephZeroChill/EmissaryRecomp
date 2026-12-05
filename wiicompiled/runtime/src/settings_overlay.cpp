@@ -2256,7 +2256,7 @@ bool IsMouseActivity(const SDL_Event& event) {
 // the SDL cursor calls are safe here.
 void UpdateCursorAutoHide() {
     const bool shouldHide =
-        !g_topBarVisible && Clock::now() - g_lastMouseActivity >= kCursorAutoHideDelay;
+        !g_topBarVisible && !FirstTimeSettingsOpen() && Clock::now() - g_lastMouseActivity >= kCursorAutoHideDelay;
     if (shouldHide == g_cursorHidden) {
         return;
     }
@@ -2328,6 +2328,8 @@ void InitializeRuntimeSettings() noexcept {
     g_bootShadersReady.store(false, std::memory_order_relaxed);
     g_bootShaderNotice = false;
     g_bootShaderWaitStart = {};
+    g_firstTime.open.store(FirstTimeSettingsWanted(), std::memory_order_release);
+    if (FirstTimeSettingsOpen()) RT_LOGF(RT_TAG_CONFIG, "first-time settings: shown on the title card\n");
     PADBlockInput(false);
     InputBindings::SetInputBlocked(false);
 }
@@ -2360,7 +2362,7 @@ void HandleEvents(const AuroraEvent* events) noexcept {
             g_displayMode = static_cast<int>(aurora_get_display_mode());
             RuntimeConfigFile::SetDisplayMode(std::string(kDisplayModeConfigNames[static_cast<size_t>(g_displayMode)]));
         }
-        if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_F10)) {
+        if (!g_rebind.active && !FirstTimeSettingsOpen() && IsToggleKey(ev->sdl, SDL_SCANCODE_F10)) {
             SetTopBarVisible(!g_topBarVisible);
             ApplyInputBlockState();
         }
@@ -2530,6 +2532,7 @@ void Draw() noexcept {
 #endif
     ApplyInputBlockState();
     DrawStartupScreen();
+    DrawFirstTimeSettings();  // over the title card, which waits for it
     OnlineMenu::Draw();  // above the title card: the launcher can open it at start
 }
 
@@ -2554,6 +2557,12 @@ const char* StartupScreenReason() noexcept {
 }
 
 void NotifyStrapInputAccepted() noexcept {
+    // The first start's settings box keeps the title card up until it is closed (CloseFirstTimeSettings).
+    if (FirstTimeSettingsOpen()) {
+        g_firstTime.strapDeferred.store(true, std::memory_order_release);
+        if (FirstTimeSettingsOpen()) return;
+        g_firstTime.strapDeferred.store(false, std::memory_order_release);  // closed meanwhile: lift it here
+    }
     bool expected = false;
     if (g_strapInputAccepted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         g_startupDismissFrame.store(g_presentedFrame + kStrapTransitionCoverFrames,

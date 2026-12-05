@@ -43,6 +43,7 @@ struct RuntimeUserConfig {
     std::optional<bool> textureReplacements;
     std::optional<bool> textureDumps;
     std::optional<bool> showFps;
+    std::optional<bool> firstTimeSettingsShown;  // [video] first_time_settings_shown: the first start's settings box was closed
     std::optional<bool> spinningCoins;  // NSMBW: [video] spinning_coins, animated tiles
     std::optional<bool> frameGraph;     // NSMBW: [video] frame_graph, frame times under the FPS counter
     std::optional<bool> vsync;          // NSMBW: [video] vsync, presents wait for the display (Windows)
@@ -481,6 +482,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.skipUnreadyPipelines = FindConfigValue<bool>(document, "video", "skip_unready_pipelines");
     config.disableCopyFilter = FindConfigValue<bool>(document, "video", "disable_copy_filter");
     config.showFps = FindConfigValue<bool>(document, "video", "show_fps");
+    config.firstTimeSettingsShown = FindConfigValue<bool>(document, "video", "first_time_settings_shown");
     config.spinningCoins = FindConfigValue<bool>(document, "video", "spinning_coins");
     config.frameGraph = FindConfigValue<bool>(document, "video", "frame_graph");
     config.vsync = FindConfigValue<bool>(document, "video", "vsync");
@@ -850,6 +852,14 @@ inline bool SetVibrance(int32_t value) {
 inline bool HasQualitySettings() {
     const auto& config = Get();
     return config.resolutionMultiplier.has_value() || config.msaa.has_value() || config.anisotropy.has_value();
+}
+
+// Brawl Online's first start asks for the main video settings once (settings_menu.inc FirstTimeSettings); closing
+// that box writes this, so it never comes again.
+inline bool FirstTimeSettingsShown() { return Get().firstTimeSettingsShown.value_or(false); }
+inline bool SetFirstTimeSettingsShown() {
+    Mutable().firstTimeSettingsShown = true;
+    return WriteSetting("video", "first_time_settings_shown", "true");
 }
 
 inline bool SetShowFps(bool value) {
