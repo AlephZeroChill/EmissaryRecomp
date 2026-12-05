@@ -122,6 +122,7 @@ void Runtime::AbandonState(const State& state) noexcept {
     if ((lastActive || !backend_) && cleanupPending_.load(std::memory_order_seq_cst)) {
         auto lock = LockForeground();
         if (active_.load(std::memory_order_seq_cst) == 0) {
+            PruneHookSnapsLocked();
             if (reclaimPending_) ReclaimLocked();
             else if (!retired_.empty()) FreeRetiredLocked();
         }
@@ -189,16 +190,8 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
         e.root->nested.store(e.prevNested, std::memory_order_release);
         // Asymmetric barrier paired with ReclaimWorldLocked: ensures no concurrent world-stop walk is still reading
         // `e` before its stack frame unwinds.
-        if (HasAsymBarrier()) {
-            std::atomic_signal_fence(std::memory_order_seq_cst);
-            if (reclaiming_.load(std::memory_order_relaxed)) [[unlikely]] {
-                std::lock_guard<SpinLock> lock(activeMu_);
-            }
-        } else {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (reclaiming_.load(std::memory_order_seq_cst)) [[unlikely]] {
-                std::lock_guard<SpinLock> lock(activeMu_);
-            }
+        if (ObserveReclaimingFast()) [[unlikely]] {
+            std::lock_guard<SpinLock> lock(activeMu_);
         }
     } else {
         std::lock_guard<SpinLock> lock(activeMu_);
@@ -211,15 +204,7 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
         auto lock = LockForeground();
         if (active_.load(std::memory_order_seq_cst) == 0) {
             // No activation left anywhere: safe to prune retired hook snapshots and reclaim arenas.
-            if (hookSnaps_.size() > 1) {
-                const HookSnapshot* cur = hookSnap_.load(std::memory_order_relaxed);
-                std::unique_ptr<HookSnapshot> keep;
-                for (auto& snap : hookSnaps_)
-                    if (snap.get() == cur) keep = std::move(snap);
-                hookSnaps_.clear();
-                if (keep) hookSnaps_.push_back(std::move(keep));
-                UpdateCleanupPendingLocked();
-            }
+            PruneHookSnapsLocked();
             if (reclaimPending_) ReclaimLocked();
             else if (!retired_.empty()) FreeRetiredLocked();
         } else if (!retired_.empty()) {
@@ -605,23 +590,7 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
         e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
         auto lock = LockForeground();
         LeaveCodeLocked(lock, e);
-        uint32_t offset = 0;
-        switch (result) {
-            case HookResult::Return: break;
-            case HookResult::ContinueAt: {
-                const uint32_t to = s.pc & ~3u;
-                offset = LookupLocked(lock, e, s, to);
-                if (e.pending == Pending::None) s.pc = to;
-                break;
-            }
-            case HookResult::RunOriginal: offset = OriginalLocked(lock, e, s, pc); break;
-            case HookResult::Exit:
-                e.pending = Pending::HookExit;
-                offset = stubs_.exitStub;
-                break;
-        }
-        EnterCodeLocked(e);
-        return offset;
+        return FinishHookLocked(lock, e, s, pc, result, /*syncGqr=*/false);
     }
     e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
     e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
@@ -666,12 +635,25 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
     }
     auto lock = LockForeground();
     WaitWorldLocked(lock);
+    return FinishHookLocked(lock, e, s, pc, result, /*syncGqr=*/true);
+}
+
+uint32_t Runtime::LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint32_t hookResult) noexcept {
+    e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
+    e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
+    auto lock = LockForeground();
+    LeaveCodeLocked(lock, e);
+    return FinishHookLocked(lock, e, s, pc & ~3u, static_cast<HookResult>(hookResult), /*syncGqr=*/false);
+}
+
+uint32_t Runtime::FinishHookLocked(std::unique_lock<std::mutex>& lock, Entry& e, State& s, uint32_t pc,
+                                   HookResult result, bool syncGqr) noexcept {
     uint32_t offset = 0;  // a guest return
     switch (result) {
         case HookResult::Return:
             // Sync under the same lock hold as EnterCodeLocked: the hook (or another fiber while suspended) may have
             // changed State's GQRs or gqr_ (gqr.cpp).
-            GqrSyncLocked(s);
+            if (syncGqr) GqrSyncLocked(s);
             break;
         case HookResult::ContinueAt: {
             const uint32_t to = s.pc & ~3u;
@@ -680,32 +662,6 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
             break;
         }
         case HookResult::RunOriginal: offset = OriginalLocked(lock, e, s, pc); break;
-        case HookResult::Exit:
-        default:
-            e.pending = Pending::HookExit;
-            offset = stubs_.exitStub;
-            break;
-    }
-    EnterCodeLocked(e);
-    return offset;
-}
-
-uint32_t Runtime::LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint32_t hookResult) noexcept {
-    e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
-    e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
-    auto lock = LockForeground();
-    LeaveCodeLocked(lock, e);
-    WaitWorldLocked(lock);
-    uint32_t offset = 0;
-    switch (static_cast<HookResult>(hookResult)) {
-        case HookResult::Return: break;
-        case HookResult::ContinueAt: {
-            const uint32_t to = s.pc & ~3u;
-            offset = LookupLocked(lock, e, s, to);
-            if (e.pending == Pending::None) s.pc = to;
-            break;
-        }
-        case HookResult::RunOriginal: offset = OriginalLocked(lock, e, s, pc & ~3u); break;
         case HookResult::Exit:
         default:
             e.pending = Pending::HookExit;
@@ -755,29 +711,37 @@ uint32_t Runtime::RunningCountLocked() const noexcept {
     return count;
 }
 
+bool Runtime::ObserveReclaimingFast() const noexcept {
+    if (HasAsymBarrier()) {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        return reclaiming_.load(std::memory_order_relaxed);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return reclaiming_.load(std::memory_order_seq_cst);
+}
+
+void Runtime::PruneHookSnapsLocked() noexcept {
+    if (hookSnaps_.size() <= 1) return;
+    const HookSnapshot* cur = hookSnap_.load(std::memory_order_relaxed);
+    std::unique_ptr<HookSnapshot> keep;
+    for (auto& snap : hookSnaps_)
+        if (snap.get() == cur) keep = std::move(snap);
+    hookSnaps_.clear();
+    if (keep) hookSnaps_.push_back(std::move(keep));
+    UpdateCleanupPendingLocked();
+}
+
 void Runtime::LeaveCodeFast(Entry& e) noexcept {
     if (e.inCode.load(std::memory_order_relaxed) == 0) return;
     e.inCode.store(0, std::memory_order_release);
-    if (HasAsymBarrier()) {
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        if (!reclaiming_.load(std::memory_order_relaxed)) [[likely]] return;
-    } else {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (!reclaiming_.load(std::memory_order_seq_cst)) [[likely]] return;
-    }
+    if (!ObserveReclaimingFast()) [[likely]] return;
     auto lock = LockForeground();
     if (RunningCountLocked() == 0) worldCv_.notify_all();
 }
 
 bool Runtime::TryEnterCodeFast(Entry& e, const State& s) noexcept {
     e.inCode.store(1, std::memory_order_release);
-    if (HasAsymBarrier()) {
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        if (!reclaiming_.load(std::memory_order_relaxed) && GqrFastMatches(s)) [[likely]] return true;
-    } else {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (!reclaiming_.load(std::memory_order_seq_cst) && GqrFastMatches(s)) [[likely]] return true;
-    }
+    if (!ObserveReclaimingFast() && GqrFastMatches(s)) [[likely]] return true;
     LeaveCodeFast(e);
     return false;
 }
@@ -826,14 +790,7 @@ void Runtime::ReclaimWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
             }
         }
     }
-    if (hookSnaps_.size() > 1) {
-        const HookSnapshot* cur = hookSnap_.load(std::memory_order_relaxed);
-        std::unique_ptr<HookSnapshot> keep;
-        for (auto& snap : hookSnaps_)
-            if (snap.get() == cur) keep = std::move(snap);
-        hookSnaps_.clear();
-        if (keep) hookSnaps_.push_back(std::move(keep));
-    }
+    PruneHookSnapsLocked();
     ReclaimLocked();
     reclaiming_.store(false, std::memory_order_seq_cst);
     worldCv_.notify_all();

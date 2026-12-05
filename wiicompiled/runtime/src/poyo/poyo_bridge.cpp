@@ -184,22 +184,34 @@ void ToContext(const State& s, CpuContext& c) {
 
 // What the context changed goes to the State; what it could not hold (ps1, the exact CR value of an unchanged field)
 // stays. `Fresh`: a State with nothing of its own yet (ps1 = ps0, as a single-precision load leaves it).
-template <bool Fresh>
-void FromContextT(const CpuContext& c, State& s) {
+// `SavedCrv`: fast variant used by ~HookScope that skips the 8-field CR decode whenever `c.crv` was untouched since
+// ToContext (which set entryCrv[i] = PpcCrvFromNibble(CrvNibble(s.cr[i]))).
+template <bool Fresh, bool SavedCrv>
+void FromContextImpl(const CpuContext& c, State& s, const uint64_t* entryCrv = nullptr) {
     std::memcpy(s.gpr, c.gpr, sizeof s.gpr);
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t nibble = PpcCrvNibble(c.crv[i]);
-        if constexpr (Fresh) {
-            s.cr[i] = poyo::isa::CrvFromNibble(nibble);
-        } else {
-            if (nibble != poyo::isa::CrvNibble(s.cr[i])) s.cr[i] = poyo::isa::CrvFromNibble(nibble);
+    if constexpr (SavedCrv) {
+        if (std::memcmp(c.crv, entryCrv, 8 * sizeof(uint64_t)) != 0) [[unlikely]] {
+            for (int i = 0; i < 8; ++i) {
+                if (c.crv[i] == entryCrv[i]) continue;
+                const uint32_t nibble = PpcCrvNibble(c.crv[i]);
+                if (nibble != poyo::isa::CrvNibble(s.cr[i])) s.cr[i] = poyo::isa::CrvFromNibble(nibble);
+            }
+        }
+    } else {
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t nibble = PpcCrvNibble(c.crv[i]);
+            if constexpr (Fresh) {
+                s.cr[i] = poyo::isa::CrvFromNibble(nibble);
+            } else {
+                if (nibble != poyo::isa::CrvNibble(s.cr[i])) s.cr[i] = poyo::isa::CrvFromNibble(nibble);
+            }
         }
     }
     s.lr = c.lr;
     s.ctr = c.ctr;
     if constexpr (Fresh) {
         poyo::SetXer(s, c.xer);
-    } else if (c.xer != poyo::GetXer(s)) {
+    } else if (c.xer != poyo::GetXer(s)) [[unlikely]] {
         poyo::SetXer(s, c.xer);
     }
     s.fpscr = c.fpscr;
@@ -218,34 +230,14 @@ void FromContextT(const CpuContext& c, State& s) {
     s.srr1 = c.srr1;
     s.msr = c.msr;
 }
-// Fast variant used by ~HookScope: skips the expensive 8-field CR decode whenever `c.crv[i]` was not modified
-// since ToContext (which set entryCrv[i] = PpcCrvFromNibble(CrvNibble(s.cr[i]))).
-void FromContextWithSavedCrv(const CpuContext& c, State& s, const uint64_t (&entryCrv)[8]) {
-    std::memcpy(s.gpr, c.gpr, sizeof s.gpr);
-    if (std::memcmp(c.crv, entryCrv, sizeof entryCrv) != 0) [[unlikely]] {
-        for (int i = 0; i < 8; ++i) {
-            if (c.crv[i] == entryCrv[i]) continue;
-            const uint32_t nibble = PpcCrvNibble(c.crv[i]);
-            if (nibble != poyo::isa::CrvNibble(s.cr[i])) s.cr[i] = poyo::isa::CrvFromNibble(nibble);
-        }
-    }
-    s.lr = c.lr;
-    s.ctr = c.ctr;
-    if (c.xer != poyo::GetXer(s)) [[unlikely]] poyo::SetXer(s, c.xer);
-    s.fpscr = c.fpscr;
-    for (int i = 0; i < 32; ++i) s.fpr[i].ps0 = c.fpr[i].raw;
-    std::memcpy(s.gqr, c.gqr, sizeof s.gqr);
-    s.spr[poyo::spr::kHid0] = c.hid0;
-    s.spr[poyo::spr::kHid1] = c.hid1;
-    s.spr[poyo::spr::kHid2] = c.hid2;
-    s.srr0 = c.srr0;
-    s.srr1 = c.srr1;
-    s.msr = c.msr;
+
+inline void FromContextWithSavedCrv(const CpuContext& c, State& s, const uint64_t (&entryCrv)[8]) {
+    FromContextImpl<false, true>(c, s, entryCrv);
 }
 
 inline void FromContext(const CpuContext& c, State& s, bool fresh) {
-    if (fresh) FromContextT<true>(c, s);
-    else FromContextT<false>(c, s);
+    if (fresh) FromContextImpl<true, false>(c, s);
+    else FromContextImpl<false, false>(c, s);
 }
 
 const char* ExitName(poyo::ExitKind kind) {

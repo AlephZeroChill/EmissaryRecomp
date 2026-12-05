@@ -262,8 +262,12 @@ private:
     // e reached a C++ boundary from its compiled code: it no longer counts as running; waits out a reclaim.
     void LeaveCodeLocked(std::unique_lock<std::mutex>& lock, Entry& e) noexcept;
     // Lock-free hot-path leave / enter paired with AsymBarrierSlow() on ReclaimWorldLocked / GQR changes.
+    bool ObserveReclaimingFast() const noexcept;
     void LeaveCodeFast(Entry& e) noexcept;
     bool TryEnterCodeFast(Entry& e, const State& s) noexcept;
+    uint32_t FinishHookLocked(std::unique_lock<std::mutex>& lock, Entry& e, State& s, uint32_t pc,
+                              HookResult result, bool syncGqr) noexcept;
+    void PruneHookSnapsLocked() noexcept;
     uint32_t RunningCountLocked() const noexcept;
     static void AsymBarrierSlow() noexcept;
     // e goes (back) into compiled code. Only right after LeaveCodeLocked / WaitWorldLocked in the same critical section.
