@@ -301,7 +301,19 @@ jobs:
           $files = @($files | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' })
           if (-not $files) { throw "nothing to sign" }
           $files | ForEach-Object { Write-Host "signing $($_.Name) ($([math]::Round($_.Length / 1MB, 1)) MB)" }
-          Install-Module -Name ArtifactSigning -Force -Scope CurrentUser -Repository PSGallery
+          # A runner sometimes comes without the PowerShell Gallery registered or loses it for a moment
+          # ("Unable to find repository 'PSGallery'", v0.7.12's windows job): register it and try again.
+          for ($try = 1; ; $try++) {
+            try {
+              if (-not (Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue)) { Register-PSRepository -Default }
+              Install-Module -Name ArtifactSigning -Force -Scope CurrentUser -Repository PSGallery -ErrorAction Stop
+              break
+            } catch {
+              if ($try -ge 4) { throw }
+              Write-Host "Install-Module ArtifactSigning failed (try $try): $_"
+              Start-Sleep -Seconds (15 * $try)
+            }
+          }
           Invoke-ArtifactSigning -Endpoint $env:WIN_SIGN_ENDPOINT -CodeSigningAccountName $env:WIN_SIGN_ACCOUNT `
             -CertificateProfileName $env:WIN_SIGN_PROFILE -Files ($files.FullName -join ',') -FileDigest SHA256 `
             -TimestampRfc3161 'http://timestamp.acs.microsoft.com' -TimestampDigest SHA256
