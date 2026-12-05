@@ -642,6 +642,7 @@ void Runtime::KillAllLocked() noexcept {
 bool Runtime::InvalidateLocked(uint32_t address, uint32_t size, uint32_t current, bool onlyIfChanged) noexcept {
     if (size == 0) return false;
     std::vector<uint32_t> victims;
+    std::vector<uint32_t> checked;  // avoid re-hashing the same multi-page region when onlyIfChanged is true
     const uint8_t* policy = memory_->PolicyMap();
     const uint8_t* base = memory_->base();
     guest::ForEachSpan(address, size, [&](uint32_t, uint32_t bytes, uint32_t canonical, bool ram) {
@@ -659,9 +660,15 @@ bool Runtime::InvalidateLocked(uint32_t address, uint32_t size, uint32_t current
                 const Link& lk = links_[l];
                 if (lk.pageLo >= qHi || qLo >= lk.pageHi) continue;
                 const Region& r = *regions_[lk.region];
+                if (onlyIfChanged && std::find(checked.begin(), checked.end(), r.id) != checked.end()) continue;
                 for (const ir::CodeRange& c : r.ranges) {
                     if (c.start < hi && lo < c.end) {
-                        if (!onlyIfChanged || HashCodeRanges(base, r.ranges) != r.codeHash) victims.push_back(r.id);
+                        if (onlyIfChanged) {
+                            checked.push_back(r.id);
+                            if (HashCodeRanges(base, r.ranges) != r.codeHash) victims.push_back(r.id);
+                        } else {
+                            victims.push_back(r.id);
+                        }
                         break;
                     }
                 }
@@ -1067,14 +1074,18 @@ void Runtime::SlowStoreRuntime(void* user, uint32_t address, const uint8_t* byte
 
 void Runtime::InvalidateEntry(void* user, uint32_t address, uint32_t size) noexcept {
     Runtime* rt = static_cast<Entry*>(user)->rt;
-    if (size == 0 || !rt->memory_->AnyPolicy(address, size, layout::kPolicyCode)) return;
+    if (size == 0 || !rt->memory_->AnyPolicy(address, size, layout::kPolicyCode) ||
+        !rt->memory_->TestCode(address, size))
+        return;
     auto lock = rt->LockForeground();
     rt->InvalidateLocked(address, size, kNil, /*onlyIfChanged=*/true);
 }
 
 void Runtime::InvalidateRuntime(void* user, uint32_t address, uint32_t size) noexcept {
     Runtime* rt = static_cast<Runtime*>(user);
-    if (size == 0 || !rt->memory_->AnyPolicy(address, size, layout::kPolicyCode)) return;
+    if (size == 0 || !rt->memory_->AnyPolicy(address, size, layout::kPolicyCode) ||
+        !rt->memory_->TestCode(address, size))
+        return;
     auto lock = rt->LockForeground();
     rt->InvalidateLocked(address, size, kNil, /*onlyIfChanged=*/true);
 }

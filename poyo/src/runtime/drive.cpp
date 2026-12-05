@@ -79,6 +79,11 @@ RunResult Result(ExitKind kind) noexcept {
     return r;
 }
 
+// Tracks the innermost live Entry on the current host thread so nested same-State Enter() calls can verify that
+// s.scratch[kSlotRuntime] points to a live outer activation on this thread without ever dereferencing a stale or
+// copied pointer (including across fiber switches or AbandonState).
+thread_local Entry* t_activeEntry = nullptr;
+
 }  // namespace
 
 RunResult Runtime::Call(State& state, uint32_t pc) noexcept { return Enter(state, pc, true); }
@@ -91,6 +96,16 @@ void Runtime::AbandonState(const State& state) noexcept {
         for (Entry* cur = activations_; cur;) {
             Entry* const next = cur->nextActive;
             if (cur->state == &state) {
+                if (t_activeEntry == cur) t_activeEntry = nullptr;
+                for (Entry* n = cur->nested.load(std::memory_order_acquire); n; n = n->prevNested) {
+                    if (t_activeEntry == n) t_activeEntry = nullptr;
+                    if (n->releaseIr) {
+                        n->releaseIr(n->releaseIrCtx);
+                        n->releaseIr = nullptr;
+                        n->releaseIrCtx = nullptr;
+                    }
+                }
+                cur->nested.store(nullptr, std::memory_order_release);
                 if (cur->releaseIr) {
                     cur->releaseIr(cur->releaseIrCtx);
                     cur->releaseIr = nullptr;
@@ -138,11 +153,21 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
     s.scratch[abi::kSlotStackLimit] = e.stackLimit;
     s.scratch[abi::kSlotFlags] = 0;
     PipeBegin(e);
-    {
+    Entry* const prevThreadEntry = t_activeEntry;
+    Entry* const outer = reinterpret_cast<Entry*>(saved[abi::kSlotRuntime]);
+    const bool isNested = (outer != nullptr && outer == prevThreadEntry && outer->rt == this && outer->state == &s);
+    if (isNested) {
+        Entry* const root = outer->root;
+        e.root = root;
+        e.prevNested = root->nested.load(std::memory_order_relaxed);
+        root->nested.store(&e, std::memory_order_release);
+    } else {
+        e.root = &e;
         std::lock_guard<SpinLock> lock(activeMu_);
         RegisterActivationLocked(e);
         active_.store(active_.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
     }
+    t_activeEntry = &e;
     if (call) s.lr = abi::kSentinelPc;
 
     RunResult result;
@@ -158,8 +183,24 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
     }
     PipeDrain(e);  // the embedder looks after Run / Call returns (engine.h ordering rule)
 
+    t_activeEntry = prevThreadEntry;
     bool lastActive = false;
-    {
+    if (isNested) {
+        e.root->nested.store(e.prevNested, std::memory_order_release);
+        // Asymmetric barrier paired with ReclaimWorldLocked: ensures no concurrent world-stop walk is still reading
+        // `e` before its stack frame unwinds.
+        if (HasAsymBarrier()) {
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            if (reclaiming_.load(std::memory_order_relaxed)) [[unlikely]] {
+                std::lock_guard<SpinLock> lock(activeMu_);
+            }
+        } else {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (reclaiming_.load(std::memory_order_seq_cst)) [[unlikely]] {
+                std::lock_guard<SpinLock> lock(activeMu_);
+            }
+        }
+    } else {
         std::lock_guard<SpinLock> lock(activeMu_);
         UnregisterActivationLocked(e);
         const uint32_t n = active_.load(std::memory_order_relaxed) - 1u;
@@ -706,8 +747,11 @@ void Runtime::AsymBarrierSlow() noexcept {
 uint32_t Runtime::RunningCountLocked() const noexcept {
     std::lock_guard<SpinLock> activeLock(activeMu_);
     uint32_t count = 0;
-    for (const Entry* a = activations_; a; a = a->nextActive)
+    for (const Entry* a = activations_; a; a = a->nextActive) {
         if (a->inCode.load(std::memory_order_acquire) != 0) ++count;
+        for (const Entry* n = a->nested.load(std::memory_order_acquire); n; n = n->prevNested)
+            if (n->inCode.load(std::memory_order_acquire) != 0) ++count;
+    }
     return count;
 }
 
@@ -777,6 +821,9 @@ void Runtime::ReclaimWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
         for (const Entry* a = activations_; a; a = a->nextActive) {
             any = true;
             if (a->hasFrames.load(std::memory_order_acquire) != 0 && exec_) frames += RewriteFramesLocked(*a);
+            for (const Entry* n = a->nested.load(std::memory_order_acquire); n; n = n->prevNested) {
+                if (n->hasFrames.load(std::memory_order_acquire) != 0 && exec_) frames += RewriteFramesLocked(*n);
+            }
         }
     }
     if (hookSnaps_.size() > 1) {

@@ -126,6 +126,9 @@ struct Entry {
     // owning thread at a C++ boundary before clearing inCode, and read by a reclaiming thread only while inCode == 0.
     Entry* prevActive = nullptr;
     Entry* nextActive = nullptr;
+    Entry* root = nullptr;                   // outer Entry registered in activations_ (this for top-level entries)
+    Entry* prevNested = nullptr;             // link in root->nested chain (for nested same-State Enter calls)
+    std::atomic<Entry*> nested{nullptr};     // head of nested same-State Enter chain (published release / walked acquire)
     std::atomic<uint8_t> inCode{0};     // 1 while compiled code of this activation may be running
     std::atomic<uint8_t> hasFrames{0};  // 1 while inside trampoline: guest frames in [topSp, resetSp) (valid while !inCode)
     uintptr_t topSp = 0;                // topmost guest frame at the last C++ boundary (State scratch kSlotFrameSp)

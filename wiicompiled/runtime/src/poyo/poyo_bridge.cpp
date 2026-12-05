@@ -266,6 +266,24 @@ thread_local std::vector<std::pair<uint32_t, uint32_t>> t_deferredInv;
 
 void FlushDeferredInvalidations() noexcept {
     if (t_deferredInv.empty() || !g_engine) return;
+    if (t_deferredInv.size() > 1) {
+        std::sort(t_deferredInv.begin(), t_deferredInv.end());
+        size_t w = 0;
+        for (size_t i = 0; i < t_deferredInv.size(); ++i) {
+            const uint32_t addr = t_deferredInv[i].first;
+            const uint64_t end = uint64_t{addr} + t_deferredInv[i].second;
+            if (w > 0) {
+                const uint32_t prevAddr = t_deferredInv[w - 1].first;
+                const uint64_t prevEnd = uint64_t{prevAddr} + t_deferredInv[w - 1].second;
+                if (addr <= prevEnd) {
+                    if (end > prevEnd) t_deferredInv[w - 1].second = static_cast<uint32_t>(end - prevAddr);
+                    continue;
+                }
+            }
+            t_deferredInv[w++] = t_deferredInv[i];
+        }
+        t_deferredInv.resize(w);
+    }
     for (const auto& [addr, sz] : t_deferredInv) g_engine->InvalidateIfChanged(addr, sz);
     t_deferredInv.clear();
 }
@@ -1679,14 +1697,24 @@ void WriteCode(uint32_t address, const void* data, uint32_t size) {
     if (!g_engine || size == 0) return;
     // Fast path: when no Precompile workers are active and none of the touched 4 KiB pages hold compiled Poyo code,
     // write directly to guest RAM without acquiring Poyo's engine mutex or queuing a deferred invalidation.
+    const bool precompiling = g_engine->IsPrecompiling();
     const bool touchesCode = g_memory->AnyPolicy(address, size, poyo::layout::kPolicyCode);
-    if (!touchesCode && !g_engine->IsPrecompiling()) {
+    if (!touchesCode && !precompiling) {
         g_memory->Write(address, data, size);
-    } else if (t_deferCodeInv) {
-        t_deferredInv.emplace_back(address, size);
-        g_engine->WriteDeferred(address, data, size);
     } else {
-        g_engine->Write(address, data, size);
+        // When precompile workers are idle, skip no-op writes into code pages (e.g. Gecko codes rewriting unchanged
+        // instructions every frame): avoids engine mutex, deferred invalidation, and HashCodeRanges re-hashing.
+        if (!precompiling && size <= 64u) {
+            uint8_t cur[64];
+            g_memory->Read(address, cur, size);
+            if (std::memcmp(cur, data, size) == 0) return;
+        }
+        if (t_deferCodeInv) {
+            t_deferredInv.emplace_back(address, size);
+            g_engine->WriteDeferred(address, data, size);
+        } else {
+            g_engine->Write(address, data, size);
+        }
     }
     if (NotePossibleCodePatch(address, size) && !t_deferCodeInv) RefreshCodeGuardsNow();
     const bool prev = t_inWriteCode;
