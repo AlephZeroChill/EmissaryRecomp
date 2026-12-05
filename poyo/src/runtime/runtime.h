@@ -180,6 +180,7 @@ public:
     void Precompile(const uint32_t* pcs, size_t count, bool highPriority = false) noexcept override;
     size_t DrainExecutedPcs(std::vector<uint32_t>& out) noexcept override;
     void WaitForPrecompile() noexcept override;
+    bool IsPrecompiling() const noexcept override { return precompileActive_.load(std::memory_order_acquire); }
     CompileStats GetCompileStats() const noexcept override;
     bool DescribeHostCode(uintptr_t hostPc, CodeLocation& out) const noexcept override;
     bool DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) const noexcept override;
@@ -233,9 +234,9 @@ private:
     // DriveNative's lookup (no guest frame of e exists): the code offset for pc, or for its RunOriginal region when
     // `original`. When it returns region code, e counts as running compiled code from then on (in the same critical
     // section, so no reclaim can come between): the caller must enter the trampoline at it.
-    uint32_t DriveLookup(Entry& e, State& s, uint32_t pc, bool original) noexcept;
+    uint32_t DriveLookup(Entry& e, State& s, uint32_t pc, bool original, HookEntry* hookOut = nullptr) noexcept;
     // Runs the hook at pc from C++ (no guest frame of e). False when no hook is registered there any more.
-    bool CallHook(Entry& e, State& s, uint32_t pc, HookResult* result) noexcept;
+    bool CallHook(Entry& e, State& s, uint32_t pc, HookResult* result, const HookEntry* prefetched = nullptr) noexcept;
 
     bool StopRequested(const Entry& e) const noexcept {
         return stopEpoch_.load(std::memory_order_acquire) != e.epoch;
@@ -455,10 +456,49 @@ private:
         }
     }
 
+    // Lightweight inline spinlock for the activation list (held for ~4 pointer writes; contended only on world-stop
+    // or multi-threaded Enter/AbandonState). Avoids libc pthread_mutex PLT calls on every HLE -> guest Call.
+    class SpinLock {
+    public:
+        void lock() noexcept {
+            if (flag_.exchange(1u, std::memory_order_acquire) == 0u) [[likely]] return;
+            LockSlow();
+        }
+        void unlock() noexcept { flag_.store(0u, std::memory_order_release); }
+
+    private:
+        void LockSlow() noexcept {
+            for (uint32_t spins = 0;; ++spins) {
+                while (flag_.load(std::memory_order_relaxed) != 0u) {
+                    if (spins < 64u) {
+#if defined(__x86_64__) || defined(_M_X64)
+                        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                        asm volatile("yield" ::: "memory");
+#endif
+                        ++spins;
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+                if (flag_.exchange(1u, std::memory_order_acquire) == 0u) return;
+            }
+        }
+        std::atomic<uint32_t> flag_{0u};
+    };
+
+    void UpdateCleanupPendingLocked() noexcept {
+        cleanupPending_.store(reclaimPending_ || !retired_.empty() || hookSnaps_.size() > 1,
+                              std::memory_order_seq_cst);
+    }
+    void UpdatePrecompileActiveLocked() noexcept {
+        precompileActive_.store(!hotJobs_.empty() || !jobs_.empty() || busy_ != 0, std::memory_order_release);
+    }
+
     mutable std::mutex mutex_;
     mutable std::atomic<uint32_t> fgWaiters_{0};  // foreground threads waiting on mutex_; background workers yield
     mutable std::atomic<uint64_t> bgBackoffUntilNs_{0};  // brief quiet window after foreground/background contention
-    mutable std::mutex activeMu_;  // leaf lock guarding activations_ (lock order: mutex_ -> activeMu_)
+    mutable SpinLock activeMu_;  // leaf lock guarding activations_ (lock order: mutex_ -> activeMu_)
     std::vector<std::unique_ptr<Region>> regions_;
     std::vector<uint32_t> freeIds_;
     std::vector<uint32_t> retired_;  // dead IR regions, freed at a safe point
@@ -489,6 +529,8 @@ private:
     uint32_t freeLink_ = kNil;
     bool arenaFull_ = false;      // native compiles wait for the next reclaim
     bool reclaimPending_ = false; // reset the arenas at the next safe point
+    std::atomic<bool> cleanupPending_{false};    // reclaimPending_ || !retired_.empty() || hookSnaps_.size() > 1
+    std::atomic<bool> precompileActive_{false};  // !hotJobs_.empty() || !jobs_.empty() || busy_ != 0
     EngineCounters counters_;
     GqrTracker gqr_;
     // Atomic mirror of gqr_ (seqlock-guarded by gqrSeq_) for lock-free GQR / SDA checks on HookFromCode return.

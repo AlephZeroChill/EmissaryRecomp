@@ -1677,9 +1677,12 @@ void IcInvalidate(uint32_t address, uint32_t size) {
 
 void WriteCode(uint32_t address, const void* data, uint32_t size) {
     if (!g_engine || size == 0) return;
-    // Always write under Poyo's engine lock (never bypass with unlocked g_memory->Write) so concurrent Precompile
-    // workers cannot snapshot torn/stale bytes on pages that have not yet published kPolicyCode.
-    if (t_deferCodeInv) {
+    // Fast path: when no Precompile workers are active and none of the touched 4 KiB pages hold compiled Poyo code,
+    // write directly to guest RAM without acquiring Poyo's engine mutex or queuing a deferred invalidation.
+    const bool touchesCode = g_memory->AnyPolicy(address, size, poyo::layout::kPolicyCode);
+    if (!touchesCode && !g_engine->IsPrecompiling()) {
+        g_memory->Write(address, data, size);
+    } else if (t_deferCodeInv) {
         t_deferredInv.emplace_back(address, size);
         g_engine->WriteDeferred(address, data, size);
     } else {

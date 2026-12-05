@@ -220,6 +220,7 @@ void Runtime::Precompile(const uint32_t* pcs, size_t count, bool highPriority) n
         for (size_t i = 0; i < count; ++i)
             if (!(pcs[i] & 3u) && guest::IsFetchable(pcs[i])) jobs_.push_back(pcs[i]);
     }
+    UpdatePrecompileActiveLocked();
     StartWorkersLocked();
     poolWake_.notify_all();
 }
@@ -270,6 +271,7 @@ void Runtime::StopWorkers() noexcept {
     std::lock_guard<std::mutex> lock(poolMu_);
     workers_.clear();
     workerState_.clear();
+    UpdatePrecompileActiveLocked();
     poolIdle_.notify_all();
 }
 
@@ -292,7 +294,10 @@ void Runtime::WorkerLoop(Worker* w) noexcept {
         PrecompileOne(*w, pc);
         lock.lock();
         --busy_;
-        if (hotJobs_.empty() && jobs_.empty() && busy_ == 0) poolIdle_.notify_all();
+        if (hotJobs_.empty() && jobs_.empty() && busy_ == 0) {
+            UpdatePrecompileActiveLocked();
+            poolIdle_.notify_all();
+        }
     }
 }
 

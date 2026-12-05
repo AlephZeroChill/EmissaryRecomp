@@ -387,6 +387,7 @@ Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative, bool recordHot
     if (exhausted) {
         arenaFull_ = true;
         reclaimPending_ = true;
+        UpdateCleanupPendingLocked();
         return nullptr;
     }
     if (recordHot && r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
@@ -412,6 +413,7 @@ Region* Runtime::FindOrBuildOriginalLocked(uint32_t pc, bool allowNative) noexce
     if (exhausted) {
         arenaFull_ = true;
         reclaimPending_ = true;
+        UpdateCleanupPendingLocked();
         return nullptr;
     }
     if (r && executedPcs_.size() < 262144u) executedPcs_.push_back(pc);
@@ -628,6 +630,7 @@ void Runtime::KillLocked(uint32_t id, bool park) noexcept {
         freeIds_.push_back(id);
     } else {
         retired_.push_back(id);  // IR frames may still hold it
+        UpdateCleanupPendingLocked();
     }
 }
 
@@ -687,6 +690,7 @@ void Runtime::FreeRetiredLocked() noexcept {
         freeIds_.push_back(id);
     }
     retired_.resize(kept);
+    UpdateCleanupPendingLocked();
 }
 
 void Runtime::ReclaimLocked() noexcept {
@@ -719,6 +723,7 @@ void Runtime::ReclaimLocked() noexcept {
     }
     arenaFull_ = false;
     reclaimPending_ = false;
+    UpdateCleanupPendingLocked();
     ++counters_.reclaims;
     if (backend_) {
         hooks_.ForEach([&](uint32_t canon, uint32_t idx) { (void)PublishHookLocked(canon, hookFns_[idx]); });
@@ -804,6 +809,7 @@ void Runtime::PublishHooksLocked() noexcept {
     const HookSnapshot* raw = snap.get();
     hookSnaps_.push_back(std::move(snap));
     hookSnap_.store(raw, std::memory_order_release);
+    UpdateCleanupPendingLocked();
 }
 
 frontend::RegionOptions Runtime::CompileOptionsLocked() const noexcept {
@@ -970,11 +976,9 @@ void Runtime::RequestStop() noexcept {
 void Runtime::Flush() noexcept {
     auto lock = LockForeground();
     KillAllLocked();
-    if (active_.load(std::memory_order_seq_cst) == 0) {
-        ReclaimLocked();
-    } else {
-        reclaimPending_ = true;  // compiled frames may exist: the memory is reused at the next safe point
-    }
+    reclaimPending_ = true;  // set before checking active_ (Dekker seq_cst pair with Enter's exit check)
+    UpdateCleanupPendingLocked();
+    if (active_.load(std::memory_order_seq_cst) == 0) ReclaimLocked();
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -87,7 +87,7 @@ RunResult Runtime::Run(State& state, uint32_t pc) noexcept { return Enter(state,
 void Runtime::AbandonState(const State& state) noexcept {
     bool lastActive = false;
     {
-        std::lock_guard<std::mutex> lock(activeMu_);
+        std::lock_guard<SpinLock> lock(activeMu_);
         for (Entry* cur = activations_; cur;) {
             Entry* const next = cur->nextActive;
             if (cur->state == &state) {
@@ -97,12 +97,14 @@ void Runtime::AbandonState(const State& state) noexcept {
                     cur->releaseIrCtx = nullptr;
                 }
                 UnregisterActivationLocked(*cur);
-                if (active_.fetch_sub(1, std::memory_order_seq_cst) == 1) lastActive = true;
+                const uint32_t n = active_.load(std::memory_order_relaxed) - 1u;
+                active_.store(n, n == 0u ? std::memory_order_seq_cst : std::memory_order_relaxed);
+                if (n == 0u) lastActive = true;
             }
             cur = next;
         }
     }
-    if (lastActive || !backend_) {
+    if ((lastActive || !backend_) && cleanupPending_.load(std::memory_order_seq_cst)) {
         auto lock = LockForeground();
         if (active_.load(std::memory_order_seq_cst) == 0) {
             if (reclaimPending_) ReclaimLocked();
@@ -137,9 +139,9 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
     s.scratch[abi::kSlotFlags] = 0;
     PipeBegin(e);
     {
-        std::lock_guard<std::mutex> lock(activeMu_);
+        std::lock_guard<SpinLock> lock(activeMu_);
         RegisterActivationLocked(e);
-        active_.fetch_add(1, std::memory_order_seq_cst);
+        active_.store(active_.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
     }
     if (call) s.lr = abi::kSentinelPc;
 
@@ -158,11 +160,13 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
 
     bool lastActive = false;
     {
-        std::lock_guard<std::mutex> lock(activeMu_);
+        std::lock_guard<SpinLock> lock(activeMu_);
         UnregisterActivationLocked(e);
-        lastActive = active_.fetch_sub(1, std::memory_order_seq_cst) == 1;
+        const uint32_t n = active_.load(std::memory_order_relaxed) - 1u;
+        active_.store(n, n == 0u ? std::memory_order_seq_cst : std::memory_order_relaxed);
+        lastActive = (n == 0u);
     }
-    if (lastActive || !backend_) {
+    if ((lastActive || !backend_) && cleanupPending_.load(std::memory_order_seq_cst)) {
         auto lock = LockForeground();
         if (active_.load(std::memory_order_seq_cst) == 0) {
             // No activation left anywhere: safe to prune retired hook snapshots and reclaim arenas.
@@ -173,6 +177,7 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
                     if (snap.get() == cur) keep = std::move(snap);
                 hookSnaps_.clear();
                 if (keep) hookSnaps_.push_back(std::move(keep));
+                UpdateCleanupPendingLocked();
             }
             if (reclaimPending_) ReclaimLocked();
             else if (!retired_.empty()) FreeRetiredLocked();
@@ -199,8 +204,8 @@ POYO_NO_SANITIZE("function") uint32_t Runtime::EnterNative(Entry& e, State& s, u
     return status;
 }
 
-uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) noexcept {
-    // Lock-free fast path for already-compiled, unhooked native regions (avoids mutex_ on HLE -> guest Call bursts).
+uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original, HookEntry* hookOut) noexcept {
+    // Lock-free fast path for already-compiled regions and registered hooks (avoids mutex_ on HLE -> guest Call bursts).
     // Establish inCode == 1 via TryEnterCodeFast BEFORE reading DispatchEntry / hookSnap_ so a concurrent
     // ReclaimWorldLocked cannot recycle the code arena, rewrite frames, or free hookSnaps_ underneath us.
     if (!original && !StopRequested(e) && !reclaiming_.load(std::memory_order_relaxed)) {
@@ -209,13 +214,17 @@ uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) no
         if (guest::IsFetchable(aligned) && TryEnterCodeFast(e, s)) {
             const uint32_t canon = guest::Canonical(aligned);
             const uint32_t offset = ObserveOffset(memory_->DispatchEntry(canon));
+            HookEntry tmp{nullptr, nullptr, false};
+            const HookSnapshot* snap = hookSnap_.load(std::memory_order_acquire);
+            const bool isHooked = snap && snap->Find(canon, &tmp) && tmp.fn != nullptr;
+            if (isHooked) {
+                if (hookOut) *hookOut = tmp;
+                LeaveCodeFast(e);
+                return stubs_.hookStub;
+            }
             if (offset != 0 && offset != stubs_.hookStub && offset != stubs_.sentinelStub) {
-                HookEntry tmp{nullptr, nullptr, false};
-                const HookSnapshot* snap = hookSnap_.load(std::memory_order_acquire);
-                if (!snap || !snap->Find(canon, &tmp)) {
-                    e.hasFrames.store(1, std::memory_order_release);
-                    return offset;
-                }
+                e.hasFrames.store(1, std::memory_order_release);
+                return offset;
             }
             LeaveCodeFast(e);
         }
@@ -232,9 +241,11 @@ uint32_t Runtime::DriveLookup(Entry& e, State& s, uint32_t pc, bool original) no
     return offset;
 }
 
-bool Runtime::CallHook(Entry& e, State& s, uint32_t pc, HookResult* result) noexcept {
+bool Runtime::CallHook(Entry& e, State& s, uint32_t pc, HookResult* result, const HookEntry* prefetched) noexcept {
     HookEntry hook{nullptr, nullptr};
-    {
+    if (prefetched && prefetched->fn) {
+        hook = *prefetched;
+    } else {
         auto lock = LockForeground();
         if (const HookEntry* h = FindHookLocked(guest::Canonical(pc) & ~3u)) hook = *h;
     }
@@ -251,7 +262,8 @@ RunResult Runtime::DriveNative(Entry& e, State& s, uint32_t pc) noexcept {
     bool original = false;  // run the RunOriginal region of the hooked pc `next`
     for (;;) {
         e.pending = Pending::None;
-        const uint32_t offset = DriveLookup(e, s, next, original);
+        HookEntry prefetched{nullptr, nullptr};
+        const uint32_t offset = DriveLookup(e, s, next, original, &prefetched);
         original = false;
         if (e.pending == Pending::None) {
             // The trampoline is only ever entered at region code: a hook or the sentinel reached from C++ is handled
@@ -259,7 +271,7 @@ RunResult Runtime::DriveNative(Entry& e, State& s, uint32_t pc) noexcept {
             if (offset == stubs_.sentinelStub) return Result(ExitKind::Returned);
             if (offset == stubs_.hookStub) {
                 HookResult hr = HookResult::Return;
-                if (!CallHook(e, s, next, &hr)) continue;  // cleared meanwhile: the guest code runs
+                if (!CallHook(e, s, next, &hr, prefetched.fn ? &prefetched : nullptr)) continue;  // cleared meanwhile
                 switch (hr) {
                     case HookResult::Return: next = s.lr; break;
                     case HookResult::ContinueAt: next = s.pc; break;
@@ -593,8 +605,24 @@ uint32_t Runtime::HookFromCode(Entry& e, State& s, uint32_t pc) noexcept {
     s.pc = pc;
     const HookResult result = hook.fn(s, hook.user);
     isa::ApplyFpscr(s.fpscr);
-    // Lock-free return fast path: asymmetric barrier handshake with ReclaimWorldLocked + seqlock GQR verification.
+    // Lock-free return / ContinueAt fast paths: asymmetric barrier handshake with ReclaimWorldLocked + seqlock GQR check.
     if (result == HookResult::Return && TryEnterCodeFast(e, s)) return 0;  // guest return
+    if (result == HookResult::ContinueAt && !StopRequested(e) && !reclaiming_.load(std::memory_order_relaxed)) {
+        const uint32_t to = s.pc & ~3u;
+        if (guest::IsFetchable(to) && TryEnterCodeFast(e, s)) {
+            const uint32_t toCanon = guest::Canonical(to);
+            const uint32_t offset = ObserveOffset(memory_->DispatchEntry(toCanon));
+            if (offset != 0 && offset != stubs_.hookStub && offset != stubs_.sentinelStub) {
+                HookEntry tmp{nullptr, nullptr, false};
+                const HookSnapshot* curSnap = hookSnap_.load(std::memory_order_acquire);
+                if (!curSnap || !curSnap->Find(toCanon, &tmp)) {
+                    s.pc = to;
+                    return offset;
+                }
+            }
+            LeaveCodeFast(e);
+        }
+    }
     auto lock = LockForeground();
     WaitWorldLocked(lock);
     uint32_t offset = 0;  // a guest return
@@ -676,7 +704,7 @@ void Runtime::AsymBarrierSlow() noexcept {
 }
 
 uint32_t Runtime::RunningCountLocked() const noexcept {
-    std::lock_guard<std::mutex> activeLock(activeMu_);
+    std::lock_guard<SpinLock> activeLock(activeMu_);
     uint32_t count = 0;
     for (const Entry* a = activations_; a; a = a->nextActive)
         if (a->inCode.load(std::memory_order_acquire) != 0) ++count;
@@ -745,7 +773,7 @@ void Runtime::ReclaimWorldLocked(std::unique_lock<std::mutex>& lock) noexcept {
     uint64_t frames = 0;
     bool any = false;
     {
-        std::lock_guard<std::mutex> activeLock(activeMu_);
+        std::lock_guard<SpinLock> activeLock(activeMu_);
         for (const Entry* a = activations_; a; a = a->nextActive) {
             any = true;
             if (a->hasFrames.load(std::memory_order_acquire) != 0 && exec_) frames += RewriteFramesLocked(*a);

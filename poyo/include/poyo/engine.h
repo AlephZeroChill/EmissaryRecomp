@@ -197,6 +197,8 @@ public:
     virtual size_t DrainExecutedPcs(std::vector<uint32_t>& out) noexcept = 0;
     // Blocks until every queued Precompile entry is done.
     virtual void WaitForPrecompile() noexcept = 0;
+    // Lock-free check: true while Precompile workers have queued or in-flight work.
+    virtual bool IsPrecompiling() const noexcept = 0;
     virtual CompileStats GetCompileStats() const noexcept = 0;
 
     // ---- Crash-safe diagnostics (lock-free, allocation-free, async-signal-safe).
