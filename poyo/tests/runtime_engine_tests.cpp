@@ -1004,6 +1004,32 @@ TEST(Runtime_SprHandler) {
     });
 }
 
+// Engine::StallNanos: a first run builds its region (time counted), a second runs the built code (nothing added); a
+// build in progress counts up to the time asked about.
+TEST(Runtime_StallNanos) {
+    ForBothModes([](Mode mode) {
+        auto m = Machine::Create(mode);
+        Asm a(kCode);
+        a.LoadImm(r3, 7);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+        const auto now = [] {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        };
+        CHECK_EQ(m->engine->StallNanos(now()), 0u);
+        State s = NewState();
+        CHECK(m->engine->Call(s, kCode).kind == ExitKind::Returned);
+        const uint64_t first = m->engine->StallNanos(now());
+        CHECK(first > 0);
+        State t = NewState();
+        CHECK(m->engine->Call(t, kCode).kind == ExitKind::Returned);
+        CHECK_EQ(m->engine->StallNanos(now()), first);
+    });
+}
+
 // EngineOptions::idleExit: `b .` leaves as ExitKind::Idle at its own pc (resuming there spins until the embedder
 // changes something).
 TEST(Runtime_IdleExit) {

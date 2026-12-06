@@ -186,6 +186,7 @@ public:
     void WaitForPrecompile() noexcept override;
     bool IsPrecompiling() const noexcept override { return precompileActive_.load(std::memory_order_acquire); }
     CompileStats GetCompileStats() const noexcept override;
+    uint64_t StallNanos(int64_t steadyNowNanos) const noexcept override;
     bool DescribeHostCode(uintptr_t hostPc, CodeLocation& out) const noexcept override;
     bool DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) const noexcept override;
     size_t WalkGuestFrames(const State& state, uintptr_t hostSp, GuestFrame* out,
@@ -550,6 +551,10 @@ private:
     std::atomic<bool> cleanupPending_{false};    // reclaimPending_ || !retired_.empty() || hookSnaps_.size() > 1
     std::atomic<bool> precompileActive_{false};  // !hotJobs_.empty() || !jobs_.empty() || busy_ != 0
     EngineCounters counters_;
+    // Guest threads' on-demand builds (StallNanos): when the one in progress started (steady_clock ns, 0: none), and the
+    // finished ones' total.
+    std::atomic<int64_t> stallSince_{0};
+    std::atomic<uint64_t> stallTotal_{0};
     GqrTracker gqr_;
     // Atomic mirror of gqr_ (seqlock-guarded by gqrSeq_) for lock-free GQR / SDA checks on HookFromCode return.
     std::atomic<uint32_t> gqrSeq_{0};

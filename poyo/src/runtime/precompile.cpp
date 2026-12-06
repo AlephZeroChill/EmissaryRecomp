@@ -182,6 +182,15 @@ bool Runtime::MakeRecord(const ir::Function& f, backend::CompiledCode&& code, co
     return true;
 }
 
+uint64_t Runtime::StallNanos(int64_t steadyNowNanos) const noexcept {
+    for (;;) {
+        const int64_t since = stallSince_.load(std::memory_order_acquire);
+        const uint64_t total = stallTotal_.load(std::memory_order_acquire);
+        if (stallSince_.load(std::memory_order_acquire) != since) continue;
+        return total + (since && steadyNowNanos > since ? static_cast<uint64_t>(steadyNowNanos - since) : 0);
+    }
+}
+
 CompileStats Runtime::GetCompileStats() const noexcept {
     CompileStats s;
     auto lock = LockForeground();

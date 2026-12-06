@@ -2,6 +2,8 @@
 // hooks guest stores reach. Execution (Run / Call, the IR loop, the C entry points) is in drive.cpp.
 #include "runtime/runtime.h"
 
+#include <chrono>
+
 #include "base/base.h"
 #include "base/hash.h"
 #include "ir/passes.h"
@@ -369,6 +371,29 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
     return r;
 }
 
+namespace {
+int64_t SteadyNanos() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// A guest thread's on-demand build, for StallNanos.
+struct StallScope {
+    std::atomic<int64_t>& since;
+    std::atomic<uint64_t>& total;
+    int64_t start = 0;
+    StallScope(std::atomic<int64_t>& s, std::atomic<uint64_t>& t, bool on) noexcept : since(s), total(t) {
+        if (on) since.store(start = SteadyNanos(), std::memory_order_release);
+    }
+    ~StallScope() {
+        if (!start) return;
+        total.fetch_add(static_cast<uint64_t>(SteadyNanos() - start), std::memory_order_acq_rel);
+        since.store(0, std::memory_order_release);
+    }
+    StallScope(const StallScope&) = delete;
+    StallScope& operator=(const StallScope&) = delete;
+};
+}  // namespace
+
 Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative, bool recordHot) noexcept {
     const bool native = allowNative && backend_ && !arenaFull_;
     const uint32_t id = pcMap_.Find(guest::Canonical(pc));
@@ -377,6 +402,7 @@ Region* Runtime::FindOrBuildLocked(uint32_t pc, bool allowNative, bool recordHot
         if (r->codeOffset != kNoCode || !native || r->irForced) return r;
         KillLocked(id);  // an IR stand-in built while the arena was full: compile it now
     }
+    const StallScope stall(stallSince_, stallTotal_, recordHot);  // precompile workers pass recordHot = false
     if (!native) {
         if (backend_) ++counters_.irFallbacks;
         Region* r = BuildIrLocked(pc);
@@ -404,6 +430,7 @@ Region* Runtime::FindOrBuildOriginalLocked(uint32_t pc, bool allowNative) noexce
         if (r->codeOffset != kNoCode || !native || r->irForced) return r;
         KillLocked(id);  // an IR stand-in built while the arena was full: compile it now
     }
+    const StallScope stall(stallSince_, stallTotal_, true);
     if (!native) {
         if (backend_) ++counters_.irFallbacks;
         Region* r = BuildIrLocked(pc, true);

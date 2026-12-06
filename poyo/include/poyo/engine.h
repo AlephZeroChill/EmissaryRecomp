@@ -223,6 +223,11 @@ public:
     // Lock-free check: true while Precompile workers have queued or in-flight work.
     virtual bool IsPrecompiling() const noexcept = 0;
     virtual CompileStats GetCompileStats() const noexcept = 0;
+    // Time guest threads have spent building code on demand (a dispatch miss compiling its region), in steady_clock
+    // nanoseconds, counting a build still in progress up to `steadyNowNanos`. For an embedder that keeps guest time
+    // from host time: taking this out keeps a compile from passing guest time the guest never got to use. A single
+    // guest thread's measure; thread-safe (a read racing a build's end can count it twice for that instant).
+    virtual uint64_t StallNanos(int64_t steadyNowNanos) const noexcept = 0;
 
     // ---- Crash-safe diagnostics (lock-free, allocation-free, async-signal-safe).
     // Maps a host instruction pointer inside the JIT code arena to its stub or guest region.
