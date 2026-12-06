@@ -178,6 +178,7 @@ public:
     void Write(uint32_t address, const void* data, uint32_t size) noexcept override;
     void WriteDeferred(uint32_t address, const void* data, uint32_t size) noexcept override;
     void SetTimebase(TimebaseFn timebase, void* user) noexcept override;
+    void SetSprHandler(SprReadFn read, SprWriteFn write, void* user) noexcept override;
     void RequestStop() noexcept override;
     void Flush() noexcept override;
     void Precompile(const uint32_t* pcs, size_t count, bool highPriority = false) noexcept override;
@@ -311,6 +312,9 @@ private:
     frontend::RegionOptions BaseRegionOptions() const noexcept {
         frontend::RegionOptions opt;
         opt.mapLowBranchesToMem1 = options_.mapLowBranchesToMem1;
+        opt.pollLoops = options_.pollLoops;
+        opt.idleExit = options_.idleExit;
+        opt.fpUnavailable = options_.fpUnavailable;
         return opt;
     }
     frontend::RegionOptions CompileOptionsLocked() const noexcept;
@@ -391,6 +395,10 @@ private:
     // An MMIO store (layout.h kMmioOffset): to the embedder's handler, never to memory.
     void MmioStore(uint32_t address, const uint8_t* bytes, uint32_t size) const noexcept;
     static uint64_t TimebaseRuntime(void* user) noexcept;
+    static bool SprReadEntry(void* user, uint32_t spr, uint32_t* value) noexcept;
+    static bool SprReadRuntime(void* user, uint32_t spr, uint32_t* value) noexcept;
+    static void SprWriteEntry(void* user, uint32_t spr, uint32_t value) noexcept;
+    static void SprWriteRuntime(void* user, uint32_t spr, uint32_t value) noexcept;
     static void DmaWriteEntry(void* user, uint32_t address, uint32_t size) noexcept;
     static void DmaWriteRuntime(void* user, uint32_t address, uint32_t size) noexcept;
     void NotifyDmaWrite(uint32_t address, uint32_t size) const noexcept;
@@ -417,6 +425,9 @@ private:
     std::atomic<uint32_t> timebaseSeq_{0};
     std::atomic<TimebaseFn> timebaseFn_{nullptr};
     std::atomic<void*> timebaseUser_{nullptr};
+    std::atomic<SprReadFn> sprReadFn_{nullptr};
+    std::atomic<SprWriteFn> sprWriteFn_{nullptr};
+    std::atomic<void*> sprUser_{nullptr};
     std::atomic<uint32_t> storeSeq_{0};
     std::atomic<StoreHandler> storeFn_{nullptr};
     std::atomic<void*> storeUser_{nullptr};

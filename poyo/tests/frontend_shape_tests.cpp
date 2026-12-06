@@ -120,6 +120,45 @@ TEST(frontend_shape_follow_window) {
     CHECK_EQ(Count(loop.f, Op::Exit), 0u);
 }
 
+TEST(frontend_shape_poll_loops) {
+    // li; loop: addi; bdnz loop; blr  -> with pollLoops the back edge goes through a stop poll (RegionValid, poll bit)
+    const std::vector<uint32_t> code = {Li(3, 0), D(Opcode::Addi, 3, 3, 1), Bc(16, 0, -4), kBlr};
+    frontend::RegionOptions poll;
+    poll.pollLoops = true;
+    const Built p = BuildAt(code, kBase, poll);
+    CHECK_EQ(CountOp(p.f, Op::RegionValid), 1u);
+    CHECK(HasExitTo(p.f, kBase + 4));  // a stop leaves at the loop header
+    CHECK_EQ(CountOp(BuildAt(code).f, Op::RegionValid), 0u);  // off by default
+}
+
+TEST(frontend_shape_idle_exit) {
+    // li; b .  -> with idleExit the self-branch leaves as HostExit(Idle) at its own pc; off, it is a loop
+    const std::vector<uint32_t> code = {Li(3, 1), B(0)};
+    frontend::RegionOptions idle;
+    idle.idleExit = true;
+    const Built i = BuildAt(code, kBase, idle);
+    bool found = false;
+    for (const auto& t : Terminators(i.f))
+        found |= t.first == Op::HostExit && (t.second & 0xFF) == static_cast<uint64_t>(ExitReason::Idle) &&
+                 (t.second >> 32) == kBase + 4;
+    CHECK(found);
+    CHECK_EQ(Count(BuildAt(code).f, Op::HostExit), 0u);
+}
+
+TEST(frontend_shape_fp_unavailable) {
+    // lfd; fadd; blr  -> with fpUnavailable one MSR[FP] check before the first FP instruction of the block
+    const std::vector<uint32_t> code = {D(Opcode::Lfd, 1, 3, 0), AForm(Opcode::Fadd, 2, 1, 1, 0), kBlr};
+    frontend::RegionOptions fp;
+    fp.fpUnavailable = true;
+    const Built f = BuildAt(code, kBase, fp);
+    uint32_t checks = 0;
+    for (const auto& t : Terminators(f.f))
+        checks += t.first == Op::HostExit && (t.second & 0xFF) == static_cast<uint64_t>(ExitReason::FpUnavailable) &&
+                  (t.second >> 32) == kBase;
+    CHECK_EQ(checks, 1u);
+    CHECK_EQ(Count(BuildAt(code).f, Op::HostExit), 0u);
+}
+
 TEST(frontend_shape_call_continuation) {
     // bl far; li; blr  -> Call with a barrier-entry continuation holding the rest
     const Built b = BuildAt({B(0x1000, true), Li(3, 1), kBlr});

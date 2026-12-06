@@ -22,6 +22,10 @@ struct Bus {
     uint64_t (*timebase)(void* user) noexcept = nullptr;
     // Locked-cache DMA store into guest RAM (LC -> RAM): notify the embedder after the bytes land.
     void (*dmaWrite)(void* user, uint32_t address, uint32_t size) noexcept = nullptr;
+    // mfspr / mtspr of the SPRs the embedder owns (DEC, and the time base writes TBL_W / TBU_W): read returns false
+    // to fall back to State::spr. Null: as stored.
+    bool (*sprRead)(void* user, uint32_t spr, uint32_t* value) noexcept = nullptr;
+    void (*sprWrite)(void* user, uint32_t spr, uint32_t value) noexcept = nullptr;
     void* user = nullptr;
 
     uint8_t* Host(uint32_t address) const noexcept { return base + (address & layout::kWindowMask); }

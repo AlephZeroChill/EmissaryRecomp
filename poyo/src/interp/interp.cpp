@@ -83,10 +83,15 @@ uint32_t ReadSpr(State& s, const Bus& bus, uint32_t n) noexcept {
         case 941: return s.spr[957];   // UPMC3
         case 942: return s.spr[958];   // UPMC4
         case 1010: return s.spr[n] & ~1u;  // IABR reads back with TE clear
+        case spr::kDec: {
+            uint32_t v = 0;
+            if (bus.sprRead && bus.sprRead(bus.user, n, &v)) return s.spr[n] = v;
+            return s.spr[n];
+        }
         default:
             if (n >= spr::kGqr0 && n < spr::kGqr0 + 8) return s.gqr[n - spr::kGqr0];
-            // DEC and WPAR are the embedder's (Dolphin derives DEC from its timers and WPAR bit 0 from the gather
-            // pipe); here they read as stored.
+            // WPAR is the embedder's (Dolphin derives its bit 0 from the gather pipe); here it reads as stored. DEC
+            // asks the embedder (above) and reads as stored without a handler.
             return s.spr[n & 1023u];
     }
 }
@@ -164,10 +169,11 @@ void WriteSpr(State& s, const Bus& bus, uint32_t n, uint32_t value) noexcept {
     const uint32_t old = s.spr[n];
     s.spr[n] = value;
     switch (n) {
-        // TL / TU: Dolphin stores the value and complains (read-only); TL_W / TU_W also write TL / TU (the embedder's
-        // clock is not told: Bus has no time-base setter).
-        case spr::kTblW: s.spr[spr::kTbl] = value; break;
-        case spr::kTbuW: s.spr[spr::kTbu] = value; break;
+        // TL / TU: Dolphin stores the value and complains (read-only); TL_W / TU_W also write TL / TU and tell the
+        // embedder (Bus::sprWrite), whose clock the time base is; so does DEC.
+        case spr::kTblW: s.spr[spr::kTbl] = value; if (bus.sprWrite) bus.sprWrite(bus.user, n, value); break;
+        case spr::kTbuW: s.spr[spr::kTbu] = value; if (bus.sprWrite) bus.sprWrite(bus.user, n, value); break;
+        case spr::kDec: if (bus.sprWrite) bus.sprWrite(bus.user, n, value); break;
         case spr::kPvr: s.spr[n] = old; break;                       // read-only
         case spr::kHid0: s.spr[n] = value & ~(1u << 11); break;      // ICFI reads back clear (icache flash invalidate:
                                                                      // a no-op with write tracking)

@@ -24,6 +24,10 @@ enum class ExitKind : uint8_t {
                 // (Dolphin's boot IBATs; no ISI is emulated: the embedder may raise one)
     HookExit,   // a hook asked to leave (state as the hook left it)
     Stopped,    // RequestStop()
+    Idle,       // an unconditional branch to itself (EngineOptions::idleExit); state.pc = the branch, so resuming
+                // spins there until the embedder delivers an interrupt
+    FpUnavailable,  // a floating-point instruction with MSR[FP] clear (EngineOptions::fpUnavailable); state.pc = that
+                    // instruction, not executed (the embedder raises the FP unavailable exception, vector 0x800)
 };
 
 struct RunResult {
@@ -75,6 +79,12 @@ inline constexpr uint32_t kGatherPipeBufferBytes = 4096;
 // Time base source callback for mftb. Must not throw.
 using TimebaseFn = uint64_t (*)(void* user) noexcept;
 
+// The SPRs an embedder owns (DEC; the time base writes TBL_W / TBU_W): mfspr asks `read` (false: State::spr[n] as
+// stored), mtspr tells `write` after State::spr[n] holds the value. Called on the thread running guest code (from the
+// interpreter: these instructions never run as compiled code); must not call Run / Call, switch fibers, or throw.
+using SprReadFn = bool (*)(void* user, uint32_t spr, uint32_t* value) noexcept;
+using SprWriteFn = void (*)(void* user, uint32_t spr, uint32_t value) noexcept;
+
 // Locked-cache DMA store notification (LC -> guest RAM). Called after the bytes land in RAM, on the thread running
 // guest code; must not call Run / Call, switch fibers, or throw.
 using DmaWriteHandler = void (*)(void* user, uint32_t address, uint32_t size) noexcept;
@@ -95,6 +105,17 @@ struct EngineOptions {
     // Map direct absolute branches (`ba`/`bla`/`bca`/`bcla`) targeting low MEM1 addresses (< 32 MiB) into 0x80000000..
     // for Wii mods (Project+, Cobalt, BrawlEx) whose Gecko IBAT1 code aliases virtual 0x00000000 onto physical MEM1.
     bool mapLowBranchesToMem1 = false;
+    // Every branch back into a region (a loop) polls for RequestStop, so a guest loop waiting for an interrupt's side
+    // effect can be stopped and the embedder can deliver the interrupt (an embedder emulating the hardware's
+    // interrupts needs it; an HLE embedder whose waits are natives does not, and saves a check per iteration).
+    bool pollLoops = false;
+    // An unconditional branch to itself (`b .`, a guest idle loop) exits as ExitKind::Idle instead of spinning, so the
+    // embedder can wait for its next interrupt rather than burn a host core.
+    bool idleExit = false;
+    // A floating-point instruction run with MSR[FP] clear exits as ExitKind::FpUnavailable before it executes, as the
+    // hardware raises the FP unavailable exception. An OS that saves FPU state lazily (the GameCube / Wii OS) depends on
+    // it; an embedder that never clears MSR[FP] does not, and saves a check per block that uses the FPU.
+    bool fpUnavailable = false;
     // When a background-precompiled region hits the block/instruction cap (or shrinks), also enqueue its forward
     // in-window Op::Exit continuation targets so truncated mega-functions do not cold-compile mid-frame.
     bool precompileTruncatedExits = false;
@@ -181,6 +202,8 @@ public:
     virtual void WriteDeferred(uint32_t address, const void* data, uint32_t size) noexcept = 0;
     // Time base source for mftb (deterministic clock of the embedder); null = 0.
     virtual void SetTimebase(TimebaseFn timebase, void* user) noexcept = 0;
+    // SPRs the embedder owns (SprReadFn / SprWriteFn). Set before guest code runs; null: as stored.
+    virtual void SetSprHandler(SprReadFn read, SprWriteFn write, void* user) noexcept = 0;
     // Asks running guest code to stop at its next dispatch (thread-safe).
     virtual void RequestStop() noexcept = 0;
     // Drops all compiled code. Callable anywhere: between runs (the memory is reused at once), or from a hook, a store

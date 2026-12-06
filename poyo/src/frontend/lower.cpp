@@ -30,7 +30,7 @@ constexpr uint32_t kFpEnvBits = 0x7u;
 // SPRs whose mfspr the interpreter computes from something other than State::spr[n] / an IR register, or whose
 // mtspr has side effects (interp.cpp ReadSpr / WriteSpr), or which the embedder owns (DEC, WPAR, DMA).
 bool SprReadNeedsInterp(uint32_t n) noexcept {
-    return n == spr::kXer || n == spr::kSrr0 || n == spr::kSrr1;
+    return n == spr::kXer || n == spr::kSrr0 || n == spr::kSrr1 || n == spr::kDec;
 }
 bool SprWriteNeedsInterp(uint32_t n) noexcept {
     switch (n) {

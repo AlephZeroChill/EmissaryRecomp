@@ -161,6 +161,8 @@ Bus Runtime::MakeBus(void* user, bool entry) const noexcept {
     bus.invalidate = entry ? &InvalidateEntry : &InvalidateRuntime;
     bus.timebase = entry ? &TimebaseEntry : &TimebaseRuntime;
     bus.dmaWrite = entry ? &DmaWriteEntry : &DmaWriteRuntime;
+    bus.sprRead = entry ? &SprReadEntry : &SprReadRuntime;
+    bus.sprWrite = entry ? &SprWriteEntry : &SprWriteRuntime;
     bus.user = user;
     return bus;
 }
@@ -1096,6 +1098,32 @@ uint64_t Runtime::TimebaseEntry(void* user) noexcept {
     return e->rt->ReadTimebase();
 }
 uint64_t Runtime::TimebaseRuntime(void* user) noexcept { return static_cast<Runtime*>(user)->ReadTimebase(); }
+
+void Runtime::SetSprHandler(SprReadFn read, SprWriteFn write, void* user) noexcept {
+    sprUser_.store(user, std::memory_order_relaxed);
+    sprReadFn_.store(read, std::memory_order_relaxed);
+    sprWriteFn_.store(write, std::memory_order_release);
+}
+bool Runtime::SprReadRuntime(void* user, uint32_t spr, uint32_t* value) noexcept {
+    const Runtime* rt = static_cast<Runtime*>(user);
+    const SprReadFn fn = rt->sprReadFn_.load(std::memory_order_acquire);
+    return fn && fn(rt->sprUser_.load(std::memory_order_relaxed), spr, value);
+}
+bool Runtime::SprReadEntry(void* user, uint32_t spr, uint32_t* value) noexcept {
+    Entry* e = static_cast<Entry*>(user);
+    e->rt->PipeDrain(*e);  // a call into the embedder (engine.h ordering rule)
+    return SprReadRuntime(e->rt, spr, value);
+}
+void Runtime::SprWriteRuntime(void* user, uint32_t spr, uint32_t value) noexcept {
+    const Runtime* rt = static_cast<Runtime*>(user);
+    if (const SprWriteFn fn = rt->sprWriteFn_.load(std::memory_order_acquire))
+        fn(rt->sprUser_.load(std::memory_order_relaxed), spr, value);
+}
+void Runtime::SprWriteEntry(void* user, uint32_t spr, uint32_t value) noexcept {
+    Entry* e = static_cast<Entry*>(user);
+    e->rt->PipeDrain(*e);
+    SprWriteRuntime(e->rt, spr, value);
+}
 
 void Runtime::DmaWriteEntry(void* user, uint32_t address, uint32_t size) noexcept {
     Entry* e = static_cast<Entry*>(user);

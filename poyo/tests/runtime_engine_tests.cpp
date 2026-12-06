@@ -857,6 +857,175 @@ TEST(Runtime_RequestStopFromAnotherThread) {
     });
 }
 
+// EngineOptions::pollLoops: a loop stopped at its back edge and resumed from State::pc any number of times ends in the
+// same state as an uninterrupted run (every value live around the loop, integer and floating point, comes back).
+TEST(Runtime_PollLoopsStopAndResume) {
+    ForBothModes([](Mode mode) {
+        poyo::EngineOptions o;
+        o.pollLoops = true;
+        auto m = Machine::Create(mode, o);
+        constexpr uint32_t kData = 0x80006000u;
+        const uint64_t init[3] = {0x0000000000000000ull, 0x3FF8000000000000ull /* 1.5 */, 0x3FEFF7CED916872Bull /* 0.999 */};
+        for (int i = 0; i < 3; ++i) {
+            m->Write32(kData + 8 * i, static_cast<uint32_t>(init[i] >> 32));
+            m->Write32(kData + 8 * i + 4, static_cast<uint32_t>(init[i]));
+        }
+        constexpr uint32_t kCount = 3000000;
+        Asm a(kCode);
+        a.li(r3, 0);
+        a.li(r4, 0);
+        a.LoadImm(r5, kCount);
+        a.LoadImm(r6, kData);
+        a.Word(poyo_test::ppc::DForm(Opcode::Lfd, 1, r6, 0));
+        a.Word(poyo_test::ppc::DForm(Opcode::Lfd, 2, r6, 8));
+        a.Word(poyo_test::ppc::DForm(Opcode::Lfd, 3, r6, 16));
+        const int loop = a.Label();
+        a.Bind(loop);
+        a.Word(poyo_test::ppc::AForm(Opcode::Fmadd, 1, 1, 2, 3));  // f1 = f1 * f3 + f2
+        a.addi(r3, r3, 1);
+        a.add(r4, r4, r3);
+        a.cmpw(0, r3, r5);
+        a.blt(loop);
+        a.Word(poyo_test::ppc::DForm(Opcode::Stfd, 1, r6, 24));
+        a.blr();
+        a.Finish();
+        m->Load(a);
+        State ref = NewState();
+        CHECK(m->RefCall(ref, kCode, 100000000ull) == poyo::ir::ExitReason::None);
+
+        State s = NewState();
+        std::atomic<bool> done{false};
+        std::thread stopper([&] {
+            while (!done.load(std::memory_order_relaxed)) {
+                m->engine->RequestStop();
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+        });
+        uint32_t stops = 0;
+        RunResult r = m->engine->Call(s, kCode);
+        while (r.kind == ExitKind::Stopped) {
+            ++stops;
+            r = m->engine->Run(s, s.pc);
+        }
+        done = true;
+        stopper.join();
+        CHECK(r.kind == ExitKind::Returned);
+        CHECK(stops > 0u);
+        std::string diff;
+        if (!SameState(ref, s, &diff)) std::fprintf(stderr, "  %s, %u stops: %s\n", ModeName(mode), stops, diff.c_str());
+        CHECK(SameState(ref, s));
+        CHECK(SameMemory(*m, kData, 32, &diff));
+    });
+}
+
+// EngineOptions::fpUnavailable: with MSR[FP] clear, a region leaves before its first floating-point instruction
+// (state.pc = it, the integer work before it done, no FPR touched); with MSR[FP] set the same code runs through.
+TEST(Runtime_FpUnavailableExit) {
+    ForBothModes([](Mode mode) {
+        poyo::EngineOptions o;
+        o.fpUnavailable = true;
+        auto m = Machine::Create(mode, o);
+        constexpr uint32_t kData = 0x80006000u;
+        m->Write32(kData, 0x3FF80000u);  // 1.5
+        m->Write32(kData + 4, 0);
+        Asm a(kCode);
+        a.li(r3, 7);
+        a.LoadImm(r6, kData);
+        const uint32_t fpPc = a.pc();
+        a.Word(poyo_test::ppc::DForm(Opcode::Lfd, 1, r6, 0));
+        a.Word(poyo_test::ppc::AForm(Opcode::Fadd, 2, 1, 1, 0));  // f2 = f1 + f1 (no second check in the block)
+        a.addi(r3, r3, 1);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+        State s = NewState();
+        s.msr = 0x00000032u;  // IR | DR | RI, FP clear
+        RunResult r = m->engine->Call(s, kCode);
+        CHECK(r.kind == ExitKind::FpUnavailable);
+        CHECK_EQ(s.pc, fpPc);
+        CHECK_EQ(s.gpr[3], 7u);
+        CHECK_EQ(s.fpr[1].ps0, 0ull);
+        s.msr |= 0x2000u;  // what the OS's FP unavailable handler does before it returns
+        r = m->engine->Run(s, s.pc);
+        CHECK(r.kind == ExitKind::Returned);
+        CHECK_EQ(s.gpr[3], 8u);
+        CHECK_EQ(s.fpr[2].ps0, 0x4008000000000000ull);  // 3.0
+    });
+    // Off (the default): MSR[FP] is not looked at.
+    ForBothModes([](Mode mode) {
+        auto m = Machine::Create(mode);
+        Asm a(kCode);
+        a.Word(poyo_test::ppc::AForm(Opcode::Fadd, 2, 1, 1, 0));
+        a.blr();
+        a.Finish();
+        m->Load(a);
+        State s = NewState();
+        s.msr = 0x00000032u;
+        CHECK(m->engine->Call(s, kCode).kind == ExitKind::Returned);
+    });
+}
+
+// Engine::SetSprHandler: DEC reads come from the handler, DEC and time-base writes reach it; without one DEC reads as
+// stored.
+TEST(Runtime_SprHandler) {
+    ForBothModes([](Mode mode) {
+        struct Seen {
+            std::vector<std::pair<uint32_t, uint32_t>> writes;
+        } seen;
+        auto m = Machine::Create(mode);
+        m->engine->SetSprHandler(
+            [](void*, uint32_t spr, uint32_t* value) noexcept {
+                if (spr != poyo::spr::kDec) return false;
+                *value = 0xCAFE0000u;
+                return true;
+            },
+            [](void* u, uint32_t spr, uint32_t value) noexcept { static_cast<Seen*>(u)->writes.push_back({spr, value}); },
+            &seen);
+        Asm a(kCode);
+        a.LoadImm(r3, 0x12345678u);
+        a.Word(poyo_test::ppc::Mtspr(poyo::spr::kDec, r3));
+        a.Word(poyo_test::ppc::Mfspr(r4, poyo::spr::kDec));
+        a.Word(poyo_test::ppc::Mtspr(poyo::spr::kTblW, r3));
+        a.blr();
+        a.Finish();
+        m->Load(a);
+        State s = NewState();
+        CHECK(m->engine->Call(s, kCode).kind == ExitKind::Returned);
+        CHECK_EQ(s.gpr[4], 0xCAFE0000u);
+        REQUIRE(seen.writes.size() == 2);
+        CHECK_EQ(seen.writes[0].first, poyo::spr::kDec);
+        CHECK_EQ(seen.writes[0].second, 0x12345678u);
+        CHECK_EQ(seen.writes[1].first, poyo::spr::kTblW);
+        auto plain = Machine::Create(mode);  // no handler: as stored
+        plain->Load(a);
+        State t = NewState();
+        CHECK(plain->engine->Call(t, kCode).kind == ExitKind::Returned);
+        CHECK_EQ(t.gpr[4], 0x12345678u);
+    });
+}
+
+// EngineOptions::idleExit: `b .` leaves as ExitKind::Idle at its own pc (resuming there spins until the embedder
+// changes something).
+TEST(Runtime_IdleExit) {
+    ForBothModes([](Mode mode) {
+        poyo::EngineOptions o;
+        o.idleExit = true;
+        auto m = Machine::Create(mode, o);
+        Asm a(kCode);
+        a.li(r3, 5);
+        const uint32_t idle = a.pc();
+        a.Word(poyo_test::ppc::B(0));
+        a.Finish();
+        m->Load(a);
+        State s = NewState();
+        CHECK(m->engine->Run(s, kCode).kind == ExitKind::Idle);
+        CHECK_EQ(s.pc, idle);
+        CHECK_EQ(s.gpr[3], 5u);
+        CHECK(m->engine->Run(s, s.pc).kind == ExitKind::Idle);
+        CHECK_EQ(s.pc, idle);
+    });
+}
+
 TEST(Runtime_TimebaseAndSprs) {
     ForBothModes([](Mode mode) {
         auto m = Machine::Create(mode);

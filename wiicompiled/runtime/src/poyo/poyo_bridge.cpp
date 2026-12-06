@@ -249,6 +249,8 @@ const char* ExitName(poyo::ExitKind kind) {
     case poyo::ExitKind::Invalid: return "invalid instruction";
     case poyo::ExitKind::HookExit: return "hook exit";
     case poyo::ExitKind::Stopped: return "stopped";
+    case poyo::ExitKind::Idle: return "idle";                      // EngineOptions::idleExit (not used here)
+    case poyo::ExitKind::FpUnavailable: return "fp unavailable";  // EngineOptions::fpUnavailable (not used here)
     }
     return "?";
 }

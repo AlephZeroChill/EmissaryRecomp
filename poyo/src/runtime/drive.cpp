@@ -68,6 +68,8 @@ ExitKind MapReason(uint64_t reason) noexcept {
         case ir::ExitReason::Trap: return ExitKind::Trap;
         case ir::ExitReason::Invalid: return ExitKind::Invalid;
         case ir::ExitReason::Breakpoint: return ExitKind::Stopped;
+        case ir::ExitReason::Idle: return ExitKind::Idle;
+        case ir::ExitReason::FpUnavailable: return ExitKind::FpUnavailable;
         case ir::ExitReason::None: break;
     }
     Fatal("Poyo: host exit without a reason (%u)", static_cast<unsigned>(reason & 0xFF));

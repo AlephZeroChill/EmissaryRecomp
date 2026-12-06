@@ -49,6 +49,9 @@ struct RegionOptions {
                                       // lies within [entryPc, entryPc + followWindow); otherwise it is an Exit
     uint32_t inlineMaxInstructions = 16;  // inlining: callee words at most (0: no inlining; straight-line leaves allow headroom)
     bool mapLowBranchesToMem1 = false;    // alias direct branches targeting [0, MEM1) into 0x80000000.. (Wii IBAT1 mod code)
+    bool pollLoops = false;               // every branch back into the region polls for a stop (EngineOptions::pollLoops)
+    bool idleExit = false;                // a branch to itself exits as ExitReason::Idle (EngineOptions::idleExit)
+    bool fpUnavailable = false;           // FP instructions check MSR[FP] (EngineOptions::fpUnavailable)
     // Whether a hook is registered at pc: a region boundary, never inlined (see "Hook boundaries"). Null: no hooks.
     // Called during BuildRegion / DiscoverRegion only (the runtime calls them under its lock, or with a private copy of
     // the hook set).

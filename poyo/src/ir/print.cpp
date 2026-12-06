@@ -27,6 +27,8 @@ const char* ReasonName(ExitReason r) {
         case ExitReason::Trap: return "trap";
         case ExitReason::Invalid: return "invalid";
         case ExitReason::Breakpoint: return "breakpoint";
+        case ExitReason::Idle: return "idle";
+        case ExitReason::FpUnavailable: return "fp_unavailable";
     }
     return "?";
 }

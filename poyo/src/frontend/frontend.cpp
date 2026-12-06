@@ -262,6 +262,7 @@ private:
                     case Flow::CondIndirect:
                     case Flow::CondCall: next = MarkLeader(pc + 4); break;
                     case Flow::Jump:
+                        if (IdleJump(in)) break;  // leaves the region (LowerInsn)
                         if (in.flow.target - entry_ < opt_.followWindow) {
                             AddTarget(in.flow.target);
                         } else if (opt_.followWindow > 0) {
@@ -335,7 +336,7 @@ private:
                         break;
                     case Flow::Jump:
                         straightLine = false;
-                        if (body.size() > limit) return kNotDecoded;
+                        if (body.size() > limit || IdleJump(in)) return kNotDecoded;
                         leader(in.flow.target);
                         break;
                     default: ++returns; break;  // blr
@@ -387,7 +388,7 @@ private:
                     CountEdge(next);
                     break;
                 case Flow::Jump:
-                    if (map_.Find(in.pc)->site == kNotDecoded) CountEdge(in.flow.target);
+                    if (map_.Find(in.pc)->site == kNotDecoded && !IdleJump(in)) CountEdge(in.flow.target);
                     break;
                 case Flow::Call:
                 case Flow::End: break;
@@ -415,10 +416,49 @@ private:
         Slot* s = BlockSlot(pc);
         if (++s->emitted == s->expected) b_.Seal(s->block);
     }
+    // With RegionOptions::idleExit, an unconditional branch to itself leaves as ExitReason::Idle at its own pc: nothing
+    // but an interrupt can change what the guest does there.
+    static bool IdleJumpOf(const RegionOptions& o, const Insn& in) {
+        return o.idleExit && in.flow.kind == Flow::Jump && in.flow.target == in.pc;
+    }
+    bool IdleJump(const Insn& in) const { return IdleJumpOf(opt_, in); }
+    // With RegionOptions::fpUnavailable, the first floating-point instruction of a block (and the first after anything
+    // that may write MSR) is preceded by a check of MSR[FP]: clear, the region leaves as ExitReason::FpUnavailable at
+    // that instruction, not executed, so the embedder can take the exception the hardware would.
+    void FpCheck(uint32_t pc, Opcode op) {
+        if (!opt_.fpUnavailable) return;
+        const uint64_t flags = isa::Flags(op);
+        if ((flags & isa::kOpFloat) && !fpKnownOn_) {
+            const ValueId on = b_.And(b_.Get(Reg::Msr), b_.ConstI32(0x2000u));
+            const BlockId ok = b_.NewBlock(pc), off = b_.NewBlock(pc);
+            b_.Branch(on, ok, off);
+            b_.Seal(ok);
+            b_.Seal(off);
+            b_.SetInsertBlock(off);
+            b_.HostExit(ExitReason::FpUnavailable, pc);
+            b_.SetInsertBlock(ok);
+            fpKnownOn_ = true;
+        }
+    }
+    void AfterNormal(Opcode op) {
+        if (isa::Flags(op) & isa::kOpMsr) fpKnownOn_ = false;
+    }
+    // With RegionOptions::pollLoops, a branch back to a block of this region (a loop) polls for a stop request on the
+    // way (ir.h RegionValid with the poll bit), as a dispatch would: otherwise a loop that waits for an interrupt's
+    // side effect never lets the embedder deliver one.
+    bool Backward(uint32_t pc) const { return opt_.pollLoops && pc <= curPc_; }
+    void PollThen(BlockId target, uint32_t pc) {
+        const BlockId p = NewInternalBlock(pc);
+        b_.Jump(p);
+        b_.Seal(p);
+        b_.SetInsertBlock(p);
+        CheckValid(target, pc, true);
+    }
     // Jump to pc's block, or Exit(pc).
     void Goto(uint32_t pc) {
         if (Slot* s = EdgeSlot(pc)) {
-            b_.Jump(s->block);
+            if (Backward(pc)) PollThen(s->block, pc);
+            else b_.Jump(s->block);
             NoteEdge(pc);
         } else {
             b_.Exit(pc);
@@ -428,12 +468,23 @@ private:
         BlockId block;
         uint32_t pc;
         bool exit;
+        bool poll = false;
     };
     Edge MakeEdge(uint32_t pc) {
-        if (Slot* s = EdgeSlot(pc)) return {s->block, pc, false};
+        if (Slot* s = EdgeSlot(pc)) {
+            if (Backward(pc)) return {b_.NewBlock(pc), pc, false, true};
+            return {s->block, pc, false};
+        }
         return {b_.NewBlock(pc), pc, true};
     }
     void Complete(const Edge& e) {
+        if (e.poll) {
+            b_.Seal(e.block);
+            b_.SetInsertBlock(e.block);
+            CheckValid(EdgeSlot(e.pc)->block, e.pc, true);
+            NoteEdge(e.pc);
+            return;
+        }
         if (!e.exit) {
             NoteEdge(e.pc);
             return;
@@ -482,6 +533,7 @@ private:
     // Lowers one instruction; returns false when it ended the flow of the current leader block.
     bool LowerInsn(const Insn& in) {
         const uint32_t next = in.pc + 4;
+        curPc_ = in.pc;
         switch (in.flow.kind) {
             case Flow::Normal:
                 if (in.op == Opcode::B || in.op == Opcode::Bc) {  // linking branch to pc + 4: LR only
@@ -495,7 +547,9 @@ private:
                     }
                     return true;
                 }
+                FpCheck(in.pc, in.op);
                 LowerNormal(b_, in.pc, in.word, in.op, stats_);
+                AfterNormal(in.op);
                 return true;
             case Flow::CondBranch: {
                 const Cond c = EmitBranchCond(b_, in.word, true);
@@ -543,6 +597,10 @@ private:
                 return false;
             }
             case Flow::Jump:
+                if (IdleJump(in)) {
+                    b_.HostExit(ExitReason::Idle, in.pc);
+                    return false;
+                }
                 if (const uint32_t site = map_.Find(in.pc)->site; site != kNotDecoded) {
                     LowerInline(site, 0);
                     return false;
@@ -644,13 +702,16 @@ private:
         for (CalleeInsn* l = body; l != end; ++l) {
             if (!l->leader) continue;
             b_.SetInsertBlock(l->block);
+            fpKnownOn_ = false;
             for (CalleeInsn* c = l;;) {
                 const Insn& in = c->in;
                 const uint32_t pc = in.pc;
                 bool more = false;
                 switch (in.flow.kind) {
                     case Flow::Normal:
+                        FpCheck(pc, in.op);
                         LowerNormal(b_, pc, in.word, in.op, stats_);
+                        AfterNormal(in.op);
                         more = true;
                         break;
                     case Flow::CondBranch: {
@@ -739,6 +800,7 @@ private:
             Slot* s = BlockSlot(leader);
             if (s->block == kNoBlock) Fatal("frontend: leader %08x has no block", leader);
             b_.SetInsertBlock(s->block);
+            fpKnownOn_ = false;
             uint32_t pc = leader;
             for (;;) {
                 const Insn& in = insns_[map_.Find(pc)->index];
@@ -768,6 +830,8 @@ private:
     std::vector<InlineSite> inlines_;
     Builder b_;
     const bool hookedEntry_;  // entry_ is hooked: this is its RunOriginal region
+    uint32_t curPc_ = 0;      // the instruction LowerInsn is lowering (Backward)
+    bool fpKnownOn_ = false;  // MSR[FP] checked set since this block began (FpCheck)
 };
 
 }  // namespace

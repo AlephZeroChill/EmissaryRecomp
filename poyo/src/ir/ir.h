@@ -215,6 +215,8 @@ enum class ExitReason : uint8_t {
     Trap,          // tw/twi taken: pc is the trap instruction
     Invalid,       // an undecodable word at pc
     Breakpoint,    // embedder-requested stop at pc
+    Idle,          // an unconditional branch to itself (RegionOptions::idleExit): pc is the branch
+    FpUnavailable, // a floating-point instruction with MSR[FP] clear (RegionOptions::fpUnavailable): pc is it, not run
 };
 
 // Inst::flags bits.
