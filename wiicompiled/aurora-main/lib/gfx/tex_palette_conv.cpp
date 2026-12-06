@@ -30,14 +30,14 @@ static constexpr std::string_view ShaderFromFloat8 = R"(
   vec2 texSize = vec2(DIMS(src));
   ivec2 coord = ivec2(floor(vin.uv * texSize));
   float r = LOAD(src, coord).r;
-  out_color = LOAD(tlut, ivec2(int(r * 255.0), 0));)"sv;
+  out_color = LOAD(tlut, ivec2(int(r * 255.0 + 0.5), 0));)"sv;
 
 // FromFloat4: f32 texture (R8Unorm) -> 4-bit index -> TLUT -> RGBA8
 static constexpr std::string_view ShaderFromFloat4 = R"(
   vec2 texSize = vec2(DIMS(src));
   ivec2 coord = ivec2(floor(vin.uv * texSize));
   float r = LOAD(src, coord).r;
-  out_color = LOAD(tlut, ivec2(int(r * 15.0), 0));)"sv;
+  out_color = LOAD(tlut, ivec2(int(r * 15.0 + 0.5), 0));)"sv;
 
 static gpu::GraphicsPipeline g_directPipeline;
 static gpu::GraphicsPipeline g_fromFloat8Pipeline;
@@ -124,7 +124,7 @@ void run(gpu::Encoder& enc, const ConvRequest& req) {
   const SDL_GPUColorTargetInfo colorTarget{
       .texture = req.dst->texture->handle,
       .clear_color = {0.f, 0.f, 0.f, 0.f},
-      .load_op = SDL_GPU_LOADOP_CLEAR,
+      .load_op = SDL_GPU_LOADOP_DONT_CARE,
       .store_op = SDL_GPU_STOREOP_STORE,
   };
   SDL_GPURenderPass* pass = enc.begin_render_pass(&colorTarget, 1, nullptr);

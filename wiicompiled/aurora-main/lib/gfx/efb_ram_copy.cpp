@@ -2,6 +2,7 @@
 
 #include "efb_ram_encoder.hpp"
 #include "tex_copy_conv.hpp"
+#include "../gx/gx.hpp"
 #include "../internal.hpp"
 
 #include <algorithm>
@@ -112,8 +113,8 @@ std::unordered_map<void*, AsyncSlot> g_asyncSlots;
 uint32_t g_asyncMapsInFlight = 0;
 
 // The shared blit shader clamps Y to flags.z/w; preserve the full source.
-constexpr std::array<float, 12> NativeBlitUniform{
-    0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 64.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f,
+constexpr std::array<float, 16> NativeBlitUniform{
+    0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 64.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
 };
 
 // An internally scaled copy cannot be read back directly, so blit it down to native-resolution
@@ -142,7 +143,7 @@ void encode_native_blit(gpu::Encoder& enc, const PendingCopy& pending) noexcept 
       .src = pending.texture->texture,
       .uniformRange = {0, sizeof(NativeBlitUniform)},
       .dst = pending.nativeTexture,
-      .sampleFilter = pending.format == GX_TF_Z16 || pending.format == GX_TF_Z24X8
+      .sampleFilter = gx::is_depth_format(pending.format)
                           ? tex_copy_conv::SampleFilter::Nearest
                           : tex_copy_conv::SampleFilter::Linear,
   };
@@ -221,7 +222,8 @@ void schedule(void* dest, uint32_t width, uint32_t height, GXTexFmt format, Text
     return;
   }
   if (!supports_format(format)) {
-    Log.fatal("Unsupported CPU-visible EFB copy format 0x{:x}", static_cast<unsigned>(format));
+    Log.warn("Unsupported CPU-visible EFB copy format 0x{:x}; skipping RAM readback", static_cast<unsigned>(format));
+    return;
   }
 
   PendingCopy request{

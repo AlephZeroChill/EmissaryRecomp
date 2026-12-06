@@ -57,7 +57,7 @@ constexpr u32 MaxTevStages = GX_MAX_TEVSTAGE;
 constexpr u32 MaxColorChannels = 4;
 constexpr u32 MaxTevRegs = 4; // TEVPREV, TEVREG0-2
 constexpr u32 MaxKColors = GX_MAX_KCOLOR;
-constexpr u32 MaxTexMtx = 10;
+constexpr u32 MaxTexMtx = 11; // 10 texture matrices (rows 30..59) + row 60 (GX_IDENTITY, 0x00F0..0x00FB)
 constexpr u32 MaxPTTexMtx = 20;
 constexpr u32 MaxTexCoord = GX_MAX_TEXCOORD;
 constexpr u32 MaxVtxAttr = GX_VA_MAX_ATTR;
@@ -66,7 +66,7 @@ constexpr u32 MaxIndStages = GX_MAX_INDTEXSTAGE;
 constexpr u32 MaxIndTexMtxs = 3;
 constexpr u32 MaxVtxFmt = GX_MAX_VTXFMT;
 constexpr u32 MaxPnMtx = (GX_PNMTX9 / 3) + 1;
-// Position and texture matrices share one shader array (`ubuf.postex_mtx`), mirroring XF matrix memory: rows 0..29 (slots 0..9) are position matrices and rows 30..59 (slots 10..19) are texture matrices.
+// Position and texture matrices share one shader array (`ubuf.postex_mtx`), mirroring XF matrix memory: rows 0..29 (slots 0..9) are position matrices, rows 30..59 (slots 10..19) are texture matrices, and rows 60..62 (slot 20) are GX_IDENTITY.
 constexpr u32 MaxPostexMtx = MaxPnMtx + MaxTexMtx;
 constexpr u32 MaxIndexAttr = 12; // VA_POS -> VA_TEX7
 constexpr u32 MaxUniformSize = 3840;
@@ -216,6 +216,7 @@ struct AlphaCompare {
 static_assert(std::has_unique_object_representations_v<AlphaCompare>);
 struct IndTexMtxInfo {
   Mat3x2<float> mtx;
+  s32 rawMantissa[3][2]{};
   s8 scaleExp = 0;
   // Accumulated adjScale bits from BP registers (2 bits per row, 3 rows)
   u8 adjScaleRaw = 0;
@@ -286,7 +287,14 @@ struct AttrArray {
   u32 size;
   u8 stride;
   bool le = true;
+  bool guestSized = false; // true for hardware CP 0xA0..0xAF (upload range derived from draw indices)
+  u32 uploadedSize = 0;    // byte extent currently staged in cachedRange
   gfx::Range cachedRange;
+};
+struct TmemTlutSlot {
+  const void* data = nullptr;
+  u16 numEntries = 0;
+  u32 revision = 0;
 };
 inline bool operator==(const AttrArray& lhs, const AttrArray& rhs) {
   return lhs.data == rhs.data && lhs.size == rhs.size && lhs.stride == rhs.stride && lhs.le == rhs.le;
@@ -346,11 +354,20 @@ struct GXState {
   std::array<Light, GX::MaxLights> lights;
   // Light direction sanitization/normalization is independent of the draw.
   std::array<Light, GX::MaxLights> preparedLights;
-  bool preparedLightsDirty = true;
+  u8 preparedLightsDirtyMask = 0xFFu;
   std::array<TevStage, MaxTevStages> tevStages;
   std::array<gfx::TextureBind, MaxTextures> textures;
   std::array<GXTexObj_, MaxTextures> loadedTextures;
+  u8 texMapDirtyMask = 0xFFu;
+  bool anySpmMarkerBound = false;
   std::array<GXTlutObj_, MaxTluts> loadedTluts;
+  std::array<TmemTlutSlot, 1024> tmemTluts;
+  std::shared_ptr<u8[]> tmemSnapshot;  // 1 MiB hardware TMEM backing for .dff Load/SaveHardwareState
+  u64 tlutLoadRevision = 1;
+  u32 copyDstPhys = 0;
+  u32 copyDstStride = 0;
+  u32 dispCopyYScaleRaw = 256;
+  u16 peToken = 0;
   AuroraViewportPolicy viewportPolicy = AURORA_VIEWPORT_FIT;
   gfx::Viewport logicalViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::Viewport renderViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
@@ -454,6 +471,7 @@ struct GXState {
   // Covers XF 0x00-0x5F: the scalar bank, viewport/projection, and the TexGen and post-transform registers that every material's display list re-emits.
   std::array<u32, 0x60> xfRegCache{};
   std::array<u64, 2> xfRegCacheValid{};
+  std::array<u32, 0x100> cpRegCache{};
 
   [[nodiscard]] bool xfRegMatches(u32 reg, u32 val) const {
     return (xfRegCacheValid[reg >> 6] >> (reg & 63) & 1) != 0 && xfRegCache[reg] == val;
@@ -465,9 +483,18 @@ struct GXState {
   // For state that another register bank writes behind the XF cache's back.
   void invalidateXfReg(u32 reg) { xfRegCacheValid[reg >> 6] &= ~(u64{1} << (reg & 63)); }
 
-  void clearVtxSizeCache() { lastVtxFmt = GX_MAX_VTXFMT; }
+  std::array<u64, GX_MAX_VTXFMT> cachedVtxLayoutHash{};
+  u8 cachedVtxLayoutMask = 0;
+
+  void clearVtxSizeCache() {
+    lastVtxFmt = GX_MAX_VTXFMT;
+    cachedVtxLayoutMask = 0;
+  }
 };
 extern GXState g_gxState;
+// Rollback resimulation discard mode (GX thread): keep all BP/CP/XF/TMEM register state live,
+// but skip GPU draw submission and EFB copies/clears. Toggled in FIFO order via aurora_gx_set_discard_draws.
+extern bool g_discardDraws;
 // Brings g_gxState.zFreezePlane up to date with the draws captured since the last call (command_processor.cpp).
 void resolve_zfreeze_plane() noexcept;
 struct ShaderInfo;
@@ -504,6 +531,9 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept;
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept;
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
 void resolve_sampled_textures(const ShaderInfo& info) noexcept;
+GXTexFmt decode_bp52_tex_copy_fmt(u32 bp52, GXPixelFmt pixelFmt) noexcept;
+void trigger_bp_copy_disp(u32 physAddr, u32 bp52, u32 yScaleRaw);
+void trigger_bp_copy_tex(u32 physAddr, u32 bp52);
 
 inline float clear_depth_value() {
   // g_gxState.clearDepth is in GX's own distance terms (0 = near, larger = farther), independent of
@@ -512,7 +542,7 @@ inline float clear_depth_value() {
   // (verified directly: matches upstream aurora's clear_depth_value, which does this same inversion
   // and was the second missing piece alongside to_compare_function's compare-op inversion).
   const float normalizedDepth =
-      std::min(static_cast<float>(g_gxState.clearDepth) / 16777216.f, 16777215.f / 16777216.f);
+      std::clamp(static_cast<float>(g_gxState.clearDepth) / 16777215.f, 0.f, 1.f);
   return UseReversedZ ? (1.f - normalizedDepth) : normalizedDepth;
 }
 
@@ -529,9 +559,12 @@ inline s32 indirect_matrix_mantissa(float value) noexcept {
 inline s32 indirect_matrix_shift(s8 scaleExp) noexcept { return -static_cast<s32>(scaleExp); }
 
 static inline bool is_palette_format(u32 fmt) { return fmt == GX_TF_C4 || fmt == GX_TF_C8 || fmt == GX_TF_C14X2; }
+// Hardware BP 0x52 realFmt 0xB on depth copies writes [Z_high, Z_mid] (IA8 layout: A=Z_high, I=Z_mid),
+// distinct from GX_TF_Z16 (realFmt 0x3, RA8 depth copy [255, Z_high]).
+inline constexpr GXTexFmt kGxCtfZ16H = static_cast<GXTexFmt>(0xB | _GX_TF_ZTF | _GX_TF_CTF);
 static inline bool is_depth_format(u32 fmt) {
   return fmt == GX_TF_Z8 || fmt == GX_TF_Z16 || fmt == GX_TF_Z24X8 || fmt == GX_CTF_Z4 || fmt == GX_CTF_Z8M ||
-         fmt == GX_CTF_Z8L || fmt == GX_CTF_Z16L;
+         fmt == GX_CTF_Z8L || fmt == static_cast<u32>(kGxCtfZ16H) || fmt == GX_CTF_Z16L;
 }
 static inline bool copy_texture_format_compatible(GXTexFmt copyFmt, u32 sampleFmt) noexcept {
   if (static_cast<u32>(copyFmt) == sampleFmt) {
@@ -539,24 +572,32 @@ static inline bool copy_texture_format_compatible(GXTexFmt copyFmt, u32 sampleFm
   }
 
   switch (copyFmt) {
+  case GX_TF_I4:
   case GX_CTF_R4:
-    return sampleFmt == GX_TF_I4;
+  case GX_CTF_Z4:
+    return sampleFmt == GX_TF_I4 || sampleFmt == GX_TF_C4;
+  case GX_TF_I8:
   case GX_CTF_R8:
   case GX_CTF_G8:
   case GX_CTF_B8:
   case GX_CTF_A8:
-    return sampleFmt == GX_TF_I8 || sampleFmt == GX_TF_A8;
+  case GX_TF_Z8:
+  case GX_CTF_Z8M:
+  case GX_CTF_Z8L:
+    return sampleFmt == GX_TF_I8 || sampleFmt == GX_TF_A8 || sampleFmt == GX_TF_Z8 || sampleFmt == GX_TF_C8;
   case GX_CTF_RA4:
     return sampleFmt == GX_TF_IA4;
   case GX_CTF_RA8:
   case GX_CTF_RG8:
   case GX_CTF_GB8:
   case GX_TF_Z16:
-    return sampleFmt == GX_TF_IA8;
+  case kGxCtfZ16H:
+  case GX_CTF_Z16L:
+    return sampleFmt == GX_TF_IA8 || sampleFmt == GX_TF_Z16;
   case GX_CTF_YUVA8:
     return sampleFmt == GX_TF_RGBA8;
   case GX_TF_Z24X8:
-    return sampleFmt == GX_TF_RGBA8;
+    return sampleFmt == GX_TF_RGBA8 || sampleFmt == GX_TF_Z24X8;
   default:
     return false;
   }

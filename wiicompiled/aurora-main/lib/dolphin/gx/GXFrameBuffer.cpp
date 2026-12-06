@@ -4,9 +4,11 @@ namespace aurora::gx::fifo { extern float g_spmScreenWiden; }
 #include "gx.hpp"
 #include "__gx.h"
 
+#include "../../gfx/common.hpp"
 #include "../../gfx/tex_copy_conv.hpp"
 #include "../../gfx/efb_ram_copy.hpp"
 #include "../../gfx/texture.hpp"
+#include "../../gx/command_processor.hpp"
 #include "../../gx/fifo.hpp"
 #include "../../internal.hpp"
 #include "../../window.hpp"
@@ -414,36 +416,45 @@ void GXSetCopyClear(GXColor color, u32 depth) {
 }
 
 void GXSetCopyFilter(GXBool aa, u8 sample_pattern[12][2], GXBool vf, u8 vfilter[7]) {
-  aurora::gx::worker::sync();
-  g_gxState.copyFilterAa = aa;
-  g_gxState.copyFilterVf = vf;
-  if (sample_pattern) {
-    for (size_t i = 0; i < g_gxState.copyFilterSamplePattern.size(); ++i) {
-      g_gxState.copyFilterSamplePattern[i][0] = sample_pattern[i][0];
-      g_gxState.copyFilterSamplePattern[i][1] = sample_pattern[i][1];
-    }
-  }
-  if (vfilter) {
-    for (size_t i = 0; i < g_gxState.copyFilterVFilter.size(); ++i) {
-      g_gxState.copyFilterVFilter[i] = vfilter[i];
-    }
-  }
-
+  std::array<std::array<u8, 2>, 12> samples{};
+  const bool hasSamples = sample_pattern != nullptr;
   if (!aa) {
-    for (auto& sample : g_gxState.copyFilterSamplePattern) {
+    for (auto& sample : samples) {
       sample = {6, 6};
     }
-  }
-  if (!vf) {
-    g_gxState.copyFilterVFilter = {0, 0, 21, 22, 21, 0, 0};
+  } else if (hasSamples) {
+    for (size_t i = 0; i < samples.size(); ++i) {
+      samples[i][0] = sample_pattern[i][0];
+      samples[i][1] = sample_pattern[i][1];
+    }
   }
 
-  GX_WRITE_RAS_REG(pack_copy_filter_samples(0x01, g_gxState.copyFilterSamplePattern, 0));
-  GX_WRITE_RAS_REG(pack_copy_filter_samples(0x02, g_gxState.copyFilterSamplePattern, 6));
-  GX_WRITE_RAS_REG(pack_copy_filter_samples(0x03, g_gxState.copyFilterSamplePattern, 12));
-  GX_WRITE_RAS_REG(pack_copy_filter_samples(0x04, g_gxState.copyFilterSamplePattern, 18));
-  GX_WRITE_RAS_REG(pack_copy_filter0(g_gxState.copyFilterVFilter));
-  GX_WRITE_RAS_REG(pack_copy_filter1(g_gxState.copyFilterVFilter));
+  std::array<u8, 7> filter{};
+  const bool hasFilter = vfilter != nullptr;
+  if (!vf) {
+    filter = {0, 0, 21, 22, 21, 0, 0};
+  } else if (hasFilter) {
+    for (size_t i = 0; i < filter.size(); ++i) {
+      filter[i] = vfilter[i];
+    }
+  }
+
+  aurora::gx::worker::run_ordered([aa, vf, hasSamples, samples, hasFilter, filter] {
+    g_gxState.copyFilterAa = aa;
+    g_gxState.copyFilterVf = vf;
+    if (!aa || hasSamples) {
+      g_gxState.copyFilterSamplePattern = samples;
+    }
+    if (!vf || hasFilter) {
+      g_gxState.copyFilterVFilter = filter;
+    }
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter_samples(0x01, g_gxState.copyFilterSamplePattern, 0));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter_samples(0x02, g_gxState.copyFilterSamplePattern, 6));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter_samples(0x03, g_gxState.copyFilterSamplePattern, 12));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter_samples(0x04, g_gxState.copyFilterSamplePattern, 18));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter0(g_gxState.copyFilterVFilter));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter1(g_gxState.copyFilterVFilter));
+  });
   __gx->bpSent = 0;
 }
 
@@ -461,6 +472,16 @@ static void copy_disp_decoded(GXBool clear, bool keep);
 // present shows that image again (a host's frame replayed without its picture, e.g. a rollback re-simulation).
 static std::atomic<bool> g_keepDisplayCopyOnce{false};
 extern "C" void aurora_gx_keep_display_copy_once() { g_keepDisplayCopyOnce.store(true, std::memory_order_relaxed); }
+static std::atomic<bool> g_copyDispClearOnlyOnce{false};
+extern "C" void aurora_gx_copy_disp_clear_only_once() { g_copyDispClearOnlyOnce.store(true, std::memory_order_relaxed); }
+static std::atomic<AuroraCopyTexCallback> g_copyTexCallback{nullptr};
+static std::atomic<AuroraCopyDispCallback> g_copyDispCallback{nullptr};
+extern "C" void aurora_set_copy_tex_callback(AuroraCopyTexCallback cb) {
+  g_copyTexCallback.store(cb, std::memory_order_release);
+}
+extern "C" void aurora_set_copy_disp_callback(AuroraCopyDispCallback cb) {
+  g_copyDispCallback.store(cb, std::memory_order_release);
+}
 
 // A frame presented with no display copy of its own (the game standing still between two frames: a replay paused, a
 // live playback waiting for frames) shows the last display copy again instead of the cleared frame buffer. Ordered on
@@ -489,6 +510,7 @@ struct DisplayCopySettings {
   u16 dstHeight = 0;
   std::array<u8, 7> vfilter{};
   GXFBClamp clamp = GX_CLAMP_NONE;
+  GXGamma gamma = GX_GM_1_0;
 
   static DisplayCopySettings current() {
     return {
@@ -498,6 +520,7 @@ struct DisplayCopySettings {
         .dstHeight = g_gxState.dispCopyDstHeight,
         .vfilter = g_gxState.copyFilterVFilter,
         .clamp = g_gxState.copyClamp,
+        .gamma = g_gxState.dispCopyGamma,
     };
   }
 };
@@ -582,12 +605,13 @@ static void resolve_display_copy(const DisplayCopySettings& settings, GXBool cle
   if (aurora::g_config.disableCopyFilter) {
     copyFilter = {0, copyFilter[0] + copyFilter[1] + copyFilter[2], 0};
   }
+  const float gammaValue = settings.gamma == GX_GM_1_7 ? 1.7f : (settings.gamma == GX_GM_2_2 ? 2.2f : 1.0f);
   aurora::gfx::resolve_pass(*target, rect, clearState.clearColor, clearState.clearAlpha,
                             clearState.clearDepth, clearState.clearColorValue, aurora::gx::clear_depth_value(),
                             GX_TF_RGBA8, nullptr, false, &copyFilter, false,
                             static_cast<float>(rect.height) / std::max<float>(settings.src.height, 1.0f),
                             (settings.clamp & GX_CLAMP_TOP) != 0,
-                            (settings.clamp & GX_CLAMP_BOTTOM) != 0);
+                            (settings.clamp & GX_CLAMP_BOTTOM) != 0, false, gammaValue);
   aurora::gx::set_display_copy_present_source();
 }
 
@@ -771,11 +795,12 @@ static void copy_tex_decoded(void* dest, GXBool clear) {
 }
 
 void GXClearBoundingBox() {
-  aurora::gx::worker::sync();
-  g_gxState.boundingBox = {1023, 0, 1023, 0};
-  g_spmBBoxArmed = 1;
-  GX_WRITE_RAS_REG(0x550003FFu);
-  GX_WRITE_RAS_REG(0x560003FFu);
+  aurora::gx::worker::run_ordered([] {
+    g_gxState.boundingBox = {1023, 0, 1023, 0};
+    g_spmBBoxArmed = 1;
+    aurora::gx::fifo::apply_bp_word(0x550003FFu);
+    aurora::gx::fifo::apply_bp_word(0x560003FFu);
+  });
   __gx->bpSent = 0;
 }
 
@@ -826,4 +851,145 @@ f32 GXGetYScaleFactor(u16 efbHeight, u16 xfbHeight) {
   return resultScale;
 }
 
+}  // extern "C"
+
+namespace aurora::gx {
+
+GXTexFmt decode_bp52_tex_copy_fmt(u32 bp52, GXPixelFmt pixelFmt) noexcept {
+  const u32 raw4 = (bp52 >> 3) & 0xFu;
+  const u32 realFmt = (raw4 >> 1) | ((raw4 & 1u) << 3);  // UPE_Copy::tp_realFormat()
+  const bool isDepth = (pixelFmt == GX_PF_Z24);
+  const bool isIntensity = ((bp52 >> 15) & 1u) != 0;
+  const bool isAutoConv = ((bp52 >> 16) & 1u) != 0;
+  if (isDepth) {
+    switch (realFmt) {
+    case 0x0: return GX_CTF_Z4;
+    case 0x1:
+    case 0x8: return GX_TF_Z8;
+    case 0x3: return GX_TF_Z16;
+    case 0x6: return GX_TF_Z24X8;
+    case 0x9: return GX_CTF_Z8M;
+    case 0xA: return GX_CTF_Z8L;
+    case 0xB: return kGxCtfZ16H;
+    case 0xC: return GX_CTF_Z16L;
+    default:  return GX_TF_Z24X8;
+    }
+  }
+  if (isIntensity && isAutoConv) {
+    switch (realFmt) {
+    case 0x0: return GX_TF_I4;
+    case 0x1:
+    case 0x8: return GX_TF_I8;
+    case 0x2: return GX_TF_IA4;
+    case 0x3: return GX_TF_IA8;
+    default: break;
+    }
+  }
+  switch (realFmt) {
+  case 0x0: return GX_CTF_R4;
+  case 0x1: return GX_TF_I8;
+  case 0x2: return GX_CTF_RA4;
+  case 0x3: return GX_CTF_RA8;
+  case 0x4: return GX_TF_RGB565;
+  case 0x5: return GX_TF_RGB5A3;
+  case 0x6: return GX_TF_RGBA8;
+  case 0x7: return GX_CTF_A8;
+  case 0x8: return GX_CTF_R8;
+  case 0x9: return GX_CTF_G8;
+  case 0xA: return GX_CTF_B8;
+  case 0xB: return GX_CTF_RG8;
+  case 0xC: return GX_CTF_GB8;
+  default:  return GX_TF_RGBA8;
+  }
 }
+
+static u32 copy_stride_to_texels(u32 stride32B, GXTexFmt fmt) noexcept {
+  switch (fmt) {
+  case GX_TF_RGBA8:
+  case GX_CTF_YUVA8:
+  case GX_TF_Z24X8:
+    // 4x4 tiles, 64 bytes/tile (2 x 32B blocks -> 4 texels)
+    return stride32B * 2u;
+  case GX_TF_IA8:
+  case GX_CTF_RA8:
+  case GX_TF_RGB565:
+  case GX_TF_RGB5A3:
+  case GX_CTF_RG8:
+  case GX_CTF_GB8:
+  case GX_TF_Z16:
+  case kGxCtfZ16H:
+  case GX_CTF_Z16L:
+    // 4x4 tiles, 32 bytes/tile (1 x 32B block -> 4 texels)
+    return stride32B * 4u;
+  default:
+    // 4bpp (8x8) and 8bpp (8x4), 32 bytes/tile (1 x 32B block -> 8 texels)
+    return stride32B * 8u;
+  }
+}
+
+void trigger_bp_copy_disp(u32 physAddr, u32 bp52, u32 yScaleRaw) {
+  g_spmBBoxArmed = 0;
+  if (g_gxState.copyDstStride == 0 || g_gxState.dispCopySrc.width <= 0 || g_gxState.dispCopySrc.height <= 0) {
+    return;
+  }
+  const bool scaleInvert = ((bp52 >> 10) & 1u) != 0;
+  if (scaleInvert && yScaleRaw != 0) {
+    g_gxState.dispCopyDstHeight =
+        get_num_xfb_lines_internal(static_cast<u16>(g_gxState.dispCopySrc.height), yScaleRaw);
+  } else {
+    g_gxState.dispCopyDstHeight = static_cast<u16>(g_gxState.dispCopySrc.height);
+  }
+  const GXBool clear = ((bp52 >> 11) & 1u) ? GX_TRUE : GX_FALSE;
+  if (g_discardDraws) {
+    g_copyDispClearOnlyOnce.store(false, std::memory_order_relaxed);
+    g_keepDisplayCopyOnce.store(false, std::memory_order_relaxed);
+    s_lastDisplayCopy = DisplayCopySettings::current();
+  } else if (g_copyDispClearOnlyOnce.exchange(false, std::memory_order_relaxed)) {
+    s_lastDisplayCopy = DisplayCopySettings::current();
+    if (clear) {
+      const auto rect = map_texture_copy_source(s_lastDisplayCopy.src, false).clearRect;
+      const auto clearState = get_copy_clear_state(clear);
+      aurora::gfx::clear_rect(rect, clearState.clearColor, clearState.clearAlpha, clearState.clearDepth,
+                              clearState.clearColorValue, aurora::gx::clear_depth_value());
+    }
+  } else {
+    const bool keep = g_keepDisplayCopyOnce.exchange(false, std::memory_order_relaxed);
+    copy_disp_decoded(clear, keep);
+  }
+  if (auto cb = g_copyDispCallback.load(std::memory_order_acquire)) {
+    cb(physAddr, clear != GX_FALSE);
+  }
+}
+
+void trigger_bp_copy_tex(u32 physAddr, u32 bp52) {
+  if (g_discardDraws) {
+    return;
+  }
+  if (g_gxState.copyDstStride == 0 || g_gxState.dispCopySrc.width <= 0 || g_gxState.dispCopySrc.height <= 0) {
+    return;
+  }
+  const auto slice = aurora::resolve_guest_phys(physAddr);
+  if (slice.ptr == nullptr) {
+    return;
+  }
+  const GXTexFmt fmt = decode_bp52_tex_copy_fmt(bp52, g_gxState.pixelFmt);
+  const bool halfScale = ((bp52 >> 9) & 1u) != 0;
+  const GXBool clear = ((bp52 >> 11) & 1u) ? GX_TRUE : GX_FALSE;
+  g_gxState.texCopySrc = g_gxState.dispCopySrc;
+  g_gxState.texCopySrcRenderSpace = false;
+  g_gxState.texCopyFmt = fmt;
+  g_gxState.texCopyHalfScale = halfScale;
+  const u32 copiedW = std::max<u32>(static_cast<u32>(g_gxState.texCopySrc.width) >> (halfScale ? 1 : 0), 1);
+  const u32 copiedH = std::max<u32>(static_cast<u32>(g_gxState.texCopySrc.height) >> (halfScale ? 1 : 0), 1);
+  const u32 strideTexels = copy_stride_to_texels(g_gxState.copyDstStride, fmt);
+  g_gxState.texCopyDstWidth = static_cast<u16>(std::max<u32>(strideTexels, copiedW));
+  g_gxState.texCopyDstHeight = static_cast<u16>(copiedH);
+  g_statCopies.fetch_add(1, std::memory_order_relaxed);
+  copy_tex_decoded(const_cast<u8*>(slice.ptr), clear);
+  if (auto cb = g_copyTexCallback.load(std::memory_order_acquire)) {
+    const u32 copyBytes = GXGetTexBufferSize(static_cast<u16>(copiedW), static_cast<u16>(copiedH), fmt, GX_FALSE, 0);
+    cb(physAddr, copyBytes);
+  }
+}
+
+}  // namespace aurora::gx

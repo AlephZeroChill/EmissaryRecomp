@@ -316,20 +316,6 @@ void GXLoadTexObj(GXTexObj* obj_, GXTexMapID id) {
   emit_loaded_texobj_metadata(*obj, id);
 }
 
-// The register shadow GXLoadTexObj(obj, id) leaves for the map (tImage0/tMode0, read by the SU flush), without the
-// load: a deferred native draw's texture load is made by the draw worker, on its own shadow (runtime
-// hle/g3d_native.cpp), and the producer that recorded it sets its own shadow with this. Dirty state and bpSent are the
-// job's (the producer's copy has the dirty bits cleared after the draw; bpSent is never read).
-void GXShadowSetTexMap(const GXTexObj* obj_, u32 id) {
-  if (id >= 8)
-    return;
-  GXTexObj_ obj = *reinterpret_cast<const GXTexObj_*>(obj_);
-  SET_REG_FIELD(0, obj.mode0, 8, 24, GXTexMode0Ids[id]);
-  SET_REG_FIELD(0, obj.image0, 8, 24, GXTexImage0Ids[id]);
-  __gx->tImage0[id] = obj.image0;
-  __gx->tMode0[id] = obj.mode0;
-}
-
 u32 GXGetTexBufferSize(u16 width, u16 height, u32 fmt, GXBool mips, u8 maxLod) {
   if (fmt == GX_TF_R8_PC || fmt == GX_TF_RGBA8_PC) {
     const u32 bytesPerPixel = fmt == GX_TF_R8_PC ? 1u : 4u;
@@ -378,6 +364,7 @@ u32 GXGetTexBufferSize(u16 width, u16 height, u32 fmt, GXBool mips, u8 maxLod) {
   case GX_TF_RGBA8:
   case GX_TF_C14X2:
   case GX_TF_Z16:
+  case aurora::gx::kGxCtfZ16H:
   case GX_TF_Z24X8:
   case GX_CTF_RA8:
   case GX_CTF_RG8:

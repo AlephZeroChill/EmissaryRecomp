@@ -1,9 +1,8 @@
 #include "gx_guest_write.h"
 
+#include "gpu_backend.h"
 #include "memory.h"
 #include "runtime_log.h"
-
-#include <aurora/gfx.h>
 
 #include <array>
 #include <cstdio>
@@ -43,6 +42,14 @@ uint64_t GuestWriteGenerationHook(const void* hostPtr, size_t size) noexcept {
         return kUntracked;
     }
     return GenerationForRange(addr, static_cast<uint32_t>(size));
+}
+
+uint64_t GuestFineWriteGenerationHook(const void* hostPtr, size_t size) noexcept {
+    uint32_t addr = 0;
+    if (TooLargeForGuestRange(size) || !HostToGuest(hostPtr, size, addr)) {
+        return kUntracked;
+    }
+    return FineGenerationForRange(addr, static_cast<uint32_t>(size));
 }
 
 void GuestWriteNotifyHook(const void* hostPtr, size_t size) noexcept {
@@ -93,7 +100,37 @@ void InstallAuroraHooks() {
                 "disabled\n");
         return;
     }
-    aurora_set_guest_write_hooks(&GuestWriteGenerationHook, &GuestWriteNotifyHook);
+    GetGpuBackend().SetGuestWriteHooks(&GuestWriteGenerationHook, &GuestFineWriteGenerationHook,
+                                       &GuestWriteNotifyHook);
+    GetGpuBackend().SetGuestRam(const_cast<uint8_t*>(static_cast<const uint8_t*>(g_aliases[0].hostBase)),
+                                static_cast<uint32_t>(g_aliases[0].size),
+                                const_cast<uint8_t*>(static_cast<const uint8_t*>(g_aliases[1].hostBase)),
+                                static_cast<uint32_t>(g_aliases[1].size));
 }
 
 } // namespace GxGuestWrite
+
+bool EfbCopyPagesTouched(uint32_t addr, uint32_t size);
+void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size);
+
+// Single entry point for DMA-class and data-cache host writes into guest RAM (DVD, SDIO, OS cache,
+// locked-cache DMA). Retires overlapping GPU-only EFB copy destinations, bumps write-generation
+// counters for tracked pages (textures and compiled guest display lists), and marks dirty pages for
+// rollback snapshots.
+extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
+    if (size == 0) {
+        return;
+    }
+    if (EfbCopyPagesTouched(addr, size)) {
+        InvalidateEfbCopyDestinationsForRange(addr, size);
+    }
+    const bool texTouched = GxGuestWrite::AnyTexTracked(addr, size);
+    if (texTouched || GxGuestWrite::AnyTracked(addr, size)) {
+        GxGuestWrite::NotifyWrite(addr, size);
+        if (texTouched) {
+            GetGpuBackend().NotifyTexRamWrite();
+        }
+    } else {
+        BrawlDirtyMemory::Mark(addr, size);
+    }
+}

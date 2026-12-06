@@ -279,37 +279,14 @@ struct TexBpRegMapping {
   enum class Kind : uint8_t { Mode0, Mode1, Image0, Image1, Image2, Image3, Tlut } kind;
 };
 
-static std::optional<TexBpRegMapping> decode_tex_bp_reg(u32 regId) {
-  constexpr std::array mode0Ids{0x80u, 0x81u, 0x82u, 0x83u, 0xA0u, 0xA1u, 0xA2u, 0xA3u};
-  constexpr std::array mode1Ids{0x84u, 0x85u, 0x86u, 0x87u, 0xA4u, 0xA5u, 0xA6u, 0xA7u};
-  constexpr std::array image0Ids{0x88u, 0x89u, 0x8Au, 0x8Bu, 0xA8u, 0xA9u, 0xAAu, 0xABu};
-  constexpr std::array image1Ids{0x8Cu, 0x8Du, 0x8Eu, 0x8Fu, 0xACu, 0xADu, 0xAEu, 0xAFu};
-  constexpr std::array image2Ids{0x90u, 0x91u, 0x92u, 0x93u, 0xB0u, 0xB1u, 0xB2u, 0xB3u};
-  constexpr std::array image3Ids{0x94u, 0x95u, 0x96u, 0x97u, 0xB4u, 0xB5u, 0xB6u, 0xB7u};
-  constexpr std::array tlutIds{0x98u, 0x99u, 0x9Au, 0x9Bu, 0xB8u, 0xB9u, 0xBAu, 0xBBu};
-
-  for (u8 i = 0; i < MaxTextures; ++i) {
-    if (regId == mode0Ids[i]) {
-      return TexBpRegMapping{.texMapId = i, .kind = TexBpRegMapping::Kind::Mode0};
-    }
-    if (regId == mode1Ids[i]) {
-      return TexBpRegMapping{.texMapId = i, .kind = TexBpRegMapping::Kind::Mode1};
-    }
-    if (regId == image0Ids[i]) {
-      return TexBpRegMapping{.texMapId = i, .kind = TexBpRegMapping::Kind::Image0};
-    }
-    if (regId == image1Ids[i]) {
-      return TexBpRegMapping{.texMapId = i, .kind = TexBpRegMapping::Kind::Image1};
-    }
-    if (regId == image2Ids[i]) {
-      return TexBpRegMapping{.texMapId = i, .kind = TexBpRegMapping::Kind::Image2};
-    }
-    if (regId == image3Ids[i]) {
-      return TexBpRegMapping{.texMapId = i, .kind = TexBpRegMapping::Kind::Image3};
-    }
-    if (regId == tlutIds[i]) {
-      return TexBpRegMapping{.texMapId = i, .kind = TexBpRegMapping::Kind::Tlut};
-    }
+static std::optional<TexBpRegMapping> decode_tex_bp_reg(u32 regId) noexcept {
+  if ((regId >= 0x80u && regId <= 0x9Bu) || (regId >= 0xA0u && regId <= 0xBBu)) {
+    const u32 bank = regId >= 0xA0u ? 4u : 0u;
+    const u32 off = regId - (bank ? 0xA0u : 0x80u);
+    return TexBpRegMapping{
+        .texMapId = static_cast<u8>(bank + (off & 3u)),
+        .kind = static_cast<TexBpRegMapping::Kind>(off >> 2),
+    };
   }
   return std::nullopt;
 }
@@ -359,128 +336,118 @@ static inline void mark_pipeline_state_dirty() noexcept {
     }                                                                                                                  \
   } while (0)
 
-static bool copy_xf_data(u32 addr, const u8* data, u32 len, bool bigEndian) {
-  if (addr < 0x78) {
-    // Position matrices (0x0000 - 0x0077)
-    u32 mtxIdx = addr / 12;
-    u32 startOffset = addr % 12;
-    // We only support full writes to matrices
-    XF_REQUIRE(mtxIdx < MaxPnMtx, "XF: PosMtx copy oob; mtxIdx={}", mtxIdx);
-    XF_REQUIRE(startOffset == 0 && len == 12, "XF: PosMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    resolve_zfreeze_plane();  // pending zfreeze captures read the position matrices at their solve
-    auto& mtx = g_gxState.pnMtx[mtxIdx].pos;
-    f32* flat = reinterpret_cast<f32*>(&mtx);
-    read_f32_words<12>(flat, data, bigEndian);  // len == 12
-    g_gxState.stateDirty = true;
-    return true;
-  } else if (addr < 0x0F0) {
-    // Texture matrices (0x078-0x0EF)
-    u32 texBase = addr - 0x078;
-    u32 mtxIdx = texBase / 12;
-    u32 startOffset = texBase % 12;
-    XF_REQUIRE(mtxIdx < MaxTexMtx, "XF TexMtx copy oob; mtxIdx={}", mtxIdx);
-    XF_REQUIRE(startOffset == 0 && (len == 8 || len == 12), "XF TexMtx sub-copy unsupported: offs={}, len={}",
-               startOffset, len);
+static void flush_zfreeze_draws_if_pending() noexcept;
 
-    // Determine if 2x4 or 3x4 from count
-    auto& mtx = g_gxState.texMtxs[mtxIdx];
-    f32* flat = reinterpret_cast<f32*>(&mtx);
-    if (len == 12) {
-      read_f32_words<12>(flat, data, bigEndian);
-    } else {
-      read_f32_words<8>(flat, data, bigEndian);  // len == 8
+static bool copy_xf_data(u32 addr, const u8* data, u32 len, bool bigEndian) {
+  if (addr < 0x100) {
+    // Unified position + texture matrix memory (0x0000 - 0x00FF: 10 PosMtx + 10 TexMtx + identity rows).
+    if (addr < 0x78 && len == 12 && (addr % 12) == 0) {
+      flush_zfreeze_draws_if_pending();
+      auto& mtx = g_gxState.pnMtx[addr / 12].pos;
+      read_f32_words<12>(reinterpret_cast<f32*>(&mtx), data, bigEndian);
+      g_gxState.stateDirty = true;
+      return true;
     }
-    g_gxState.stateDirty = true;
-    return true;
-  } else if (addr >= 0x400 && addr < 0x45A) {
-    // Normal matrices (0x400-0x459)
-    u32 nrmBase = addr - 0x400;
-    u32 mtxIdx = nrmBase / 9;
-    u32 startOffset = nrmBase % 9;
-    // We only support full writes to matrices
-    XF_REQUIRE(mtxIdx < MaxPnMtx, "XF: NrmMtx copy oob; mtxIdx={}", mtxIdx);
-    XF_REQUIRE(startOffset == 0 && len == 9, "XF: NrmMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    auto& mtx = g_gxState.pnMtx[mtxIdx].nrm;
-    f32* flat = reinterpret_cast<f32*>(&mtx);
-    f32 words[9];  // len == 9: rows of 3 into the 3x4 rows
-    read_f32_words<9>(words, data, bigEndian);
-    for (u32 row = 0; row < 3; ++row) {
-      for (u32 col = 0; col < 3; ++col) {
-        flat[row * 4 + col] = words[row * 3 + col];
+    if (addr >= 0x78 && addr < 0x0FC && (len == 8 || len == 12) && ((addr - 0x78) % 12) == 0) {
+      auto& mtx = g_gxState.texMtxs[(addr - 0x78) / 12];
+      f32* flat = reinterpret_cast<f32*>(&mtx);
+      if (len == 12) {
+        read_f32_words<12>(flat, data, bigEndian);
+      } else {
+        read_f32_words<8>(flat, data, bigEndian);
+      }
+      g_gxState.stateDirty = true;
+      return true;
+    }
+    // General arbitrary sub-copy / cross-matrix burst across XF matrix memory.
+    if (addr < 0x78) {
+      flush_zfreeze_draws_if_pending();
+    }
+    for (u32 i = 0; i < len; ++i) {
+      const u32 w = addr + i;
+      const f32 val = read_f32(data + i * 4, bigEndian);
+      if (w < 0x78) {
+        f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[w / 12].pos);
+        flat[w % 12] = val;
+      } else if (w < 0x0FC) {
+        const u32 tb = w - 0x78;
+        f32* flat = reinterpret_cast<f32*>(&g_gxState.texMtxs[tb / 12]);
+        flat[tb % 12] = val;
       }
     }
     g_gxState.stateDirty = true;
     return true;
-  } else if (addr >= 0x500 && addr < 0x5F0) {
-    // Post-transform texture matrices (0x500-0x5EF)
-    u32 ptBase = addr - 0x500;
-    u32 mtxIdx = ptBase / 12;
-    u32 startOffset = ptBase % 12;
-    XF_REQUIRE(mtxIdx < MaxPTTexMtx, "XF: PTTexMtx copy oob; mtxIdx={}", mtxIdx);
-    XF_REQUIRE(startOffset == 0 && len == 12, "XF: PTTexMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    auto& mtx = g_gxState.ptTexMtxs[mtxIdx];
-    f32* flat = reinterpret_cast<f32*>(&mtx);
-    read_f32_words<12>(flat, data, bigEndian);  // startOffset == 0, len == 12
+  } else if (addr >= 0x400 && addr < 0x460) {
+    // Normal matrices (0x400-0x459: 10 x 3x3)
+    const u32 nrmBase = addr - 0x400;
+    if (nrmBase < 0x5A && (nrmBase % 9) == 0 && len == 9) {
+      auto& mtx = g_gxState.pnMtx[nrmBase / 9].nrm;
+      f32* flat = reinterpret_cast<f32*>(&mtx);
+      f32 words[9];
+      read_f32_words<9>(words, data, bigEndian);
+      for (u32 row = 0; row < 3; ++row) {
+        for (u32 col = 0; col < 3; ++col) {
+          flat[row * 4 + col] = words[row * 3 + col];
+        }
+      }
+      g_gxState.stateDirty = true;
+      return true;
+    }
+    for (u32 i = 0; i < len; ++i) {
+      const u32 w = nrmBase + i;
+      if (w >= 0x5A) break;
+      const u32 mtxIdx = w / 9;
+      const u32 elem = w % 9;
+      f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[mtxIdx].nrm);
+      flat[(elem / 3) * 4 + (elem % 3)] = read_f32(data + i * 4, bigEndian);
+    }
+    g_gxState.stateDirty = true;
+    return true;
+  } else if (addr >= 0x500 && addr < 0x600) {
+    // Post-transform texture matrices (0x500-0x5EF: 20 x 3x4, 0x5F0-0x5FF identity)
+    const u32 ptBase = addr - 0x500;
+    if (ptBase < 0xF0 && (ptBase % 12) == 0 && len == 12) {
+      auto& mtx = g_gxState.ptTexMtxs[ptBase / 12];
+      read_f32_words<12>(reinterpret_cast<f32*>(&mtx), data, bigEndian);
+      g_gxState.stateDirty = true;
+      return true;
+    }
+    for (u32 i = 0; i < len; ++i) {
+      const u32 w = ptBase + i;
+      if (w >= 0xF0) break;
+      f32* flat = reinterpret_cast<f32*>(&g_gxState.ptTexMtxs[w / 12]);
+      flat[w % 12] = read_f32(data + i * 4, bigEndian);
+    }
     g_gxState.stateDirty = true;
     return true;
   } else if (addr >= 0x600 && addr < 0x680) {
-    // Lights (0x600-0x67F) - 8 lights, 16 values each
-    u32 lightBase = addr - 0x600;
-    u32 lightIdx = lightBase / 0x10;
-    u32 startOffset = lightBase % 0x10;
-    XF_REQUIRE(lightIdx < GX::MaxLights, "XF: Light copy oob; lightIdx={}", lightIdx);
-    XF_REQUIRE(startOffset + len <= 0x10,
-               "XF: Light copy that crosses across light boundaries unsupported: offs={}, len={}", startOffset, len);
-    auto& light = g_gxState.lights[lightIdx];
-    for (u32 i = 0; i < len; i++) {
-      u32 field = startOffset + i;
-      f32 val = read_f32(data + i * 4, bigEndian);
-      u32 ival = read_u32(data + i * 4, bigEndian);
+    // Lights (0x600-0x67F) - 8 lights, 16 values each (allow cross-light bursts)
+    for (u32 i = 0; i < len; ++i) {
+      const u32 w = (addr - 0x600) + i;
+      if (w >= 0x80) break;
+      const u32 lightIdx = w / 0x10;
+      const u32 field = w % 0x10;
+      auto& light = g_gxState.lights[lightIdx];
+      const f32 val = read_f32(data + i * 4, bigEndian);
+      const u32 ival = read_u32(data + i * 4, bigEndian);
       switch (field) {
-      case 3: // Color (packed u32)
-        light.color = unpack_color(ival);
-        break;
-      case 4:
-        light.cosAtt[0] = val;
-        break; // a0
-      case 5:
-        light.cosAtt[1] = val;
-        break; // a1
-      case 6:
-        light.cosAtt[2] = val;
-        break; // a2
-      case 7:
-        light.distAtt[0] = val;
-        break; // k0
-      case 8:
-        light.distAtt[1] = val;
-        break; // k1
-      case 9:
-        light.distAtt[2] = val;
-        break; // k2
-      case 10:
-        light.pos[0] = val;
-        break; // px
-      case 11:
-        light.pos[1] = val;
-        break; // py
-      case 12:
-        light.pos[2] = val;
-        break; // pz
-      case 13:
-        light.dir[0] = val;
-        break; // nx
-      case 14:
-        light.dir[1] = val;
-        break; // ny
-      case 15:
-        light.dir[2] = val;
-        break; // nz
-      default:
-        break; // padding (0-2)
+      case 3: light.color = unpack_color(ival); break;
+      case 4: light.cosAtt[0] = val; break;
+      case 5: light.cosAtt[1] = val; break;
+      case 6: light.cosAtt[2] = val; break;
+      case 7: light.distAtt[0] = val; break;
+      case 8: light.distAtt[1] = val; break;
+      case 9: light.distAtt[2] = val; break;
+      case 10: light.pos[0] = val; break;
+      case 11: light.pos[1] = val; break;
+      case 12: light.pos[2] = val; break;
+      case 13: light.dir[0] = val; break;
+      case 14: light.dir[1] = val; break;
+      case 15: light.dir[2] = val; break;
+      default: break;
       }
+      g_gxState.preparedLightsDirtyMask |= static_cast<u8>(1u << lightIdx);
     }
-    g_gxState.preparedLightsDirty = true;
     g_gxState.stateDirty = true;
     return true;
   }
@@ -497,11 +464,11 @@ static void apply_xf_viewport() {
   const f32 oz = vp[5];
   const f32 width = sx * 2.0f;
   const f32 height = -sy * 2.0f;
-  constexpr f32 z24Scale = 16777216.0f;
+  constexpr f32 z24Scale = 16777215.0f;
 
   set_logical_viewport({
-      .left = ox - 340.0f - width / 2.0f,
-      .top = oy - 340.0f - height / 2.0f,
+      .left = ox - 342.0f - width / 2.0f,
+      .top = oy - 342.0f - height / 2.0f,
       .width = width,
       .height = height,
       .znear = (oz - sz) / z24Scale,
@@ -515,7 +482,7 @@ static float g_spmProjWiden = 1.f;  // the horizontal factor the current project
 float g_spmScreenWiden = 1.f;        // the same for the last screen-sized 16:9 view (texture copies use it)
 
 static void apply_xf_projection() {
-  resolve_zfreeze_plane();  // pending zfreeze captures read g_spmProjWiden, set below, at their solve
+  flush_zfreeze_draws_if_pending();  // snapshot any pending draws before mutating g_spmProjWiden
   const auto& raw = g_gxState.xfProjection;
   auto& proj = g_gxState.proj;
   proj = {};
@@ -580,6 +547,8 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian);
 static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian);
 static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndian);
 static bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian);
+static u32 vtx_size_pure(GXVtxFmt fmt);
+static bool submit_compiled_draw_list_guest(std::unique_lock<std::recursive_mutex>& gpuLock, const u8* data, u32 size);
 
 // NSMBW: time spent decoding GX commands (and waiting for the renderer lock first), and draws
 // decoded, for the runtime's NSMBW_LOG_FPS breakdown.
@@ -710,25 +679,19 @@ static void note_decode_off_gx_thread(const char* where) {
     std::fprintf(stderr, "[aurora] [gxthread] decoded state written off the GX thread: %s\n", where);
 }
 
-uint32_t process(const u8* data, u32 size, bool bigEndian) {
-  ZoneScoped;
-  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
-    note_decode_off_gx_thread("process");
+static void split_staging_releasing_lock(std::unique_lock<std::recursive_mutex>& gpuLock) {
+  const bool held = gpuLock.owns_lock();
+  if (held) gpuLock.unlock();
+  {
+    const worker::BatchLockRelease release;
+    gfx::split_staging_batch();
   }
-  ProcessTimer timer;
-  // Everything decoded here mutates renderer state (GX state, the recorded command lists and the mapped staging buffers), so take the renderer GPU mutex once for the whole drain rather than once per draw command.
-  // Only a contended acquire is timed: process() runs ~20k times a frame in SPM gn3_12, and two clock reads per call cost ~0.8 ms.
-  // The GX thread holds it across its whole batch already (worker::holds_batch_lock): no recursive re-lock per call.
-  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);
-  if (!worker::holds_batch_lock() && !gpuLock.try_lock()) {
-    const auto lockStart = StatTiming() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    gpuLock.lock();
-    if (StatTiming()) {
-      g_statLockNanos.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lockStart).count(),
-          std::memory_order_relaxed);
-    }
-  }
+  if (held) gpuLock.lock();
+}
+
+static uint32_t process_internal(std::unique_lock<std::recursive_mutex>& gpuLock, const u8* data, u32 size,
+                                 bool bigEndian, bool streaming, u32 dlDepth, bool& stagingFull) {
+  stagingFull = false;
   const ZFreezeRunEnd zfreezeRunEnd;  // the recorded draws point into `data`, which outlives only this call
   u32 pos = 0;
 
@@ -737,9 +700,11 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     u8 cmd = data[pos++];
     u8 opcode = cmd & CP_OPCODE_MASK;
     // Log.warn("Processing opcode {:02x} at pos {} (size {})", opcode, pos - 1, size);
-    // Any command but a draw (or a NOP) ends the run of draws the zfreeze reference was recorded from: it may change
-    // what their capture reads.
-    if (s_zFreezeDrawCount != 0 && opcode != CP_CMD_NOP && !is_draw_cmd(cmd)) UNLIKELY {
+    // Only flush pending zfreeze draws before commands that can mutate vertex/matrix/projection/zFreeze state;
+    // texture, TEV, blend, and indirect BP writes and INDX B/C/D loads do not affect captured vertex positions.
+    if (s_zFreezeDrawCount != 0 && opcode != CP_CMD_NOP && !is_draw_cmd(cmd) &&
+        opcode != CP_CMD_LOAD_INDX_B && opcode != CP_CMD_LOAD_INDX_C && opcode != CP_CMD_LOAD_INDX_D &&
+        (opcode != CP_CMD_LOAD_BP_REG || (pos < size && data[pos] == 0x00u))) UNLIKELY {
       flush_zfreeze_draws();
     }
 
@@ -748,7 +713,11 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
       continue;
 
     case CP_CMD_LOAD_BP_REG: {
+      if (streaming && pos + 4 > size) UNLIKELY {
+        return commandStart;
+      }
       CHECK(pos + 4 <= size, "BP reg read overrun");
+      if (pos + 4 > size) UNLIKELY return size;
       u32 value = read_u32(data + pos, bigEndian);
       pos += 4;
       const bool wasDirty = g_gxState.stateDirty;
@@ -758,7 +727,11 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     }
 
     case CP_CMD_LOAD_CP_REG: {
+      if (streaming && pos + 5 > size) UNLIKELY {
+        return commandStart;
+      }
       CHECK(pos + 5 <= size, "CP reg read overrun");
+      if (pos + 5 > size) UNLIKELY return size;
       u8 addr = data[pos++];
       u32 value = read_u32(data + pos, bigEndian);
       pos += 4;
@@ -769,6 +742,12 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     }
 
     case CP_CMD_LOAD_XF_REG: {
+      if (streaming) {
+        if (pos + 4 > size) UNLIKELY return commandStart;
+        const u32 header = read_u32(data + pos, bigEndian);
+        const u32 count = ((header >> 16) & 0xFFFF) + 1;
+        if (size - pos < 4u + count * 4u) UNLIKELY return commandStart;
+      }
       const bool wasDirty = g_gxState.stateDirty;
       const u32 start = pos;
       handle_xf(data, pos, size, bigEndian);
@@ -786,7 +765,11 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     case CP_CMD_LOAD_INDX_C:
     case CP_CMD_LOAD_INDX_D: {
       ZoneScopedN("LOAD_INDX");
+      if (streaming && pos + 4 > size) UNLIKELY {
+        return commandStart;
+      }
       CHECK(pos + 4 <= size, "indexed XF read overrun");
+      if (pos + 4 > size) UNLIKELY return size;
       const u32 value = read_u32(data + pos, bigEndian);
       pos += 4;
       handle_load_indx(opcode, value, bigEndian);
@@ -794,10 +777,49 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     }
 
     case CP_CMD_CALL_DL: {
-      // Call display list: 8 bytes (address + size)
+      // Call display list: 8 bytes (physical address + byte size)
+      if (streaming && pos + 8 > size) UNLIKELY {
+        return commandStart;
+      }
       CHECK(pos + 8 <= size, "call DL read overrun");
-      Log.warn("Ignoring nested GX_CMD_CALL_DL");
+      if (pos + 8 > size) UNLIKELY return size;
+      const u32 dlAddr = read_u32(data + pos, bigEndian);
+      const u32 dlSize = read_u32(data + pos + 4, bigEndian);
       pos += 8;
+      if (dlDepth >= 8 || dlSize == 0) UNLIKELY {
+        break;
+      }
+      const auto slice = aurora::resolve_guest_phys(dlAddr);
+      if (slice.ptr == nullptr || slice.remaining == 0) UNLIKELY {
+        static u32 invalidDlLogCount = 0;
+        if (invalidDlLogCount++ < 16) {
+          Log.warn("Ignoring GX_CMD_CALL_DL with unmapped address 0x{:08X} (size {})", dlAddr, dlSize);
+        }
+        break;
+      }
+      const u32 clampedSize = std::min<u32>(dlSize, slice.remaining);
+      struct ReplayScope {
+        bool prev = g_replayingDisplayList;
+        ReplayScope() { g_replayingDisplayList = true; }
+        ~ReplayScope() { g_replayingDisplayList = prev; }
+      } replayScope;
+      if (submit_compiled_draw_list_guest(gpuLock, slice.ptr, clampedSize)) {
+        break;
+      }
+      u32 dlOff = 0;
+      while (dlOff < clampedSize) {
+        bool dlStagingFull = false;
+        const u32 consumed =
+            process_internal(gpuLock, slice.ptr + dlOff, clampedSize - dlOff, true, false, dlDepth + 1, dlStagingFull);
+        dlOff += consumed;
+        if (dlOff < clampedSize) {
+          if (dlStagingFull) {
+            split_staging_releasing_lock(gpuLock);
+            continue;
+          }
+          break;
+        }
+      }
       break;
     }
 
@@ -806,6 +828,7 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
       ++g_arrayUploadEpoch;
       for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
         g_gxState.arrays[i].cachedRange = {};
+        g_gxState.arrays[i].uploadedSize = 0;
       }
       // A merged draw retains its previous array uploads. Force a new draw so
       // handle_draw_unmerged observes the invalidation and uploads fresh data.
@@ -824,9 +847,18 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     default:
       // Draw commands occupy the full 0x80-0xBF range.
       if (is_draw_cmd(cmd)) {
+        if (streaming) {
+          if (pos + 2 > size) UNLIKELY return commandStart;
+          const u16 vtxCount = read_u16(data + pos, bigEndian);
+          const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
+          const u32 vtxSize = g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : vtx_size_pure(fmt);
+          const u64 needBytes = 2ull + static_cast<u64>(vtxCount) * vtxSize;
+          if (static_cast<u64>(size - pos) < needBytes) UNLIKELY return commandStart;
+        }
         try {
           if (!handle_draw(cmd, data, pos, size, bigEndian)) return size;
         } catch (const gfx::StagingBatchFull&) {
+          stagingFull = true;
           return commandStart;
         }
       } else {
@@ -851,6 +883,131 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     }
   }
   return size;
+}
+
+static void acquire_gpu_lock_timed(std::unique_lock<std::recursive_mutex>& gpuLock) {
+  if (!worker::holds_batch_lock() && !gpuLock.try_lock()) {
+    const auto lockStart = StatTiming() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    gpuLock.lock();
+    if (StatTiming()) {
+      g_statLockNanos.fetch_add(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lockStart).count(),
+          std::memory_order_relaxed);
+    }
+  }
+}
+
+uint32_t process(const u8* data, u32 size, bool bigEndian) {
+  ZoneScoped;
+  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
+    note_decode_off_gx_thread("process");
+  }
+  ProcessTimer timer;
+  // Everything decoded here mutates renderer state (GX state, the recorded command lists and the mapped staging buffers), so take the renderer GPU mutex once for the whole drain rather than once per draw command.
+  // Only a contended acquire is timed: process() runs ~20k times a frame in SPM gn3_12, and two clock reads per call cost ~0.8 ms.
+  // The GX thread holds it across its whole batch already (worker::holds_batch_lock): no recursive re-lock per call.
+  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);
+  acquire_gpu_lock_timed(gpuLock);
+  bool stagingFull = false;
+  return process_internal(gpuLock, data, size, bigEndian, false, 0, stagingFull);
+}
+
+static std::vector<u8> s_streamCarry;
+
+void reset_stream_carry() noexcept { s_streamCarry.clear(); }
+
+void process_stream(const u8* data, u32 size) {
+  ZoneScoped;
+  if (data == nullptr || size == 0) {
+    return;
+  }
+  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
+    note_decode_off_gx_thread("process_stream");
+  }
+  ProcessTimer timer;
+  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);
+  acquire_gpu_lock_timed(gpuLock);
+  auto drain_stream_buffer = [&](const u8* buf, u32 len) -> u32 {
+    u32 off = 0;
+    while (off < len) {
+      bool stagingFull = false;
+      const u32 consumed = process_internal(gpuLock, buf + off, len - off, true, true, 0, stagingFull);
+      off += consumed;
+      if (off < len) {
+        if (stagingFull) {
+          split_staging_releasing_lock(gpuLock);
+          continue;
+        }
+        break;
+      }
+    }
+    return off;
+  };
+  if (s_streamCarry.empty()) {
+    const u32 off = drain_stream_buffer(data, size);
+    if (off < size) UNLIKELY {
+      s_streamCarry.assign(data + off, data + size);
+    }
+    return;
+  }
+  // Fast path: finish just the single split command in s_streamCarry, then decode the rest of `data` in-place
+  // instead of copying the entire incoming 2-8 KiB chunk into s_streamCarry on every chunk boundary.
+  auto fixed_carry_packet_size = [&](u32 availTotal) -> u32 {
+    const u8 op = s_streamCarry[0] & CP_OPCODE_MASK;
+    switch (op) {
+    case CP_CMD_LOAD_BP_REG: return 5u;
+    case CP_CMD_LOAD_CP_REG: return 6u;
+    case CP_CMD_LOAD_INDX_A:
+    case CP_CMD_LOAD_INDX_B:
+    case CP_CMD_LOAD_INDX_C:
+    case CP_CMD_LOAD_INDX_D: return 5u;
+    case CP_CMD_CALL_DL: return 9u;
+    case CP_CMD_LOAD_XF_REG: {
+      if (availTotal < 5u) return 0u;
+      u8 hdr[5];
+      const u32 have = static_cast<u32>(s_streamCarry.size());
+      const u32 fromCarry = std::min(have, 5u);
+      std::memcpy(hdr, s_streamCarry.data(), fromCarry);
+      if (fromCarry < 5u) std::memcpy(hdr + fromCarry, data, 5u - fromCarry);
+      const u32 count = static_cast<u32>(read_u16(hdr + 1, true)) + 1u;
+      return 5u + count * 4u;
+    }
+    default:
+      return 0u;
+    }
+  };
+  const u32 carrySize = static_cast<u32>(s_streamCarry.size());
+  const u32 pktSize = fixed_carry_packet_size(carrySize + size);
+  if (pktSize > carrySize && pktSize - carrySize <= size) {
+    const u32 take = pktSize - carrySize;
+    s_streamCarry.insert(s_streamCarry.end(), data, data + take);
+    const u32 off = drain_stream_buffer(s_streamCarry.data(), pktSize);
+    if (off >= pktSize) {
+      s_streamCarry.clear();
+      if (take < size) {
+        const u32 rem = size - take;
+        const u32 remOff = drain_stream_buffer(data + take, rem);
+        if (remOff < rem) UNLIKELY {
+          s_streamCarry.assign(data + take + remOff, data + size);
+        }
+      }
+      return;
+    }
+    if (off > 0) {
+      s_streamCarry.erase(s_streamCarry.begin(), s_streamCarry.begin() + off);
+    }
+    data += take;
+    size -= take;
+    if (size == 0) return;
+  }
+  s_streamCarry.insert(s_streamCarry.end(), data, data + size);
+  const u32 total = static_cast<u32>(s_streamCarry.size());
+  const u32 off = drain_stream_buffer(s_streamCarry.data(), total);
+  if (off >= total) {
+    s_streamCarry.clear();
+  } else if (off > 0) {
+    s_streamCarry.erase(s_streamCarry.begin(), s_streamCarry.begin() + off);
+  }
 }
 
 // Helper to extract bit fields from a 32-bit register
@@ -903,7 +1060,9 @@ static void handle_bp(u32 value, bool bigEndian) {
     }
     const u32 merged = (g_gxState.bpRegCache[regId] & ~ssMask) | (value & ssMask);
     value = (regId << 24) | (merged & 0x00FFFFFF);
-    if (g_gxState.bpRegCache[regId] == value) return;
+    const bool isTriggerReg = regId == 0x65 || regId == 0x66 || regId == 0x52 || regId == 0x55 || regId == 0x56 ||
+                              regId == 0x45 || regId == 0x47 || regId == 0x48;
+    if (!isTriggerReg && g_gxState.bpRegCache[regId] == value) return;
     g_gxState.bpRegCache[regId] = value;
   }
   // TEV color combiner stages (0xC0, 0xC2, 0xC4, ... 0xDE)
@@ -1178,10 +1337,8 @@ static void handle_bp(u32 value, bool bigEndian) {
     bool subtract = bp_get(value, 1, 11) != 0;
     g_gxState.blendOp = static_cast<GXLogicOp>(bp_get(value, 4, 12));
 
-    if (subtract) {
-      g_gxState.blendMode = GX_BM_SUBTRACT;
-    } else if (blendEn) {
-      g_gxState.blendMode = GX_BM_BLEND;
+    if (blendEn) {
+      g_gxState.blendMode = subtract ? GX_BM_SUBTRACT : GX_BM_BLEND;
     } else if (logicEn) {
       g_gxState.blendMode = GX_BM_LOGIC;
     } else {
@@ -1212,6 +1369,14 @@ static void handle_bp(u32 value, bool bigEndian) {
   case 0x44:
     g_gxState.fieldMask = value & 0x3u;
     break;
+  case 0x45:
+    // PE_DONE (draw done marker)
+    break;
+  case 0x47:
+  case 0x48:
+    // PE_TOKEN_ID / PE_TOKEN_INT_ID
+    g_gxState.peToken = static_cast<u16>(value & 0xFFFFu);
+    break;
 
   // Bounding box clear/update registers (0x55, 0x56)
   case 0x55:
@@ -1233,18 +1398,45 @@ static void handle_bp(u32 value, bool bigEndian) {
     break;
   }
 
-  // TLUT load address / execute (0x64, 0x65)
+  // TLUT load address / execute (0x64, 0x65) and texture cache invalidate (0x66)
   case 0x64:
     break;
   case 0x65: {
-    const auto idx = bp_get(value, 10, 0);
-    if (idx < MaxTluts) {
-      auto& slot = g_gxState.loadedTluts[idx];
+    const u32 tmemOff = bp_get(value, 10, 0);
+    const u32 lineCount = bp_get(value, 11, 10);
+    if (tmemOff < MaxTluts) {
+      auto& slot = g_gxState.loadedTluts[tmemOff];
       slot.loadTlut0 = g_gxState.bpRegCache[0x64];
       slot.numEntries = static_cast<u16>(bp_get(value, 10, 10) + 1);
     }
+    const u32 srcPhys = (g_gxState.bpRegCache[0x64] & 0x00FFFFFFu) << 5;
+    if (srcPhys != 0 && lineCount != 0) {
+      const auto slice = aurora::resolve_guest_phys(srcPhys);
+      if (slice.ptr != nullptr) {
+        auto& tmemSlot = g_gxState.tmemTluts[tmemOff];
+        tmemSlot.data = slice.ptr;
+        tmemSlot.numEntries = static_cast<u16>(std::min<u32>(lineCount * 16u, slice.remaining / 2u));
+        if (g_gxState.tmemSnapshot) {
+          const u32 tmemByteOff = tmemOff << 9;
+          const u32 copyBytes = std::min<u32>(static_cast<u32>(tmemSlot.numEntries) * 2u,
+                                              tmemByteOff < (1024u * 1024u) ? (1024u * 1024u) - tmemByteOff : 0u);
+          if (copyBytes != 0) {
+            std::memcpy(g_gxState.tmemSnapshot.get() + tmemByteOff, slice.ptr, copyBytes);
+          }
+        }
+        ++tmemSlot.revision;
+        if (tmemSlot.revision == 0) tmemSlot.revision = 1;
+        ++g_gxState.tlutLoadRevision;
+        if (g_gxState.tlutLoadRevision == 0) g_gxState.tlutLoadRevision = 1;
+        g_gxState.texMapDirtyMask = 0xFFu;
+        g_gxState.stateDirty = true;
+      }
+    }
     break;
   }
+  case 0x66:
+    invalidate_static_texture_cache();
+    break;
   case 0x68:
     g_gxState.fieldMode = value & 0x1u;
     break;
@@ -1342,6 +1534,7 @@ static void handle_bp(u32 value, bool bigEndian) {
   case 0xF1: {
     const u32 fogFunc = bp_get(value, 3, 21);
     const u32 fogProj = bp_get(value, 1, 20);
+    const GXFogType prevFogType = g_gxState.fog.type;
     GXFogType fogType = static_cast<GXFogType>(fogFunc | (fogProj << 3));
     g_gxState.fog.type = fogType;
     // Decode C parameter (same partial float encoding as A)
@@ -1350,7 +1543,11 @@ static void handle_bp(u32 value, bool bigEndian) {
     u32 c_sign = bp_get(value, 1, 19);
     u32 c_bits = (c_sign << 31) | (c_exp << 23) | (c_mant << 12);
     std::memcpy(&g_gxState.fog.c, &c_bits, sizeof(g_gxState.fog.c));
-    mark_pipeline_state_dirty();
+    if (fogType != prevFogType) {
+      mark_pipeline_state_dirty();
+    } else {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1453,6 +1650,8 @@ static void handle_bp(u32 value, bool bigEndian) {
     auto& packedColumn = column == 0 ? info.mtx.m0 : (column == 1 ? info.mtx.m1 : info.mtx.m2);
     packedColumn.x = static_cast<float>(col0) / 1024.0f;
     packedColumn.y = static_cast<float>(col1) / 1024.0f;
+    info.rawMantissa[column][0] = col0;
+    info.rawMantissa[column][1] = col1;
 
     // Accumulate the indirect matrix scale exponent. The SDK writes two bits per column, but the
     // hardware ignores the third column's top bit, leaving 5 bits for adjScale = scaleExp + 17.
@@ -1516,12 +1715,18 @@ static void handle_bp(u32 value, bool bigEndian) {
     g_gxState.dispCopySrc.height = static_cast<int32_t>(bp_get(value, 10, 10) + 1u);
     break;
   }
+  case 0x4B: {
+    g_gxState.copyDstPhys = (value & 0x00FFFFFFu) << 5;
+    break;
+  }
   case 0x4D: {
-    g_gxState.dispCopyDstWidth = static_cast<u16>(((bp_get(value, 10, 0) << 5) + 31u) >> 1);
+    g_gxState.copyDstStride = static_cast<u16>(bp_get(value, 10, 0));
+    g_gxState.dispCopyDstWidth = static_cast<u16>(bp_get(value, 10, 0) << 4);
     break;
   }
   case 0x4E: {
     const u32 iScale = bp_get(value, 9, 0);
+    g_gxState.dispCopyYScaleRaw = iScale;
     if (iScale != 0) {
       g_gxState.dispCopyYScale = 256.f / static_cast<float>(iScale);
     }
@@ -1561,10 +1766,16 @@ static void handle_bp(u32 value, bool bigEndian) {
   }
   case 0x52: {
     g_gxState.copyClamp = static_cast<GXFBClamp>(bp_get(value, 2, 0));
-    g_gxState.texCopyFmt = static_cast<GXTexFmt>(bp_get(value, 4, 3));
+    g_gxState.texCopyFmt = decode_bp52_tex_copy_fmt(value, g_gxState.pixelFmt);
     g_gxState.dispCopyGamma = static_cast<GXGamma>(bp_get(value, 2, 7));
     g_gxState.texCopyHalfScale = bp_get(value, 1, 9) != 0;
     g_gxState.dispCopyFrame2Field = bp_get(value, 2, 12);
+    const bool copyToXfb = bp_get(value, 1, 14) != 0;
+    if (copyToXfb) {
+      trigger_bp_copy_disp(g_gxState.copyDstPhys, value, g_gxState.dispCopyYScaleRaw);
+    } else {
+      trigger_bp_copy_tex(g_gxState.copyDstPhys, value);
+    }
     break;
   }
   case 0x53: {
@@ -1587,26 +1798,49 @@ static void handle_bp(u32 value, bool bigEndian) {
   case 0xEA:
   case 0xEB:
   case 0xEC:
-  case 0xED:
-    g_gxState.fogRange[regId - 0xE8] = value & 0x00FFFFFFu;
-    mark_pipeline_state_dirty();
+  case 0xED: {
+    const u32 slot = regId - 0xE8;
+    const u32 prev = g_gxState.fogRange[slot];
+    const u32 next = value & 0x00FFFFFFu;
+    g_gxState.fogRange[slot] = next;
+    // Only fogRange[0] bit 10 (range adjust enable) feeds PipelineConfig.
+    if (slot == 0 && ((prev ^ next) & (1u << 10)) != 0) {
+      mark_pipeline_state_dirty();
+    } else {
+      g_gxState.stateDirty = true;
+    }
     break;
+  }
 
   default:
     if (const auto mapping = decode_tex_bp_reg(regId); mapping.has_value()) {
       auto& slot = g_gxState.loadedTextures[mapping->texMapId];
+      auto update_hw_mips_flag = [](GXTexObj_& obj) {
+        const u32 mf = bp_get(obj.mode0, 3, 5) & 3u;
+        if (mf != 0u || bp_get(obj.mode1, 8, 8) != 0u) {
+          obj.flags |= 1u;
+        } else {
+          obj.flags &= ~1u;
+        }
+      };
       bool changed = false;
       switch (mapping->kind) {
       case TexBpRegMapping::Kind::Mode0:
         changed = slot.mode0 != value;
         if (changed) {
           slot.mode0 = value;
+          if (slot.texObjId == 0) {
+            update_hw_mips_flag(slot);
+          }
         }
         break;
       case TexBpRegMapping::Kind::Mode1:
         changed = slot.mode1 != value;
         if (changed) {
           slot.mode1 = value;
+          if (slot.texObjId == 0) {
+            update_hw_mips_flag(slot);
+          }
         }
         break;
       case TexBpRegMapping::Kind::Image0:
@@ -1618,14 +1852,40 @@ static void handle_bp(u32 value, bool bigEndian) {
           slot.mFormat = gfx::InvalidTextureFormat;
         }
         break;
-      case TexBpRegMapping::Kind::Image3:
+      case TexBpRegMapping::Kind::Image3: {
+        const u32 phys = (value & 0x00FFFFFFu) << 5;
+        if (phys != 0) {
+          const auto slice = aurora::resolve_guest_phys(phys);
+          if (slice.ptr != nullptr) {
+            const bool wasHw = (slot.texObjId == 0);
+            changed = slot.image3 != value || slot.data != slice.ptr || !wasHw ||
+                      slot.mWidth != 0 || slot.mHeight != 0 || slot.mFormat != gfx::InvalidTextureFormat;
+            slot.image3 = value;
+            slot.data = slice.ptr;
+            slot.mWidth = 0;
+            slot.mHeight = 0;
+            slot.mFormat = gfx::InvalidTextureFormat;
+            slot.texObjId = 0;
+            slot.texDataVersion = 0;
+            slot.set_no_cache(false);
+            update_hw_mips_flag(slot);
+            break;
+          }
+        }
         changed = slot.image3 != value;
         if (changed) {
           slot.image3 = value;
         }
         break;
+      }
       case TexBpRegMapping::Kind::Tlut:
-        // TLUT region's TMEM offset
+        if (slot.texObjId == 0) {
+          const auto hwTlut = static_cast<GXTlut>(0x80000000u | (value & 0x0FFFu));
+          changed = slot.tlut != hwTlut;
+          if (changed) {
+            slot.tlut = hwTlut;
+          }
+        }
         break;
       case TexBpRegMapping::Kind::Image1:
       case TexBpRegMapping::Kind::Image2:
@@ -1633,6 +1893,7 @@ static void handle_bp(u32 value, bool bigEndian) {
         break;
       }
       if (changed) {
+        g_gxState.texMapDirtyMask |= static_cast<u8>(1u << mapping->texMapId);
         g_gxState.stateDirty = true;
       }
     } else {
@@ -1664,46 +1925,6 @@ extern "C" void GXApplyBPReg(u8 reg, u32 value) {
     return;
   }
   apply_bp_word(word);
-}
-
-// A display list of BP and CP register writes and NOP padding only (big-endian; the native nw4r g3d path's material
-// lists: TEV, pixel, TEV colour, indirect matrix; a shape's vertex formats), each write applied exactly as process()
-// applies it (handle_bp, handle_cp), without process()'s renderer lock and per-command dispatch, as the runtime applies
-// the guest FIFO's BP writes (GXApplyBPReg): state writes of the decoded GX state only (the caller's lists hold no
-// copy or clear trigger). GXCallStateDisplayList calls it after GXCallDisplayList's prelude (the FIFO drained first, so
-// the order stays the same).
-void apply_state_display_list(const u8* data, u32 size) {
-  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
-    note_decode_off_gx_thread("state display list");
-  }
-  ProcessTimer timer;
-  struct ReplayScope {  // as process_display_list (handle_bp reads it)
-    bool prev = g_replayingDisplayList;
-    ReplayScope() { g_replayingDisplayList = true; }
-    ~ReplayScope() { g_replayingDisplayList = prev; }
-  } replayScope;
-  u32 pos = 0;
-  while (pos < size) {
-    const u8 cmd = data[pos++];
-    const u8 opcode = cmd & CP_OPCODE_MASK;
-    if (opcode == CP_CMD_NOP) continue;
-    if (opcode == CP_CMD_LOAD_CP_REG) {
-      CHECK(pos + 5 <= size, "CP reg read overrun");
-      const u8 addr = data[pos++];
-      const u32 value = read_u32(data + pos, true);
-      pos += 4;
-      const bool wasDirty = g_gxState.stateDirty;
-      handle_cp(addr, value, true);
-      if (MergeSuspectsOn()) note_write(1, addr, value, wasDirty);
-      continue;
-    }
-    CHECK(opcode == CP_CMD_LOAD_BP_REG && pos + 4 <= size, "state display list: command 0x{:02X}", cmd);
-    const u32 value = read_u32(data + pos, true);
-    pos += 4;
-    const bool wasDirty = g_gxState.stateDirty;
-    handle_bp(value, true);
-    if (MergeSuspectsOn()) note_write(0, value >> 24, value & 0xFFFFFF, wasDirty);
-  }
 }
 
 static bool cacheable_cp_register(u8 addr) {
@@ -1782,27 +2003,40 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
   // Matrix index A (0x30)
   case 0x30: {
     g_gxState.currentPnMtx = bp_get(value, 6, 0) / 3;
+    bool tcgChanged = false;
     for (u32 i = 0; i < 4 && i < MaxTexCoord; i++) {
       auto texMtx = static_cast<GXTexMtx>(bp_get(value, 6, 6 + i * 6));
-      assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
-      g_gxState.tcgs[i].mtx = texMtx;
+      if (g_gxState.tcgs[i].mtx != texMtx) {
+        g_gxState.tcgs[i].mtx = texMtx;
+        tcgChanged = true;
+      }
     }
-    // Same matrix indices as XF 0x18, written from a different bank.
-    g_gxState.invalidateXfReg(0x18);
-    mark_pipeline_state_dirty();
+    // Same matrix indices as XF 0x18: keep XF cache in sync so GXSetCurrentMtx's paired XF 0x18 write deduplicates.
+    g_gxState.storeXfReg(0x18, value);
+    if (tcgChanged) {
+      mark_pipeline_state_dirty();
+    } else {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
   // Matrix index B (0x40)
   case 0x40: {
+    bool tcgChanged = false;
     for (u32 i = 0; i < 4 && (i + 4) < MaxTexCoord; i++) {
       auto texMtx = static_cast<GXTexMtx>(bp_get(value, 6, i * 6));
-      assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
-      g_gxState.tcgs[i + 4].mtx = texMtx;
+      if (g_gxState.tcgs[i + 4].mtx != texMtx) {
+        g_gxState.tcgs[i + 4].mtx = texMtx;
+        tcgChanged = true;
+      }
     }
-    // Same matrix indices as XF 0x19, written from a different bank.
-    g_gxState.invalidateXfReg(0x19);
-    mark_pipeline_state_dirty();
+    g_gxState.storeXfReg(0x19, value);
+    if (tcgChanged) {
+      mark_pipeline_state_dirty();
+    } else {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1871,7 +2105,26 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
     }
     // Array base addresses (0xA0-0xAF)
     else if (addr >= 0xA0 && addr <= 0xAF) {
-      Log.error("CP_REG_ARRAYBASE_ID is not supported on Aurora. Use GX_LOAD_AURORA_ARRAYBASE instead.");
+      const u32 attrIdx = addr - 0xA0 + GX_VA_POS;
+      if (attrIdx < GX_VA_MAX_ATTR) {
+        const auto slice = aurora::resolve_guest_phys(value);
+        auto& array = g_gxState.arrays[attrIdx];
+        void* const newData = const_cast<u8*>(slice.ptr);
+        const bool leChanged = array.le != false;
+        if (array.data != newData || !array.guestSized || leChanged) {
+          array.data = newData;
+          array.size = slice.remaining;
+          array.le = false;
+          array.guestSized = true;
+          array.uploadedSize = 0;
+          array.cachedRange = {};
+          if (leChanged) {
+            mark_pipeline_state_dirty();
+          } else {
+            g_gxState.stateDirty = true;
+          }
+        }
+      }
     }
     // Array strides (0xB0-0xBF)
     else if (addr >= 0xB0 && addr <= 0xBF) {
@@ -1881,6 +2134,8 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
         const auto newStride = static_cast<u8>(value);
         if (array.stride != newStride) {
           array.stride = newStride;
+          array.cachedRange = {};
+          array.uploadedSize = 0;
           mark_pipeline_state_dirty();
         }
       }
@@ -1975,6 +2230,7 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
         { static int n = 0; if (g_spmDrawDump && n++ < 120) Log.warn("[spmchan] xf chanctrl {} = {:#x}", chanId, val); }
         if (chanId < MaxColorChannels) {
           auto& chan = g_gxState.colorChannelConfig[chanId];
+          const ColorChannelConfig prev = chan;
           chan.matSrc = static_cast<GXColorSrc>(bp_get(val, 1, 0));
           chan.lightingEnabled = bp_get(val, 1, 1) != 0;
           u32 lightsLo = bp_get(val, 4, 2);
@@ -1996,7 +2252,11 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
           }
           u32 lightMask = lightsLo | (lightsHi << 4);
           g_gxState.colorChannelState[chanId].lightMask = GX::LightMask{lightMask};
-          mark_pipeline_state_dirty();
+          if (chan != prev) {
+            mark_pipeline_state_dirty();
+          } else {
+            g_gxState.stateDirty = true;
+          }
         }
         break;
       }
@@ -2007,20 +2267,36 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
       case 0x18: {
         // Matrix index A: PnMtx + TexCoord0-3 matrix indices
         g_gxState.currentPnMtx = bp_get(val, 6, 0) / 3;
+        bool tcgChanged = false;
         for (u32 i = 0; i < 4 && i < MaxTexCoord; i++) {
           auto texMtx = static_cast<GXTexMtx>(bp_get(val, 6, 6 + i * 6));
-          assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
-          g_gxState.tcgs[i].mtx = texMtx;
+          if (g_gxState.tcgs[i].mtx != texMtx) {
+            g_gxState.tcgs[i].mtx = texMtx;
+            tcgChanged = true;
+          }
         }
-        mark_pipeline_state_dirty();
+        if (tcgChanged) {
+          mark_pipeline_state_dirty();
+        } else {
+          g_gxState.stateDirty = true;
+        }
         break;
       }
       case 0x19: {
         // Matrix index B: TexCoord4-7 matrix indices
+        bool tcgChanged = false;
         for (u32 i = 0; i < 4 && (i + 4) < MaxTexCoord; i++) {
-          g_gxState.tcgs[i + 4].mtx = static_cast<GXTexMtx>(bp_get(val, 6, i * 6));
+          const auto texMtx = static_cast<GXTexMtx>(bp_get(val, 6, i * 6));
+          if (g_gxState.tcgs[i + 4].mtx != texMtx) {
+            g_gxState.tcgs[i + 4].mtx = texMtx;
+            tcgChanged = true;
+          }
         }
-        mark_pipeline_state_dirty();
+        if (tcgChanged) {
+          mark_pipeline_state_dirty();
+        } else {
+          g_gxState.stateDirty = true;
+        }
         break;
       }
       case 0x1A:
@@ -2044,7 +2320,7 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
       case 0x26: {
         // Projection: 6 params + type at XF 0x1020-0x1026
         const u32 projOff = reg - 0x20;
-        resolve_zfreeze_plane();  // pending zfreeze captures read the projection at their solve
+        flush_zfreeze_draws_if_pending();  // snapshot any pending draws before mutating projection
         if (projOff < g_gxState.xfProjection.size()) {
           g_gxState.xfProjection[projOff] = read_f32(xfData + i * 4, bigEndian);
         } else {
@@ -2072,19 +2348,21 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
 
             if (tgType == 0) {
               tcg.type = proj ? GX_TG_MTX3x4 : GX_TG_MTX2x4;
+              static const GXTexGenSrc rowToSrc[] = {GX_TG_POS,  GX_TG_NRM,  GX_TG_COLOR0, GX_TG_BINRM, GX_TG_TANGENT,
+                                                     GX_TG_TEX0, GX_TG_TEX1, GX_TG_TEX2,   GX_TG_TEX3,  GX_TG_TEX4,
+                                                     GX_TG_TEX5, GX_TG_TEX6, GX_TG_TEX7};
+              if (srcRow < 13) {
+                tcg.src = rowToSrc[srcRow];
+              }
             } else if (tgType == 1) {
-              // Bump mapping
-              tcg.type = static_cast<GXTexGenType>(bp_get(val, 3, 15) + 2);
+              // Emboss bump mapping: bits 12..14 select source texcoord (0..6), bits 15..17 select light (0..7).
+              tcg.type = static_cast<GXTexGenType>(GX_TG_BUMP0 + bp_get(val, 3, 15));
+              const u32 embossSrc = bp_get(val, 3, 12);
+              tcg.src = static_cast<GXTexGenSrc>(GX_TG_TEXCOORD0 + std::min<u32>(embossSrc, 6u));
             } else if (tgType == 2 || tgType == 3) {
+              // Color texgen: tgType 2 -> COLOR0, tgType 3 -> COLOR1.
               tcg.type = GX_TG_SRTG;
-            }
-
-            // Decode source from row
-            static const GXTexGenSrc rowToSrc[] = {GX_TG_POS,  GX_TG_NRM,  GX_TG_COLOR0, GX_TG_BINRM, GX_TG_TANGENT,
-                                                   GX_TG_TEX0, GX_TG_TEX1, GX_TG_TEX2,   GX_TG_TEX3,  GX_TG_TEX4,
-                                                   GX_TG_TEX5, GX_TG_TEX6, GX_TG_TEX7};
-            if (srcRow < 13) {
-              tcg.src = rowToSrc[srcRow];
+              tcg.src = tgType == 2 ? GX_TG_COLOR0 : GX_TG_COLOR1;
             }
             mark_pipeline_state_dirty();
           }
@@ -2794,6 +3072,21 @@ struct ZFreezeDraw {
 static constexpr u32 kZFreezeMaxPending = 32;
 static std::array<ZFreezeDraw, kZFreezeMaxPending> s_zFreezeDraws;
 
+// Deferred raw snapshots: capturing vertex bytes + transform/projection avoids running float
+// transforms and plane solves on the ~100% of draws where zFreeze is never enabled.
+struct ZFreezeSnapshot {
+  ZFreezeCapture cap;
+  std::array<Mat3x4<float>, 3> posMtx;
+  u8 mtxCount = 0;
+  GXProjectionType projType = GX_PERSPECTIVE;
+  std::array<float, 6> xfProj{};
+  float widen = 1.f;
+};
+static constexpr u32 kZFreezeSnapshotCap = 16;
+static std::array<ZFreezeSnapshot, kZFreezeSnapshotCap> s_zFreezeSnapshots;
+static u32 s_zFreezeSnapshotHead = 0;
+static u32 s_zFreezeSnapshotCount = 0;
+
 // The input half of the former gx_vertex_ndc: everything it read from GX state, copied.
 static bool zfreeze_capture_vertex(u32 prefix, const u8* v, bool be, const ZFreezeCapture& c, ZFreezeVertexInputs& out) {
   const GXAttrType pd = g_gxState.vtxDesc[GX_VA_POS];
@@ -2822,20 +3115,46 @@ static bool zfreeze_capture_vertex(u32 prefix, const u8* v, bool be, const ZFree
   return true;
 }
 
-// The arithmetic half of the former gx_vertex_ndc, unchanged, on the captured values.
-static bool zfreeze_vertex_ndc(const ZFreezeCapture& c, const ZFreezeVertexInputs& in, float out[3]) {
+static void push_zfreeze_snapshot(const ZFreezeCapture& cap) noexcept {
+  auto& snap = s_zFreezeSnapshots[s_zFreezeSnapshotHead & (kZFreezeSnapshotCap - 1)];
+  snap.cap = cap;
+  const u32 m0 = cap.v[0].mi;
+  if (m0 == cap.v[1].mi && m0 == cap.v[2].mi) {
+    snap.posMtx[0] = g_gxState.pnMtx[m0].pos;
+    snap.cap.v[0].mi = 0;
+    snap.cap.v[1].mi = 0;
+    snap.cap.v[2].mi = 0;
+    snap.mtxCount = 1;
+  } else {
+    snap.posMtx[0] = g_gxState.pnMtx[cap.v[0].mi].pos;
+    snap.posMtx[1] = g_gxState.pnMtx[cap.v[1].mi].pos;
+    snap.posMtx[2] = g_gxState.pnMtx[cap.v[2].mi].pos;
+    snap.cap.v[0].mi = 0;
+    snap.cap.v[1].mi = 1;
+    snap.cap.v[2].mi = 2;
+    snap.mtxCount = 3;
+  }
+  snap.projType = g_gxState.projType;
+  snap.xfProj = g_gxState.xfProjection;
+  snap.widen = g_spmProjWiden;
+  ++s_zFreezeSnapshotHead;
+  if (s_zFreezeSnapshotCount < kZFreezeSnapshotCap) ++s_zFreezeSnapshotCount;
+}
+
+// The arithmetic half of the former gx_vertex_ndc, unchanged, on the captured snapshot.
+static bool zfreeze_vertex_ndc(const ZFreezeSnapshot& snap, const ZFreezeVertexInputs& in, float out[3]) {
+  const auto& c = snap.cap;
   const u32 compSize = c.compSize;
   const u32 comps = c.comps;
   const u8* pp = in.pos;
   float pos[3] = {0.f, 0.f, 0.f};
   for (u32 k = 0; k < comps; ++k) pos[k] = spm_bbox_comp(pp + k * compSize, c.type, c.frac, in.cbe);
-  float m[12];
-  std::memcpy(m, &g_gxState.pnMtx[in.mi].pos, sizeof(m));
+  const float* m = reinterpret_cast<const float*>(&snap.posMtx[in.mi]);
   const float vx = m[0] * pos[0] + m[1] * pos[1] + m[2] * pos[2] + m[3];
   const float vy = m[4] * pos[0] + m[5] * pos[1] + m[6] * pos[2] + m[7];
   const float vz = m[8] * pos[0] + m[9] * pos[1] + m[10] * pos[2] + m[11];
-  const auto& P = g_gxState.xfProjection;
-  if (g_gxState.projType == GX_PERSPECTIVE) {
+  const auto& P = snap.xfProj;
+  if (snap.projType == GX_PERSPECTIVE) {
     const float w = -vz;
     if (w <= 1e-6f) return false;
     out[0] = (P[0] * vx + P[1] * vz) / w;
@@ -2846,15 +3165,15 @@ static bool zfreeze_vertex_ndc(const ZFreezeCapture& c, const ZFreezeVertexInput
     out[1] = P[2] * vy + P[3];
     out[2] = P[4] * vz + P[5];
   }
-  out[0] *= g_spmProjWiden;
+  out[0] *= snap.widen;
   return true;
 }
 
 // The former tail of update_zfreeze_reference: false where it returned without touching the plane.
-static bool zfreeze_solve(const ZFreezeCapture& cap) {
+static bool zfreeze_solve(const ZFreezeSnapshot& snap) {
   float a[3], b[3], c[3];
-  if (!zfreeze_vertex_ndc(cap, cap.v[0], a) || !zfreeze_vertex_ndc(cap, cap.v[1], b) ||
-      !zfreeze_vertex_ndc(cap, cap.v[2], c))
+  if (!zfreeze_vertex_ndc(snap, snap.cap.v[0], a) || !zfreeze_vertex_ndc(snap, snap.cap.v[1], b) ||
+      !zfreeze_vertex_ndc(snap, snap.cap.v[2], c))
     return false;
   const float det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
   if (std::fabs(det) < 1e-12f) return false;  // edge-on triangle: keep the previous plane
@@ -2913,15 +3232,25 @@ static bool capture_zfreeze_draw(const ZFreezeDraw& draw, ZFreezeCapture& cap) {
   return zfreeze_capture_triangle(cap, draw.fmt, draw.verts, draw.vtxSize, draw.be, i0, i1, i2);
 }
 
-// The recorded draws, newest first, until one captures and solves (it sets the plane); the older ones would only
-// have been replaced by it.
+// Snapshot the newest valid draw(s) from the pending run without running any float plane solves.
 static void flush_zfreeze_draws() noexcept {
-  while (s_zFreezeDrawCount != 0) {
-    ZFreezeCapture cap;
-    if (capture_zfreeze_draw(s_zFreezeDraws[--s_zFreezeDrawCount], cap) && zfreeze_solve(cap)) {
-      s_zFreezeDrawCount = 0;
-      return;
+  u32 captured = 0;
+  ZFreezeCapture caps[2];
+  while (s_zFreezeDrawCount != 0 && captured < 2u) {
+    if (capture_zfreeze_draw(s_zFreezeDraws[--s_zFreezeDrawCount], caps[captured])) {
+      ++captured;
     }
+  }
+  s_zFreezeDrawCount = 0;
+  // Push oldest-to-newest so resolve_zfreeze_plane() tries the newest first.
+  for (u32 k = captured; k-- > 0;) {
+    push_zfreeze_snapshot(caps[k]);
+  }
+}
+
+static inline void flush_zfreeze_draws_if_pending() noexcept {
+  if (s_zFreezeDrawCount != 0) UNLIKELY {
+    flush_zfreeze_draws();
   }
 }
 
@@ -2931,17 +3260,16 @@ static void update_zfreeze_reference(GXPrimitive prim, GXVtxFmt fmt, const u8* v
   s_zFreezeDraws[s_zFreezeDrawCount++] = {verts, count, vtxSize, prim, fmt, be};
 }
 
-// update_zfreeze_reference solved at once: true when the draw's capture solves, which makes it the plane and
-// supersedes every pending capture (resolve_zfreeze_plane: the newest capture that solves is the plane). For the
-// newest-first walk over draws with nothing between them that a solve reads (submit_compiled_draw_list's runs).
-static bool zfreeze_reference_solved(GXPrimitive prim, GXVtxFmt fmt, const u8* verts, u32 count, u32 vtxSize,
-                                     bool be) {
+// Capture a compiled strip's last triangle into the deferred snapshot ring without solving.
+static bool zfreeze_reference_captured(GXPrimitive prim, GXVtxFmt fmt, const u8* verts, u32 count, u32 vtxSize,
+                                       bool be) {
   u32 i0, i1, i2;
   if (!zfreeze_last_triangle(prim, count, i0, i1, i2) || !verts || g_gxState.vtxDesc[GX_VA_POS] == GX_NONE)
     return false;
   ZFreezeCapture cap;
-  if (!zfreeze_capture_triangle(cap, fmt, verts, vtxSize, be, i0, i1, i2) || !zfreeze_solve(cap)) return false;
-  s_zFreezeDrawCount = 0;  // recorded draws older than this one would only have been replaced by it
+  if (!zfreeze_capture_triangle(cap, fmt, verts, vtxSize, be, i0, i1, i2)) return false;
+  push_zfreeze_snapshot(cap);
+  s_zFreezeDrawCount = 0;
   return true;
 }
 
@@ -3018,6 +3346,125 @@ static void spm_log_draw_extent(u8 prim, GXVtxFmt fmt, const u8* verts, u32 coun
            (int)g_gxState.alphaCompare.comp1, g_gxState.alphaCompare.ref1);
 }
 
+static inline u32 indexed_attr_elem_size(GXAttr attr, const VtxAttrFmt& attrFmt) noexcept {
+  const u32 count =
+      (attr == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3) ? 3u : static_cast<u32>(comp_cnt_count(attr, attrFmt.cnt));
+  return static_cast<u32>(comp_type_size(attr, attrFmt.type)) * count;
+}
+
+struct StagedArray {
+  gfx::Range range;
+  u32 size = 0;
+  u32 epoch = 0;
+  u32 highWater = 0;
+};
+static absl::flat_hash_map<const void*, StagedArray> s_stagedArrays;
+
+static inline u32 array_upload_size(const AttrArray& array) noexcept {
+  return array.guestSized ? array.uploadedSize : array.size;
+}
+
+// Resolve an already-staged upload for `array` in the current epoch (updating both cachedRange and
+// uploadedSize so later strips with higher indices don't spuriously miss and break draw merging),
+// or return the upload byte count needed if it must be pushed into staging.
+static u32 resolve_or_demand_staged_array(AttrArray& array) noexcept {
+  if (array.cachedRange.size > 0) return 0u;
+  const u32 minNeed = array_upload_size(array);
+  if (array.data == nullptr || minNeed == 0) return 0u;
+  if (const auto it = s_stagedArrays.find(array.data); it != s_stagedArrays.end()) {
+    if (it->second.epoch == g_arrayUploadEpoch && it->second.size >= minNeed) {
+      array.cachedRange = it->second.range;
+      if (array.guestSized && it->second.size > array.uploadedSize) {
+        array.uploadedSize = it->second.size;
+      }
+      return 0u;
+    }
+    if (array.guestSized && it->second.highWater > minNeed) {
+      return std::min<u32>(array.size, it->second.highWater);
+    }
+  }
+  return minNeed;
+}
+
+static void scan_guest_indexed_array_bounds(GXVtxFmt fmt, const u8* vertices, u32 vtxCount, u32 vtxSize,
+                                            bool bigEndian) noexcept {
+  if (vertices == nullptr || vtxCount == 0 || vtxSize == 0) return;
+  u16 guestMask = 0;
+  for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+    const auto t = g_gxState.vtxDesc[i];
+    if ((t == GX_INDEX8 || t == GX_INDEX16) && g_gxState.arrays[i].guestSized) {
+      guestMask |= static_cast<u16>(1u << (i - GX_VA_POS));
+    }
+  }
+  if (guestMask == 0) return;
+
+  struct ActiveAttr {
+    u8 attr;
+    u8 offset;
+    u8 indexCount;
+    bool is16;
+  };
+  ActiveAttr active[MaxIndexAttr];
+  u32 activeCount = 0;
+  u32 off = 0;
+  const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+    const auto attr = static_cast<GXAttr>(i);
+    const auto& af = vtxFmt.attrs[i];
+    const auto t = g_gxState.vtxDesc[i];
+    u32 sz = 0;
+    switch (t) {
+    case GX_NONE:
+      break;
+    case GX_DIRECT:
+      sz = static_cast<u32>(comp_type_size(attr, af.type)) * comp_cnt_count(attr, af.cnt);
+      break;
+    case GX_INDEX8:
+    case GX_INDEX16: {
+      const bool is16 = (t == GX_INDEX16);
+      const u8 idxCnt = (attr == GX_VA_NRM && af.cnt == GX_NRM_NBT3) ? 3 : 1;
+      sz = idxCnt * (is16 ? 2u : 1u);
+      if (i >= GX_VA_POS && (guestMask & (1u << (i - GX_VA_POS))) != 0) {
+        active[activeCount++] = {static_cast<u8>(i), static_cast<u8>(off), idxCnt, is16};
+      }
+      break;
+    }
+    }
+    off += sz;
+  }
+  if (activeCount == 0) return;
+
+  u16 maxIdx[MaxIndexAttr]{};
+  for (u32 v = 0; v < vtxCount; ++v) {
+    const u8* vp = vertices + static_cast<size_t>(v) * vtxSize;
+    for (u32 k = 0; k < activeCount; ++k) {
+      const u8* p = vp + active[k].offset;
+      for (u8 c = 0; c < active[k].indexCount; ++c) {
+        u16 idx;
+        if (active[k].is16) {
+          idx = read_u16(p + c * 2, bigEndian);
+        } else {
+          idx = p[c];
+        }
+        if (idx > maxIdx[k]) maxIdx[k] = idx;
+      }
+    }
+  }
+  for (u32 k = 0; k < activeCount; ++k) {
+    const int i = active[k].attr;
+    auto& array = g_gxState.arrays[i];
+    if (array.data == nullptr) continue;
+    const u32 elemBytes = indexed_attr_elem_size(static_cast<GXAttr>(i), vtxFmt.attrs[i]);
+    const u64 need = static_cast<u64>(maxIdx[k]) * array.stride + std::max<u32>(array.stride, elemBytes);
+    const u32 uploadBytes = static_cast<u32>(std::min<u64>(need, array.size));
+    if (uploadBytes > array.uploadedSize) {
+      array.uploadedSize = uploadBytes;
+      array.cachedRange = {};
+      g_gxState.stateDirty = true;
+    }
+  }
+}
+
 static bool admit_draw(GXPrimitive prim, GXVtxFmt fmt, u16 count, uint32_t vertexBytes, bool merged = false,
                        const CachedIndexTemplate* knownTemplate = nullptr) {
   const auto& indexTemplate = knownTemplate != nullptr ? *knownTemplate : cached_index_template(prim, count);
@@ -3028,9 +3475,10 @@ static bool admit_draw(GXPrimitive prim, GXVtxFmt fmt, u16 count, uint32_t verte
   if (frame_interpolation_identity_needed() && frame_interpolation_replay_safe())
     demand[1] *= 1 + MaxStagedSamples;
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-    if ((g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) &&
-        g_gxState.arrays[i].cachedRange.size == 0)
-      demand[3] += gfx::staging_storage_bytes(g_gxState.arrays[i].size);
+    if (g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) {
+      const u32 uploadSize = resolve_or_demand_staged_array(g_gxState.arrays[i]);
+      if (uploadSize > 0) demand[3] += gfx::staging_storage_bytes(uploadSize);
+    }
   }
   return gfx::staging_has_space(demand);
 }
@@ -3086,6 +3534,7 @@ bool submit_raw_draw_decoded(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vert
   ++s_drawDiagnosticIndex;
   spm_dump_draw("raw", static_cast<u8>(prim | fmt), fmt, vtxCount, vtxSize, vertices, false);
   if (g_spmBBoxArmed) spm_bbox_accumulate(fmt, vertices, vtxCount, vtxSize, true);  // the flag test it starts with
+  if (g_discardDraws) UNLIKELY return true;
   if (!has_complete_primitive(prim, vtxCount)) return true;
   if (!g_gxState.zFreeze) update_zfreeze_reference(prim, fmt, vertices, vtxCount, vtxSize, true);
 
@@ -3165,10 +3614,15 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
   ++s_drawDiagnosticIndex;
   spm_dump_draw("fifo", cmd, fmt, vtxCount, vtxSize, data + pos, bigEndian);
   if (g_spmBBoxArmed) spm_bbox_accumulate(fmt, data + pos, vtxCount, vtxSize, bigEndian);  // the flag test it starts with
+  if (g_discardDraws) UNLIKELY {
+    pos += totalVtxBytes;
+    return true;
+  }
   if (!has_complete_primitive(prim, vtxCount)) {
     pos += totalVtxBytes;
     return true;
   }
+  scan_guest_indexed_array_bounds(fmt, data + pos, vtxCount, vtxSize, bigEndian);
   if (!g_gxState.zFreeze) update_zfreeze_reference(prim, fmt, data + pos, vtxCount, vtxSize, bigEndian);
   // SPM: with the view widened past 16:9, a quad covering the game's whole 16:9 view (backdrop colour,
   // sky, fade curtains) is drawn unwidened so it covers the whole screen instead of leaving the
@@ -3191,7 +3645,7 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
   // 1: never merge; 2: not while drawing into the EFB below line 456 (light textures, tile frames);
   // 3: only there.
   const bool scratch =
-      noMergeMode >= 2 && g_gxState.xfViewport[4] - 340.0f + g_gxState.xfViewport[1] > 455.0f;
+      noMergeMode >= 2 && g_gxState.xfViewport[4] - 342.0f + g_gxState.xfViewport[1] > 455.0f;
   const bool noMerge = noMergeMode == 1 || (noMergeMode == 2 && scratch) || (noMergeMode == 3 && !scratch);
   // Decide admission before allocating anything. The merged path needs only
   // vertices and indices; it must not resolve pipelines or upload arrays.
@@ -3386,9 +3840,15 @@ static void dump_draw(char kind, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
         sourceDigest = dump_digest(obj.data, size);
       }
       u64 paletteDigest = 0;
-      if (is_palette_format(obj.format()) && obj.tlut < MaxTluts) {
-        const auto& tlut = g_gxState.loadedTluts[obj.tlut];
-        paletteDigest = dump_digest(tlut.data, static_cast<size_t>(tlut.numEntries) * 2);
+      if (is_palette_format(obj.format())) {
+        const u32 rawTlut = static_cast<u32>(obj.tlut);
+        if ((rawTlut & 0x80000000u) != 0) {
+          const auto& tlut = g_gxState.tmemTluts[rawTlut & 0x3FFu];
+          paletteDigest = dump_digest(tlut.data, static_cast<size_t>(tlut.numEntries) * 2);
+        } else if (rawTlut < MaxTluts) {
+          const auto& tlut = g_gxState.loadedTluts[rawTlut];
+          paletteDigest = dump_digest(tlut.data, static_cast<size_t>(tlut.numEntries) * 2);
+        }
       }
       const auto& bound = g_gxState.textures[i];
       append(" t%u:%016llx,%ux%u,f%u,m%u,pal%016llx", i, static_cast<unsigned long long>(sourceDigest), obj.width(),
@@ -3532,28 +3992,41 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
     if (array.cachedRange.size > 0) {
       ranges.vaRanges[i - GX_VA_POS] = array.cachedRange;
     } else {
-      // SPM re-binds the same big map arrays per object, each time with the size its display list needs
-      // (highest index used). Re-copying ~200 KB per draw filled the 8 MB storage staging every ~40 draws,
-      // forcing a mid-frame GPU submit each time (gn3_12: 14 fps). Reuse this staging epoch's upload of
-      // the same array when it already covers the requested size.
-      // Entries carry their epoch (an entry from an older one is no upload of this one) instead of the map being
-      // cleared at each new epoch: absl frees a cleared big table, so every epoch (several a frame) grew it again.
-      struct StagedArray {
-        gfx::Range range;
-        u32 size;
-        u32 epoch;
-      };
-      static absl::flat_hash_map<const void*, StagedArray> s_staged;
-      if (s_staged.size() > 4096) UNLIKELY {  // addresses no longer drawn: drop the old epochs' entries
-        absl::erase_if(s_staged, [](const auto& entry) { return entry.second.epoch != g_arrayUploadEpoch; });
+      // SPM / Brawl re-bind the same shared MDL0 arrays per sub-mesh with lazily discovered max indices.
+      // Reuse this staging epoch's upload when it already covers the requested size, update array.uploadedSize
+      // to match the staged extent so subsequent draws don't spuriously dirty state and break draw merging,
+      // and remember the per-address high-water extent across epochs to avoid O(N^2) prefix re-uploads.
+      if (s_stagedArrays.size() > 4096) UNLIKELY {
+        absl::erase_if(s_stagedArrays, [](const auto& entry) { return entry.second.epoch != g_arrayUploadEpoch; });
       }
-      gfx::Range range;
-      if (const auto it = s_staged.find(array.data);
-          it != s_staged.end() && it->second.epoch == g_arrayUploadEpoch && it->second.size >= array.size) {
-        range = it->second.range;
-      } else {
-        range = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
-        s_staged[array.data] = StagedArray{range, array.size, g_arrayUploadEpoch};
+      const u32 minNeed = array_upload_size(array);
+      gfx::Range range{};
+      if (array.data != nullptr && minNeed > 0) {
+        auto it = s_stagedArrays.find(array.data);
+        if (it != s_stagedArrays.end() && it->second.epoch == g_arrayUploadEpoch && it->second.size >= minNeed) {
+          range = it->second.range;
+          if (array.guestSized && it->second.size > array.uploadedSize) {
+            array.uploadedSize = it->second.size;
+          }
+        } else {
+          u32 prevHighWater = (it != s_stagedArrays.end()) ? it->second.highWater : 0u;
+          u32 uploadSize = minNeed;
+          if (array.guestSized) {
+            u32 speculative = std::max(minNeed, prevHighWater);
+            if (it != s_stagedArrays.end() && it->second.epoch == g_arrayUploadEpoch && it->second.size > 0) {
+              // Growing mid-epoch: double geometrically to prevent O(N^2) prefix uploads.
+              speculative = std::max(speculative, it->second.size * 2u);
+            }
+            speculative = std::max(minNeed, std::min<u32>(speculative, 512u * 1024u));
+            uploadSize = std::min<u32>(array.size, speculative);
+          }
+          range = gfx::push_storage(static_cast<const uint8_t*>(array.data), uploadSize);
+          const u32 nextHighWater = std::min<u32>(std::max(prevHighWater, uploadSize), 256u * 1024u);
+          s_stagedArrays[array.data] = StagedArray{range, uploadSize, g_arrayUploadEpoch, nextHighWater};
+          if (array.guestSized) {
+            array.uploadedSize = uploadSize;
+          }
+        }
       }
       ranges.vaRanges[i - GX_VA_POS] = range;
       array.cachedRange = range;
@@ -3639,7 +4112,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Compiled draw lists, for the native nw4r g3d path (runtime hle/g3d_native.cpp, through GXCallDisplayListCompiled):
+// Compiled draw lists, for guest display lists (CP_CMD_CALL_DL):
 // a model shape's primitive display list holds draw commands and, for a skinned (envelope) shape, groups of indexed XF
 // loads (its matrix palette) between them. process() handles each command by itself (handle_draw: vertex size,
 // zfreeze capture, merge test, a vertex push and an index push). Compiled, the list is runs: a group of loads, then
@@ -3650,8 +4123,8 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
 // found newest first, solved at once); the counters as process() makes them. A run that does not fit the staging
 // batch, or would take the draw command it joins past 65536 vertices, goes draw by draw (submit_compiled_strip), as
 // process() splits it. Anything it does not reproduce exactly (diagnostics, interpolation, CULL_ALL, lines or points,
-// more than one vertex format, other commands) is left to process(). Entries are keyed by list address and checked
-// against the caller's digest; clear_compiled_draw_lists drops them all (the runtime calls it on a scene change).
+// more than one vertex format, other commands) is left to process(). Entries are keyed by list address and validated
+// against guest write generations; clear_compiled_draw_lists drops them all (the runtime calls it on a scene change).
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 struct CompiledStrip {
@@ -3672,12 +4145,17 @@ struct CompiledRun {
   u32 firstIndexCount = 0, firstIndexEntries = 0;
 };
 struct CompiledDrawList {
-  u64 digest = 0;
+  u64 fineGen = aurora::kGuestWriteUntracked;
+  u64 vtxLayoutHash = 0;
   u32 size = 0;
   u32 vtxSize = 0;  // the layout it was compiled for
   bool ok = false;
+  bool hasNonDrawCmd = false;
   GXVtxFmt fmt = GX_VTXFMT0;
   bool hasQuad4 = false;
+  u16 sawIdxMask = 0;
+  std::array<u16, MaxIndexAttr> maxIdx{};
+  std::array<u8, MaxIndexAttr> elemBytes{};
   u32 completeStrips = 0;  // over all runs
   std::vector<std::pair<u8, u32>> loads;  // indexed XF loads: opcode, value
   std::vector<CompiledRun> runs;
@@ -3720,11 +4198,43 @@ static u32 vtx_size_pure(GXVtxFmt fmt) {
   return vtxSize;
 }
 
-static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64 digest) {
+static u64 vtx_layout_hash(GXVtxFmt fmt) noexcept {
+  const u8 bit = static_cast<u8>(1u << static_cast<u32>(fmt));
+  if ((g_gxState.cachedVtxLayoutMask & bit) != 0) LIKELY {
+    return g_gxState.cachedVtxLayoutHash[fmt];
+  }
+  u64 h = 14695981039346656037ull;
+  const auto mix = [&](u64 v) { h = (h ^ v) * 1099511628211ull; };
+  const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+    const auto t = static_cast<u32>(g_gxState.vtxDesc[i]);
+    if (t == GX_NONE) {
+      mix(0);
+      continue;
+    }
+    const auto& af = vtxFmt.attrs[i];
+    mix(t | (static_cast<u64>(af.cnt) << 4) | (static_cast<u64>(af.type) << 12) | (static_cast<u64>(af.frac) << 20));
+  }
+  g_gxState.cachedVtxLayoutHash[fmt] = h;
+  g_gxState.cachedVtxLayoutMask |= bit;
+  return h;
+}
+
+static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64 fineGen) {
   c = CompiledDrawList{};
-  c.digest = digest;
+  c.fineGen = fineGen;
   c.size = size;
   c.runs.emplace_back();
+
+  struct ActiveIdxAttr {
+    u8 attrSlot;  // 0..11 (attr - GX_VA_POS)
+    u8 offset;
+    u8 indexCount;
+    bool is16;
+  };
+  ActiveIdxAttr activeIdx[MaxIndexAttr];
+  u32 activeIdxCount = 0;
+
   bool first = true;
   u32 pos = 0;
   while (pos < size) {
@@ -3747,15 +4257,51 @@ static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64
       pos += 4;
       continue;
     }
-    if (!is_draw_cmd(cmd)) return;
+    if (!is_draw_cmd(cmd)) {
+      c.hasNonDrawCmd = true;
+      return;
+    }
     const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
     const GXPrimitive prim = primitive_from_draw_cmd(cmd);
-    if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) return;
+    if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) {
+      c.hasNonDrawCmd = true;
+      return;
+    }
     if (first) {
       c.fmt = fmt;
       c.vtxSize = vtx_size_pure(fmt);
+      c.vtxLayoutHash = vtx_layout_hash(fmt);
+      u32 off = 0;
+      const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+      for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+        const auto attr = static_cast<GXAttr>(i);
+        const auto& af = vtxFmt.attrs[i];
+        const auto t = g_gxState.vtxDesc[i];
+        u32 sz = 0;
+        switch (t) {
+        case GX_NONE:
+          break;
+        case GX_DIRECT:
+          sz = static_cast<u32>(comp_type_size(attr, af.type)) * comp_cnt_count(attr, af.cnt);
+          break;
+        case GX_INDEX8:
+        case GX_INDEX16: {
+          const bool is16 = (t == GX_INDEX16);
+          const u8 idxCnt = (attr == GX_VA_NRM && af.cnt == GX_NRM_NBT3) ? 3 : 1;
+          sz = idxCnt * (is16 ? 2u : 1u);
+          if (i >= GX_VA_POS) {
+            const u8 slot = static_cast<u8>(i - GX_VA_POS);
+            activeIdx[activeIdxCount++] = {slot, static_cast<u8>(off), idxCnt, is16};
+            c.elemBytes[slot] = static_cast<u8>(indexed_attr_elem_size(attr, af));
+          }
+          break;
+        }
+        }
+        off += sz;
+      }
       first = false;
     } else if (fmt != c.fmt) {
+      c.hasNonDrawCmd = true;
       return;
     }
     if (pos + 2 > size) return;
@@ -3767,7 +4313,22 @@ static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64
     CompiledStrip strip{prim, count, has_complete_primitive(prim, count), 0};
     if (strip.complete) {
       strip.offset = static_cast<u32>(c.vertices.size());
-      c.vertices.insert(c.vertices.end(), data + pos, data + pos + bytes);
+      const u8* const stripVerts = data + pos;
+      c.vertices.insert(c.vertices.end(), stripVerts, stripVerts + bytes);
+      if (activeIdxCount > 0) {
+        for (u32 v = 0; v < count; ++v) {
+          const u8* vp = stripVerts + static_cast<size_t>(v) * c.vtxSize;
+          for (u32 k = 0; k < activeIdxCount; ++k) {
+            const u8* p = vp + activeIdx[k].offset;
+            const u8 slot = activeIdx[k].attrSlot;
+            c.sawIdxMask |= static_cast<u16>(1u << slot);
+            for (u8 ic = 0; ic < activeIdx[k].indexCount; ++ic) {
+              const u16 idx = activeIdx[k].is16 ? read_u16(p + ic * 2, true) : p[ic];
+              if (idx > c.maxIdx[slot]) c.maxIdx[slot] = idx;
+            }
+          }
+        }
+      }
       const auto& tmpl = cached_index_template(prim, count);
       if (run.completeStrips == 0) {
         run.firstPrim = prim;
@@ -3792,12 +4353,30 @@ static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64
   c.ok = !first;
 }
 
+static void ensure_compiled_guest_array_extents(const CompiledDrawList& c, GXVtxFmt /*fmt*/) noexcept {
+  if (c.sawIdxMask == 0) return;
+  for (u32 k = 0; k < MaxIndexAttr; ++k) {
+    if ((c.sawIdxMask & (1u << k)) == 0) continue;
+    const int i = GX_VA_POS + static_cast<int>(k);
+    auto& array = g_gxState.arrays[i];
+    if (!array.guestSized || array.data == nullptr) continue;
+    const u32 elemBytes = c.elemBytes[k];
+    const u64 need = static_cast<u64>(c.maxIdx[k]) * array.stride + std::max<u32>(array.stride, elemBytes);
+    const u32 uploadBytes = static_cast<u32>(std::min<u64>(need, array.size));
+    if (uploadBytes > array.uploadedSize) {
+      array.uploadedSize = uploadBytes;
+      array.cachedRange = {};
+      g_gxState.stateDirty = true;
+    }
+  }
+}
+
 // One complete strip, as handle_draw submits it after its zfreeze capture (the compiled path's rare case: a run that
 // does not fit the staging batch, or would push the draw it joins past 65536 vertices, where process() opens a new
 // draw mid-run). The renderer lock is held (gpuLock) and released only to split a full staging batch, as process()'s
 // caller does.
-static void submit_compiled_strip(std::unique_lock<std::recursive_mutex>& gpuLock, GXPrimitive prim, GXVtxFmt fmt,
-                                  const u8* vertices, u16 count, u32 vtxSize) {
+static void submit_compiled_strip(std::unique_lock<std::recursive_mutex>& gpuLock, const CompiledDrawList& c,
+                                  GXPrimitive prim, GXVtxFmt fmt, const u8* vertices, u16 count, u32 vtxSize) {
   const u32 bytes = u32(count) * vtxSize;
   const auto& tmpl = cached_index_template(prim, count);
   auto mergeTarget = [&]() -> DrawData* {
@@ -3810,10 +4389,8 @@ static void submit_compiled_strip(std::unique_lock<std::recursive_mutex>& gpuLoc
   };
   DrawData* last = mergeTarget();
   if (!admit_draw(prim, fmt, count, bytes, last != nullptr, last != nullptr ? &tmpl : nullptr)) {
-    const bool held = gpuLock.owns_lock();  // not when the GX thread's batch holds the lock instead
-    if (held) gpuLock.unlock();
-    gfx::split_staging_batch();
-    if (held) gpuLock.lock();
+    split_staging_releasing_lock(gpuLock);
+    ensure_compiled_guest_array_extents(c, fmt);
     last = mergeTarget();
     if (!admit_draw(prim, fmt, count, bytes, last != nullptr, last != nullptr ? &tmpl : nullptr))
       throw gfx::StagingCapacityError("Compiled draw does not fit after capacity submission");
@@ -3836,40 +4413,18 @@ static void submit_compiled_strip(std::unique_lock<std::recursive_mutex>& gpuLoc
   }
 }
 
-bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* key) {
+static bool compiled_draw_lists_disabled() noexcept {
   static const bool off = std::getenv("NSMBW_NO_MERGE") != nullptr || std::getenv("SPM_FLAT_TEST") != nullptr ||
                           std::getenv("AURORA_NO_COMPILED_DRAWS") != nullptr;
-  if (off || MergeSuspectsOn() || g_spmDrawDump || g_spmBBoxArmed || frame_interpolation_identity_needed() ||
-      s_lastDrawRecordedInterpolation || g_gxState.cullMode == GX_CULL_ALL)
-    return false;
-  if (const u32 clears = s_compiledListClears.load(std::memory_order_relaxed); clears != s_compiledListClearsSeen) {
-    s_compiledLists.clear();
-    s_compiledListClearsSeen = clears;
-  }
-  auto& c = s_compiledLists[key != nullptr ? key : data];
-  // The format's current vertex size: calculate_last_vtx_size's cached one when it holds this format (every vertex
-  // descriptor or format write drops that cache, clearVtxSizeCache), else the 21-attribute sum.
-  const auto currentVtxSize = [](GXVtxFmt fmt) {
-    return g_gxState.lastVtxFmt == fmt ? u32{g_gxState.lastVtxSize} : vtx_size_pure(fmt);
-  };
-  if (c.digest != digest || c.size != size || (c.ok && c.vtxSize != currentVtxSize(c.fmt)))
-    compile_draw_list(c, data, size, digest);
-  if (!c.ok || c.completeStrips == 0 || (c.hasQuad4 && g_spmProjWiden != 1.f)) return false;
+  return off || MergeSuspectsOn() || g_spmDrawDump || g_spmBBoxArmed || frame_interpolation_identity_needed() ||
+         s_lastDrawRecordedInterpolation || g_gxState.cullMode == GX_CULL_ALL;
+}
 
-  ProcessTimer timer;
-  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);  // as process()
-  if (!worker::holds_batch_lock() && !gpuLock.try_lock()) {
-    const auto lockStart = StatTiming() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    gpuLock.lock();
-    if (StatTiming()) {
-      g_statLockNanos.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lockStart).count(),
-          std::memory_order_relaxed);
-    }
-  }
+static void execute_compiled_draw_list(std::unique_lock<std::recursive_mutex>& gpuLock, const CompiledDrawList& c) {
   // handle_draw's first steps for the first draw: the format's vertex size (selecting the format dirties the state).
   const GXVtxFmt fmt = c.fmt;
   const u32 vtxSize = g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : calculate_last_vtx_size(fmt);
+  ensure_compiled_guest_array_extents(c, fmt);
   // Run by run, as process() would decode the list: the run's indexed XF loads (a skinned shape's matrix palette; each
   // dirties the state, so the run's first draw opens a new draw command), then its draws: the first merges into the
   // last draw command or opens one, the others merge into that.
@@ -3881,6 +4436,7 @@ bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* k
     if (run.numStrips == 0) continue;
     t_pendingDraws += run.numStrips;
     s_drawDiagnosticIndex += run.numStrips;
+    if (g_discardDraws) UNLIKELY continue;
     if (run.completeStrips == 0) continue;
     const u8* const runVertices = c.vertices.data() + run.vtxOffset;
     // The run's zfreeze captures: nothing a solve reads (matrices, projection, widening) changes between its draws,
@@ -3888,8 +4444,8 @@ bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* k
     if (!g_gxState.zFreeze) {
       for (u32 s = run.numStrips; s-- > 0;) {
         const CompiledStrip& strip = c.strips[run.firstStrip + s];
-        if (strip.complete && zfreeze_reference_solved(strip.prim, fmt, c.vertices.data() + strip.offset, strip.count,
-                                                       vtxSize, true))
+        if (strip.complete && zfreeze_reference_captured(strip.prim, fmt, c.vertices.data() + strip.offset, strip.count,
+                                                         vtxSize, true))
           break;
       }
     }
@@ -3906,9 +4462,10 @@ bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* k
       if (last == nullptr) {
         demand[1] = gfx::staging_uniform_bytes(resolve_pipeline_state(run.firstPrim, fmt).shaderInfo.uniformSize);
         for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-          if ((g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) &&
-              g_gxState.arrays[i].cachedRange.size == 0)
-            demand[3] += gfx::staging_storage_bytes(g_gxState.arrays[i].size);
+          if (g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) {
+            const u32 uploadSize = resolve_or_demand_staged_array(g_gxState.arrays[i]);
+            if (uploadSize > 0) demand[3] += gfx::staging_storage_bytes(uploadSize);
+          }
         }
       }
       fast = gfx::staging_has_space(demand);
@@ -3917,7 +4474,7 @@ bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* k
       for (u32 s = 0; s < run.numStrips; ++s) {
         const CompiledStrip& strip = c.strips[run.firstStrip + s];
         if (strip.complete)
-          submit_compiled_strip(gpuLock, strip.prim, fmt, c.vertices.data() + strip.offset, strip.count, vtxSize);
+          submit_compiled_strip(gpuLock, c, strip.prim, fmt, c.vertices.data() + strip.offset, strip.count, vtxSize);
       }
       continue;
     }
@@ -3973,6 +4530,40 @@ bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* k
     gfx::g_mergedDrawCallCount += mergedDraws;
     AURORA_HZ_ADD(kAuroraHzMergedDraws, mergedDraws);
   }
+}
+
+static bool submit_compiled_draw_list_guest(std::unique_lock<std::recursive_mutex>& gpuLock, const u8* data, u32 size) {
+  if (size == 0 || compiled_draw_lists_disabled()) return false;
+  // Material/register display lists start with BP/XF/CP commands (0x61, 0x10, 0x08); reject in O(1) before
+  // touching the fine write-generation table or hashing into s_compiledLists.
+  const u8 firstCmd = data[0];
+  if (firstCmd != CP_CMD_NOP && !is_draw_cmd(firstCmd)) {
+    const u8 op = firstCmd & CP_OPCODE_MASK;
+    if (op != CP_CMD_LOAD_INDX_A && op != CP_CMD_LOAD_INDX_B && op != CP_CMD_LOAD_INDX_C && op != CP_CMD_LOAD_INDX_D) {
+      return false;
+    }
+  }
+  const u64 fineGen = aurora::guest_write_fine_generation(data, size);
+  if (fineGen == aurora::kGuestWriteUntracked) return false;
+  if (const u32 clears = s_compiledListClears.load(std::memory_order_relaxed); clears != s_compiledListClearsSeen) {
+    s_compiledLists.clear();
+    s_stagedArrays.clear();
+    s_compiledListClearsSeen = clears;
+  }
+  if (s_compiledLists.size() > 8192) UNLIKELY {
+    s_compiledLists.clear();
+  }
+  auto& c = s_compiledLists[data];
+  if (c.fineGen == fineGen && c.size == size) {
+    if (c.hasNonDrawCmd) return false;
+    if (!c.ok || c.vtxLayoutHash != vtx_layout_hash(c.fmt)) {
+      compile_draw_list(c, data, size, fineGen);
+    }
+  } else {
+    compile_draw_list(c, data, size, fineGen);
+  }
+  if (!c.ok || c.completeStrips == 0 || (c.hasQuad4 && g_spmProjWiden != 1.f)) return false;
+  execute_compiled_draw_list(gpuLock, c);
   return true;
 }
 
@@ -4042,10 +4633,12 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
 
     auto& array = g_gxState.arrays[attrIdx];
     const auto newData = reinterpret_cast<void*>(arrayAddr);
-    if (array.data != newData || array.size != arraySize || array.le != le) {
+    if (array.data != newData || array.size != arraySize || array.le != le || array.guestSized) {
       array.data = newData;
       array.size = arraySize;
       array.le = le;
+      array.guestSized = false;
+      array.uploadedSize = 0;
       // Only drop the cached upload when the backing array actually changes.
       array.cachedRange = {};
       mark_pipeline_state_dirty();
@@ -4083,6 +4676,7 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
                          slot.texObjId != next.texObjId || slot.texDataVersion != next.texDataVersion;
     slot = next;
     if (changed) {
+      g_gxState.texMapDirtyMask |= static_cast<u8>(1u << texMapId);
       g_gxState.stateDirty = true;
     }
   } else if (subCmd == GX_LOAD_AURORA_TLUT) {
@@ -4102,6 +4696,9 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
     slot.tlutDataVersion = read_u32(data + pos, bigEndian);
     pos += 4;
     slot.set_no_cache(false); // Reset no-cache flag
+    ++g_gxState.tlutLoadRevision;
+    if (g_gxState.tlutLoadRevision == 0) g_gxState.tlutLoadRevision = 1;
+    g_gxState.texMapDirtyMask = 0xFFu;
     g_gxState.stateDirty = true;
   } else if (subCmd == GX_LOAD_AURORA_DESTROY_TEXOBJ) {
     CHECK(pos + 4 <= size, "GX_LOAD_AURORA_DESTROY_TEXOBJ read overrun");
@@ -4142,9 +4739,16 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
 
 void aurora::gx::resolve_zfreeze_plane() noexcept {
   using namespace aurora::gx::fifo;
-  // Newest first: the newest recorded draw that solves is the plane the eager per-draw solve would have left.
+  // Snapshot any live run first, then walk deferred snapshots newest-first until one solves.
   if (s_zFreezeDrawCount != 0)
     flush_zfreeze_draws();
+  for (u32 k = 0; k < s_zFreezeSnapshotCount; ++k) {
+    const u32 idx = (s_zFreezeSnapshotHead - 1u - k) & (kZFreezeSnapshotCap - 1u);
+    if (zfreeze_solve(s_zFreezeSnapshots[idx])) {
+      break;
+    }
+  }
+  s_zFreezeSnapshotCount = 0;
 }
 
 // NSMBW: widen 16:9 perspective cameras to `aspect` (the screen's, when wider than 16:9; 0 = off).
@@ -4193,4 +4797,225 @@ extern "C" void aurora_spm_vtx_state(uint8_t* desc26, uint8_t* fmt8x26x3) {
 extern "C" void aurora_request_draw_dump(const char* name) {
   std::string fileName = name != nullptr ? name : "drawdump.txt";
   aurora::gx::worker::run_ordered([fileName] { aurora::gx::fifo::arm_draw_dump(fileName); });
+}
+
+extern "C" uint16_t aurora_gx_read_pe_token() {
+  aurora::gx::worker::sync();
+  return aurora::gx::g_gxState.peToken;
+}
+
+extern "C" void aurora_gx_read_bounding_box(uint16_t out[4]) {
+  if (!out) return;
+  aurora::gx::worker::sync();
+  for (int i = 0; i < 4; ++i) {
+    out[i] = aurora::gx::g_gxState.boundingBox[i];
+  }
+}
+
+extern "C" void aurora_gx_load_hardware_state(const uint32_t bpMem[256], const uint32_t cpMem[256],
+                                              const uint32_t xfMem[4096], const uint32_t xfRegs[88],
+                                              const uint8_t* texMem, uint32_t texMemSize) {
+  using namespace aurora::gx;
+  using namespace aurora::gx::fifo;
+  worker::sync();
+  reset_stream_carry();
+  reset_cp_register_cache();
+  g_gxState.xfRegCacheValid = {};
+  g_gxState.bpRegCache.fill(0xFFFFFFFFu);
+  g_gxState.bpRegCache[0xFE] = 0x00FFFFFFu;
+
+  // Load 1 MiB hardware TMEM snapshot so pre-loaded TLUTs resolve without a BP 0x65 in the frame.
+  if (texMem != nullptr && texMemSize > 0) {
+    constexpr uint32_t kTmemSize = 1024u * 1024u;
+    if (!g_gxState.tmemSnapshot) {
+      g_gxState.tmemSnapshot = std::shared_ptr<u8[]>(new u8[kTmemSize]());
+    }
+    const uint32_t copyBytes = std::min<uint32_t>(texMemSize, kTmemSize);
+    std::memcpy(g_gxState.tmemSnapshot.get(), texMem, copyBytes);
+    if (copyBytes < kTmemSize) {
+      std::memset(g_gxState.tmemSnapshot.get() + copyBytes, 0, kTmemSize - copyBytes);
+    }
+    ++g_gxState.tlutLoadRevision;
+    if (g_gxState.tlutLoadRevision == 0) g_gxState.tlutLoadRevision = 1;
+    for (u32 slot = 0; slot < g_gxState.tmemTluts.size(); ++slot) {
+      const u32 byteOff = slot << 9;
+      auto& t = g_gxState.tmemTluts[slot];
+      t.data = g_gxState.tmemSnapshot.get() + byteOff;
+      t.numEntries = static_cast<u16>(std::min<u32>(16384u, (kTmemSize - byteOff) / 2u));
+      t.revision = static_cast<u32>(g_gxState.tlutLoadRevision);
+    }
+    g_gxState.texMapDirtyMask = 0xFFu;
+  }
+
+  // Load BP registers (skip trigger registers and BP_MASK 0xFE, matching Dolphin FifoPlayer::ShouldLoadBP).
+  if (bpMem != nullptr) {
+    // Pre-seed PE control (0x43) before 0x42 (cmode1) queries pixel format.
+    g_gxState.bpRegCache[0x43] = bpMem[0x43] & 0x00FFFFFFu;
+    for (u32 reg = 0; reg < 256u; ++reg) {
+      switch (reg) {
+      case 0x45:
+      case 0x47:
+      case 0x48:
+      case 0x52:
+      case 0x55:
+      case 0x56:
+      case 0x57:
+      case 0x63:
+      case 0x65:
+      case 0x66:
+      case 0xFE:
+        continue;
+      default:
+        break;
+      }
+      handle_bp((reg << 24) | (bpMem[reg] & 0x00FFFFFFu), false);
+    }
+  }
+
+  // Load CP registers (matching Dolphin FifoPlayer::LoadRegisters).
+  if (cpMem != nullptr) {
+    handle_cp(0x30, cpMem[0x30], false);
+    handle_cp(0x40, cpMem[0x40], false);
+    handle_cp(0x50, cpMem[0x50], false);
+    handle_cp(0x60, cpMem[0x60], false);
+    for (u32 i = 0; i < 8; ++i) {
+      handle_cp(static_cast<u8>(0x70 + i), cpMem[0x70 + i], false);
+      handle_cp(static_cast<u8>(0x80 + i), cpMem[0x80 + i], false);
+      handle_cp(static_cast<u8>(0x90 + i), cpMem[0x90 + i], false);
+    }
+    for (u32 i = 0; i < 16; ++i) {
+      handle_cp(static_cast<u8>(0xA0 + i), cpMem[0xA0 + i], false);
+      handle_cp(static_cast<u8>(0xB0 + i), cpMem[0xB0 + i], false);
+    }
+  }
+
+  // Load XF memory (PosMtx, TexMtx, NrmMtx, PTTexMtx, Lights).
+  if (xfMem != nullptr) {
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      copy_xf_data(i * 12u, reinterpret_cast<const u8*>(&xfMem[i * 12u]), 12u, false);
+    }
+    for (u32 i = 0; i < MaxTexMtx; ++i) {
+      if (i == 10u) {
+        // Keep GX_IDENTITY (XF row 60, 0x00F0..0x00FB) as identity if the snapshot left it all-zero.
+        bool anyNonZero = false;
+        for (u32 w = 0; w < 12u; ++w) {
+          if (xfMem[0xF0u + w] != 0u) {
+            anyNonZero = true;
+            break;
+          }
+        }
+        if (!anyNonZero) continue;
+      }
+      copy_xf_data(0x78u + i * 12u, reinterpret_cast<const u8*>(&xfMem[0x78u + i * 12u]), 12u, false);
+    }
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      copy_xf_data(0x400u + i * 9u, reinterpret_cast<const u8*>(&xfMem[0x400u + i * 9u]), 9u, false);
+    }
+    for (u32 i = 0; i < MaxPTTexMtx; ++i) {
+      copy_xf_data(0x500u + i * 12u, reinterpret_cast<const u8*>(&xfMem[0x500u + i * 12u]), 12u, false);
+    }
+    for (u32 i = 0; i < GX::MaxLights; ++i) {
+      copy_xf_data(0x600u + i * 16u, reinterpret_cast<const u8*>(&xfMem[0x600u + i * 16u]), 16u, false);
+    }
+  }
+
+  // Load XF registers (0x1000..0x1057).
+  if (xfRegs != nullptr) {
+    for (u32 reg = 0x08u; reg < 88u; ++reg) {
+      u32 pkt[2] = {0x1000u + reg, xfRegs[reg]};
+      u32 pos = 0;
+      handle_xf(reinterpret_cast<const u8*>(pkt), pos, sizeof(pkt), false);
+    }
+  }
+  mark_pipeline_state_dirty();
+  g_gxState.texMapDirtyMask = 0xFFu;
+  g_gxState.preparedLightsDirtyMask = 0xFFu;
+}
+
+extern "C" void aurora_gx_save_hardware_state(uint32_t bpMem[256], uint32_t cpMem[256],
+                                              uint32_t xfMem[4096], uint32_t xfRegs[88],
+                                              uint8_t* texMem, uint32_t texMemSize) {
+  using namespace aurora::gx;
+  using namespace aurora::gx::fifo;
+  worker::sync();
+
+  if (bpMem != nullptr) {
+    for (u32 i = 0; i < 256u; ++i) {
+      bpMem[i] = g_gxState.bpRegCache[i] & 0x00FFFFFFu;
+    }
+  }
+  if (cpMem != nullptr) {
+    for (u32 i = 0; i < 256u; ++i) {
+      cpMem[i] = s_cpRegisterCache[i];
+    }
+  }
+  if (xfMem != nullptr) {
+    std::memset(xfMem, 0, 4096u * sizeof(uint32_t));
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      std::memcpy(&xfMem[i * 12u], &g_gxState.pnMtx[i].pos, 12u * sizeof(float));
+    }
+    for (u32 i = 0; i < MaxTexMtx; ++i) {
+      std::memcpy(&xfMem[0x78u + i * 12u], &g_gxState.texMtxs[i], 12u * sizeof(float));
+    }
+    // Seed GX_IDENTITY (matrix 60 -> 0x00F0) and GX_PTIDENTITY (post-tex matrix 61 -> 0x05F4)
+    // which Revolution SDK GXInit uploads once at boot.
+    static constexpr float kIdentity3x4[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
+    std::memcpy(&xfMem[0x00F0u], kIdentity3x4, sizeof(kIdentity3x4));
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      const f32* flat = reinterpret_cast<const f32*>(&g_gxState.pnMtx[i].nrm);
+      f32 nrm9[9];
+      for (u32 r = 0; r < 3; ++r)
+        for (u32 c = 0; c < 3; ++c) nrm9[r * 3 + c] = flat[r * 4 + c];
+      std::memcpy(&xfMem[0x400u + i * 9u], nrm9, 9u * sizeof(float));
+    }
+    for (u32 i = 0; i < MaxPTTexMtx; ++i) {
+      std::memcpy(&xfMem[0x500u + i * 12u], &g_gxState.ptTexMtxs[i], 12u * sizeof(float));
+    }
+    std::memcpy(&xfMem[0x05F4u], kIdentity3x4, sizeof(kIdentity3x4));
+    for (u32 i = 0; i < GX::MaxLights; ++i) {
+      const auto& l = g_gxState.lights[i];
+      u32* dst = &xfMem[0x600u + i * 16u];
+      auto packC = [](const aurora::Vec4<float>& c) -> u32 {
+        auto cl = [](float v) -> u32 { return static_cast<u32>(std::clamp(std::lround(v * 255.0f), 0l, 255l)); };
+        return (cl(c.x()) << 24) | (cl(c.y()) << 16) | (cl(c.z()) << 8) | cl(c.w());
+      };
+      dst[3] = packC(l.color);
+      auto putF = [](u32& out, float v) { std::memcpy(&out, &v, sizeof(float)); };
+      putF(dst[4], l.cosAtt[0]); putF(dst[5], l.cosAtt[1]); putF(dst[6], l.cosAtt[2]);
+      putF(dst[7], l.distAtt[0]); putF(dst[8], l.distAtt[1]); putF(dst[9], l.distAtt[2]);
+      putF(dst[10], l.pos[0]); putF(dst[11], l.pos[1]); putF(dst[12], l.pos[2]);
+      putF(dst[13], l.dir[0]); putF(dst[14], l.dir[1]); putF(dst[15], l.dir[2]);
+    }
+  }
+  if (xfRegs != nullptr) {
+    for (u32 i = 0; i < 88u; ++i) {
+      xfRegs[i] = g_gxState.xfRegCache[i];
+    }
+    for (u32 i = 0; i < 6u; ++i) {
+      std::memcpy(&xfRegs[0x1Au + i], &g_gxState.xfViewport[i], sizeof(float));
+      std::memcpy(&xfRegs[0x20u + i], &g_gxState.xfProjection[i], sizeof(float));
+    }
+    xfRegs[0x26u] = static_cast<u32>(g_gxState.projType);
+  }
+  if (texMem != nullptr && texMemSize > 0) {
+    constexpr uint32_t kTmemSize = 1024u * 1024u;
+    const uint32_t copyBytes = std::min<uint32_t>(texMemSize, kTmemSize);
+    if (g_gxState.tmemSnapshot) {
+      std::memcpy(texMem, g_gxState.tmemSnapshot.get(), copyBytes);
+    } else {
+      std::memset(texMem, 0, copyBytes);
+      for (u32 slot = 0; slot < g_gxState.tmemTluts.size(); ++slot) {
+        const auto& t = g_gxState.tmemTluts[slot];
+        const u32 byteOff = slot << 9;
+        if (t.data != nullptr && t.numEntries != 0 && byteOff < copyBytes) {
+          const u32 n = std::min<u32>(static_cast<u32>(t.numEntries) * 2u, copyBytes - byteOff);
+          std::memcpy(texMem + byteOff, t.data, n);
+        }
+      }
+    }
+  }
 }

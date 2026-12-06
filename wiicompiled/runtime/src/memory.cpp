@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "gpu_backend.h"
 #include "hz_perf.h"
 
 #include <algorithm>
@@ -141,6 +142,18 @@ const bool g_leanFallbackFast = [] {
 template <typename T>
 void MemoryInline::WriteResolvedFallback(uint32_t addr, T value) {
     HZ_PERF_ADD(kHzFallbackWrites, 1);
+    // Direct GX FIFO stores (0xCC008000) always miss the lean RAM policy; short-circuit straight to
+    // GX_HLE_FIFO_Write* instead of bouncing through Memory::Write*, the page-table miss, and Write*Slow.
+    if (IsGpuFifoAddress(addr)) {
+        if constexpr (sizeof(T) == 1) GX_HLE_FIFO_Write8(value);
+        else if constexpr (sizeof(T) == 2) GX_HLE_FIFO_Write16(value);
+        else if constexpr (sizeof(T) == 4) GX_HLE_FIFO_Write32(value);
+        else {
+            GX_HLE_FIFO_Write32(static_cast<uint32_t>(value >> 32));
+            Write32Slow(addr + 4, static_cast<uint32_t>(value));
+        }
+        return;
+    }
 #if MKW_LEAN_MEMORY
     // The lean policy flags a 4 KiB page that holds guarded code and, unless the code page is head-open, the page before
     // it (RefreshLeanStorePolicy), so a store to the page before code, and a store from a runtime native or the
@@ -189,8 +202,23 @@ template void MemoryInline::WriteResolvedFallback<uint8_t>(uint32_t, uint8_t);
 template void MemoryInline::WriteResolvedFallback<uint16_t>(uint32_t, uint16_t);
 template void MemoryInline::WriteResolvedFallback<uint32_t>(uint32_t, uint32_t);
 template void MemoryInline::WriteResolvedFallback<uint64_t>(uint32_t, uint64_t);
-void MemoryInline::WriteResolvedFallbackFloat32(uint32_t addr, double val) { Memory::WriteFloat32(addr, val); }
-void MemoryInline::WriteResolvedFallbackFloat64(uint32_t addr, double val) { Memory::WriteFloat64(addr, val); }
+void MemoryInline::WriteResolvedFallbackFloat32(uint32_t addr, double val) {
+    if (IsGpuFifoAddress(addr)) {
+        GX_HLE_FIFO_Write32(ConvertPpcDoubleToSingleBits(val));
+        return;
+    }
+    Memory::WriteFloat32(addr, val);
+}
+void MemoryInline::WriteResolvedFallbackFloat64(uint32_t addr, double val) {
+    if (IsGpuFifoAddress(addr)) {
+        uint64_t bits;
+        std::memcpy(&bits, &val, sizeof(bits));
+        GX_HLE_FIFO_Write32(static_cast<uint32_t>(bits >> 32));
+        Write32Slow(addr + 4, static_cast<uint32_t>(bits));
+        return;
+    }
+    Memory::WriteFloat64(addr, val);
+}
 namespace {
 struct Region {
     Memory::RegionConfig config;
@@ -1067,11 +1095,32 @@ namespace {
            << RecompMod::CurrentTranslatedExecutionAddress() << std::dec << std::nouppercase << ")";
     throw Memory::AccessViolation(addr, length, reason.str());
 }
+static inline bool IsGpuControlMmio(uint32_t addr) noexcept {
+    // CP (0xCC000000..0xCC0000FF: CP_SR/CP_CR/CP_CLEAR/perf) and PE (0xCC001000..0xCC0010FF: PE_TOKEN/PE_SR)
+    // registers touched by translated GXInit, GXClearGPMetric, GXReadDrawSync, etc.
+    return (addr >= 0xCC000000u && addr < 0xCC000100u) || (addr >= 0xCC001000u && addr < 0xCC001100u);
+}
+
+static inline uint32_t ReadGpuControlMmio(uint32_t addr) noexcept {
+    if (addr < 0xCC000100u) return GetGpuBackend().ReadCp16(addr - 0xCC000000u);
+    return GetGpuBackend().ReadPe16(addr - 0xCC001000u);
+}
+
+static inline void WriteGpuControlMmio16(uint32_t addr, uint16_t val) noexcept {
+    if (addr < 0xCC000100u) GetGpuBackend().WriteCp16(addr - 0xCC000000u, val);
+    else GetGpuBackend().WritePe16(addr - 0xCC001000u, val);
+}
+
+static inline void WriteGpuControlMmio32(uint32_t addr, uint32_t val) noexcept {
+    WriteGpuControlMmio16(addr, static_cast<uint16_t>(val >> 16));
+    WriteGpuControlMmio16(addr + 2u, static_cast<uint16_t>(val & 0xFFFFu));
+}
 } // namespace
 
 uint8_t MemoryInline::Read8Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         if (!IsDeviceMmioAddress(addr)) return 0;  // nothing on the bus there: reads 0, writes dropped
+        if (IsGpuControlMmio(addr)) return static_cast<uint8_t>(ReadGpuControlMmio(addr));
         ThrowMmioReadBlocked(addr, sizeof(uint8_t));
     }
     return ReadScalar<uint8_t>(addr);
@@ -1080,6 +1129,7 @@ uint8_t MemoryInline::Read8Slow(uint32_t addr) {
 uint16_t MemoryInline::Read16Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         if (!IsDeviceMmioAddress(addr)) return 0;  // nothing on the bus there: reads 0, writes dropped
+        if (IsGpuControlMmio(addr)) return static_cast<uint16_t>(ReadGpuControlMmio(addr));
         ThrowMmioReadBlocked(addr, sizeof(uint16_t));
     }
     return ReadScalar<uint16_t>(addr);
@@ -1088,6 +1138,7 @@ uint16_t MemoryInline::Read16Slow(uint32_t addr) {
 uint32_t MemoryInline::Read32Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         if (!IsDeviceMmioAddress(addr)) return 0;  // nothing on the bus there: reads 0, writes dropped
+        if (IsGpuControlMmio(addr)) return ReadGpuControlMmio(addr);
         ThrowMmioReadBlocked(addr, sizeof(uint32_t));
     }
     const uint32_t value = ReadScalar<uint32_t>(addr);
@@ -1097,6 +1148,7 @@ uint32_t MemoryInline::Read32Slow(uint32_t addr) {
 uint64_t MemoryInline::Read64Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         if (!IsDeviceMmioAddress(addr)) return 0;  // nothing on the bus there: reads 0, writes dropped
+        if (IsGpuControlMmio(addr)) return ReadGpuControlMmio(addr);
         ThrowMmioReadBlocked(addr, sizeof(uint64_t));
     }
     return ReadScalar<uint64_t>(addr);
@@ -1130,7 +1182,7 @@ void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1142,7 +1194,11 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr)) return;
+        if (IsGpuControlMmio(addr)) {
+            WriteGpuControlMmio16(addr, val);
+            return;
+        }
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1154,7 +1210,11 @@ void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr)) return;
+        if (IsGpuControlMmio(addr)) {
+            WriteGpuControlMmio32(addr, val);
+            return;
+        }
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1169,7 +1229,7 @@ void MemoryInline::Write64Slow(uint32_t addr, uint64_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1180,11 +1240,11 @@ void MemoryInline::WriteFloat32Slow(uint32_t addr, double val) {
     // truncated integer.
     const uint32_t bits = ConvertPpcDoubleToSingleBits(val);
     if (IsGpuFifoAddress(addr)) {
-        GX_HLE_FIFO_WriteFloat(PpcSingleBitsToFloat(bits));
+        GX_HLE_FIFO_Write32(bits);
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
         throw Memory::AccessViolation(addr, sizeof(float), "MMIO write blocked (non-GPU)");
     }
 
