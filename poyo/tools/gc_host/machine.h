@@ -10,6 +10,7 @@
 // `mu` guards what both threads touch: the interrupt causes and the timed device state.
 #pragma once
 
+#include "ax.h"
 #include "gx_fifo.h"
 #include "mem/guest_memory.h"
 #include "poyo/engine.h"
@@ -57,6 +58,26 @@ private:
     std::mutex mu_;
 };
 
+// A controller's state as the SI reports it: buttons (PAD_BUTTON_* bits), the sticks (0x80 centred) and the analog
+// triggers.
+struct PadInput {
+    uint16_t buttons = 0;
+    uint8_t stick[2] = {0x80, 0x80}, cstick[2] = {0x80, 0x80}, trigger[2] = {0, 0};
+};
+
+// What the machine shows and plays, and where its controllers come from (live.cpp: a window through Aurora). Every
+// call is on the CPU thread except Audio, which the timer thread makes.
+class Frontend {
+public:
+    virtual ~Frontend() = default;
+    // GX FIFO bytes, in order, as the graphics processor receives them.
+    virtual void Fifo(const uint8_t* bytes, uint32_t size) = 0;
+    // A frame's XFB copy was sent: show it and read the controllers. False once the user has closed the window.
+    virtual bool Frame(PadInput pads[4]) = 0;
+    // What the audio DMA plays: `frames` interleaved left / right samples at `rate` Hz.
+    virtual void Audio(const int16_t* lr, uint32_t frames, uint32_t rate) = 0;
+};
+
 struct Options {
     double seconds = 0;          // 0: until killed
     bool ir = false;             // Poyo's IR interpreter instead of native code
@@ -81,6 +102,9 @@ public:
     bool Boot();
     int Run();
     std::vector<PadStep> padScript;
+    Frontend* frontend = nullptr;  // none: headless
+    AxHle& ax() { return ax_; }
+    uint8_t* GuestRam() { return mem_->base(); }  // MEM1, physical address 0
 
 private:
     // ---- machine.cpp: time, memory, interrupts, exceptions, the CPU and timer threads, boot
@@ -158,6 +182,8 @@ private:
     void DspMail(uint32_t mail);
     void DspWrite16(uint32_t off, uint16_t v);
     void DspTimer(Clock::time_point now);
+    void AidPlay(Clock::time_point now);
+    static void AxWrite(void* user, uint32_t phys, const void* src, uint32_t size);
 
     Options opt_;
     Disc disc_;
@@ -192,8 +218,9 @@ private:
     uint64_t viLastHalfline_ = 0;
 
     // SI
-    uint16_t padButtons_[4] = {};
-    uint8_t padStick_[4][2] = {{0x80, 0x80}, {0x80, 0x80}, {0x80, 0x80}, {0x80, 0x80}};
+    PadInput pads_[4];      // what the SI reports
+    PadInput livePads_[4];  // the front end's, at the last frame
+    bool presentPending_ = false;  // an XFB copy went to the front end: show it at the next stop
 
     // EXI
     ExiChan exi_[3];
@@ -213,6 +240,8 @@ private:
     uint16_t cpuMailHi_ = 0;
     uint32_t romNext_ = 0, romRam_ = 0, romLen_ = 0;
     int axState_ = 0;  // 0: waiting for a command list's size, 1: its address, 2: the next task mail
+    uint32_t axListWords_ = 0;
+    AxHle ax_;
     uint64_t axLists_ = 0;
     uint16_t dspcr_ = 0x0804;  // Halt | DSPInit
     uint64_t initCodeClearTb_ = 0;

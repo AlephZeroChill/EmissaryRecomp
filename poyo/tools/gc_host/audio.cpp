@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // gc_host audio: AI (the stream sample counter), the DSP's mailboxes and the microcode protocols the CPU side waits
-// on (the ROM's boot handshake, the IPL's init microcode, AX's command lists; no mixing), ARAM DMA and audio DMA
-// timing. Mail protocols as Dolphin's DSP HLE (ROM.cpp, INIT.cpp, AX.cpp).
+// on (the ROM's boot handshake, the IPL's init microcode, AX's command lists, mixed by ax.cpp), ARAM DMA and the audio
+// DMA, which hands what it plays to the front end. Mail protocols as Dolphin's DSP HLE (ROM.cpp, INIT.cpp, AX.cpp).
 #include "machine.h"
 
 #include <algorithm>
@@ -123,8 +123,10 @@ void Machine::DspMail(uint32_t mail) {
             else if (romNext_ == 0x80F3D001u) {  // the start pc: the task runs
                 std::vector<uint8_t> code(romLen_);
                 RamRead(romRam_, code.data(), romLen_);
+                const uint32_t hash = HashEctor(code.data(), romLen_);
                 std::fprintf(stderr, "[dsp] boot task: %u bytes from %08x, hash %08x (run as AX)\n", romLen_, romRam_,
-                             HashEctor(code.data(), romLen_));
+                             hash);
+                ax_.ucodeHash = hash;
                 SetUcode(Ucode::Ax);
                 return;
             }
@@ -133,11 +135,16 @@ void Machine::DspMail(uint32_t mail) {
         case Ucode::Init: return;
         case Ucode::Ax:
             if (axState_ == 0) {  // 0xBABExxxx: a command list's size; its address follows
-                if ((mail & 0xFFFF0000u) == 0xBABE0000u) axState_ = 1;
-                else Log("[dsp] AX: unexpected mail %08x\n", mail);
+                if ((mail & 0xFFFF0000u) == 0xBABE0000u) {
+                    axListWords_ = mail & 0xFFFF;
+                    axState_ = 1;
+                } else {
+                    Log("[dsp] AX: unexpected mail %08x\n", mail);
+                }
             } else if (axState_ == 1) {
                 ++axLists_;
-                DspPush(0xDCD10002u, true);  // DSP_YIELD: the list is done (not mixed)
+                ax_.RunList(mail & 0x01FFFFFFu, axListWords_);
+                DspPush(0xDCD10002u, true);  // DSP_YIELD: the list is done
                 axState_ = 2;
             } else {
                 switch (mail | 0xCDD10000u) {
@@ -198,7 +205,7 @@ void Machine::DspWrite16(uint32_t off, uint16_t v) {
             const bool was = aidOn_;
             aidOn_ = v & 0x8000;
             aidBlocks_ = v & 0x7FFF;
-            if (aidOn_ && !was) {
+            if (aidOn_ && !was) {  // the first buffer's interrupt comes at once (Dolphin: 200 cycles)
                 aidNext_ = Clock::now() + microseconds(50);
                 timerCv_.notify_all();
             }
@@ -214,11 +221,34 @@ void Machine::DspTimer(Clock::time_point now) {
         dspcr_ &= ~0x400;
         W16(0x500A, dspcr_);
     }
-    if (aidOn_ && now >= aidNext_) {  // a buffer played: 250 us per block (4 kHz, Dolphin's rate)
-        dspcr_ |= 0x08;
-        DspInterrupts();
-        aidNext_ = now + microseconds(250) * std::max<uint32_t>(aidBlocks_, 1);
+    if (aidOn_ && now >= aidNext_) AidPlay(now);
+}
+
+// The audio DMA reaches the end of a buffer: it raises its interrupt (the game programs the buffer after next) and
+// starts the buffer the registers hold now, 8 stereo samples per 32-byte block at the DSP rate (AICR AIDFR: 32 or
+// 48 kHz), which the front end plays.
+void Machine::AidPlay(Clock::time_point now) {
+    dspcr_ |= 0x08;
+    DspInterrupts();
+    const uint32_t blocks = std::max<uint32_t>(aidBlocks_, 1), addr = R32(0x5030) & 0x03FFFFE0u;
+    const uint32_t rate = (R32(0x6C00) & 0x40) ? 32000 : 48000;
+    if (frontend) {
+        const uint32_t frames = blocks * 8;
+        std::vector<uint8_t> raw(blocks * 32);
+        std::vector<int16_t> lr(2 * frames);
+        RamRead(addr, raw.data(), blocks * 32);
+        for (uint32_t i = 0; i < frames; ++i) {  // big-endian, right then left
+            lr[2 * i] = static_cast<int16_t>((raw[4 * i + 2] << 8) | raw[4 * i + 3]);
+            lr[2 * i + 1] = static_cast<int16_t>((raw[4 * i] << 8) | raw[4 * i + 1]);
+        }
+        frontend->Audio(lr.data(), frames, rate);
     }
+    const auto due = aidNext_ + nanoseconds(uint64_t(blocks) * 8 * 1'000'000'000ull / rate);
+    aidNext_ = due > now ? due : now;  // a late timer does not shorten the buffers after it
+}
+
+void Machine::AxWrite(void* user, uint32_t phys, const void* src, uint32_t size) {
+    static_cast<Machine*>(user)->RamWrite(phys, src, size);
 }
 
 }  // namespace gc

@@ -114,7 +114,14 @@ void Machine::PeBp(uint8_t reg, uint32_t v) {
 void Machine::BpThunk(void* user, uint8_t reg, uint32_t v, bool) {
     auto* m = static_cast<Machine*>(user);
     m->PeBp(reg, v);
-    if (reg == 0x52 && (v & (1u << 14))) m->PadFrame(m->fifo_.xfbCopies + 1);  // an XFB copy: the next frame's input
+    if (reg == 0x52 && (v & (1u << 14))) {  // an XFB copy: the frame is shown, and the next frame's input read
+        if (m->frontend) {
+            m->presentPending_ = true;  // at the next stop: the front end must not run inside the store handler
+            m->eng_->RequestStop();
+        } else {
+            m->PadFrame(m->fifo_.xfbCopies + 1);
+        }
+    }
 }
 
 // Gather-pipe bytes: into RAM at the CPU FIFO's write pointer, as the PI does, then walked. The GPU here consumes them
@@ -135,6 +142,7 @@ void Machine::FifoWrite(const uint8_t* bytes, uint32_t size) {
     W16(0x0038, uint16_t(w)); W16(0x003A, uint16_t(w >> 16));  // CP read pointer
     W16(0x0030, 0); W16(0x0032, 0);                            // read-write distance
     fifo_.Push(bytes, size);
+    if (frontend) frontend->Fifo(bytes, size);
 }
 
 }  // namespace gc

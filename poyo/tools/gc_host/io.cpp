@@ -75,26 +75,24 @@ void Machine::DiCommand() {
 
 // At each XFB copy: every port's buttons and stick for the next frame, from the script.
 void Machine::PadFrame(uint64_t frame) {
-    for (int c = 0; c < 4; ++c) {
-        padButtons_[c] = 0;
-        padStick_[c][0] = padStick_[c][1] = 0x80;
-    }
+    for (int c = 0; c < 4; ++c) pads_[c] = livePads_[c];
     for (const PadStep& s : padScript)
         if (frame >= s.frame && frame < s.frame + s.frames) {
-            padButtons_[s.port] |= s.buttons;
+            pads_[s.port].buttons |= s.buttons;
             if (s.x >= 0) {
-                padStick_[s.port][0] = uint8_t(s.x);
-                padStick_[s.port][1] = uint8_t(s.y);
+                pads_[s.port].stick[0] = uint8_t(s.x);
+                pads_[s.port].stick[1] = uint8_t(s.y);
             }
         }
     SiFillPads();
 }
 
-// A standard controller's poll response (analog mode 3): buttons | PAD_USE_ORIGIN, stick X, stick Y; C stick
-// centred, triggers released.
+// A standard controller's poll response (analog mode 3): buttons | PAD_USE_ORIGIN, stick X, stick Y; C stick X, Y,
+// left and right trigger.
 void Machine::PadWords(int port, uint32_t* hi, uint32_t* lo) const {
-    *hi = padStick_[port][1] | (uint32_t(padStick_[port][0]) << 8) | (uint32_t(padButtons_[port] | 0x0080u) << 16);
-    *lo = 0x80800000u;
+    const PadInput& p = pads_[port];
+    *hi = p.stick[1] | (uint32_t(p.stick[0]) << 8) | (uint32_t((p.buttons & 0x1F7Fu) | 0x0080u) << 16);
+    *lo = p.trigger[1] | (uint32_t(p.trigger[0]) << 8) | (uint32_t(p.cstick[1]) << 16) | (uint32_t(p.cstick[0]) << 24);
 }
 
 // Polling results are always fresh (SISR RDST on every channel): PADRead reads the input buffers whenever it likes.

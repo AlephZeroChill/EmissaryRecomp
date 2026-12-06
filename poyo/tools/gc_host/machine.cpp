@@ -286,6 +286,12 @@ bool Machine::Init(const char* discPath, const Options& options) {
     fifo_.ram = mem_->base();  // MEM1 at the guest window's start
     fifo_.ramMask = 0x01FFFFFFu;
     if (!opt_.dffPath.empty()) fifo_.RecordDff(opt_.dffPath, opt_.dffFrom, opt_.dffCount, id);
+    ax_.ram = mem_->base();
+    ax_.ramMask = 0x01FFFFFFu;
+    ax_.write = &AxWrite;
+    ax_.writeUser = this;
+    ax_.aram = aram_.data();
+    ax_.aramMask = static_cast<uint32_t>(aram_.size() - 1);
     SramInit();
     W16(0x500A, dspcr_);
     W16(0x5016, 1);  // AR_MODE: ARAM ready
@@ -440,6 +446,11 @@ int Machine::Run() {
                 break;
         }
         if (rc) break;
+        if (presentPending_) {  // an XFB copy went out: the front end shows it and reads the controllers
+            presentPending_ = false;
+            if (!frontend->Frame(livePads_)) break;
+            PadFrame(fifo_.xfbCopies);
+        }
         CheckInterrupts();
         const auto now = Clock::now();
         if (now >= nextReport) {

@@ -4,13 +4,34 @@ Boots a GameCube disc on Poyo with the hardware emulated at the register level. 
 SDK included (OS, DVD, VI, PAD, AX, GX); nothing is replaced with a native. That makes it the general path for games
 Emissary has no per-game support for, and an end-to-end test of Poyo on code that was never translated.
 
-It does not render yet: it walks the GX command stream for what the CPU side waits on (draw done, tokens) and can
-record frames as a Dolphin FIFO log, which `aurora_dff_runner` (Aurora's headless FIFO renderer) draws.
+Built with `GC_HOST_LIVE` it is playable: a window drawn by Aurora straight from the game's GX FIFO, the game's own
+AX mix played through SDL, and controllers and the keyboard read through Aurora. Without it the machine runs headless:
+the GX stream is walked for what the CPU waits on, and frames can be recorded as a Dolphin FIFO log for
+`aurora_dff_runner`.
+
+## Playing
+
+```
+(cd poyo && cmake --preset x64-live) && ninja -C build/poyo/x64-live gc_host
+build/poyo/x64-live/tools/gc_host/gc_host <disc.iso>
+```
+
+Configuring fetches Aurora's dependencies (SDL3 and others) the first time. A controller SDL knows is player 1; the
+keyboard plays player 1 too: arrows for the main stick, IJKL the C stick, X / Z / C / S for A / B / X / Y, Enter for
+Start, D for Z, Q / W for L / R, TFGH the D-pad. Alt+Enter switches to fullscreen and back; closing the window quits.
+
+- `--vsync`: present on the display's refresh (default: each frame as soon as it is ready).
+- `--fullscreen`: start fullscreen.
+- `--scale N`: the window in multiples of 640x480 (default 1.5).
+- `--shot FRAME FILE`: save the picture presented at frame FRAME as a .bmp (repeatable); `--wav FILE`: also write the
+  sound to a .wav. For checking a run without watching it, e.g. under `gamescope --backend headless`.
+- `--headless`: the machine alone, as in a build without Aurora.
 
 ## Usage
 
 ```
-gc_host <disc.iso> [--seconds N] [--pads FILE] [--dff out.dff FROM COUNT] [--ir] [--dump-threads] [--verbose]
+gc_host <disc.iso> [--seconds N] [--pads FILE] [--dff out.dff FROM COUNT] [--dsp-coef FILE] [--ir] [--dump-threads]
+        [--verbose]
 ```
 
 - `--pads FILE`: a controller script, one step per line: `FRAME PORT BUTTONS FRAMES [X Y]`. From the FRAME-th XFB
@@ -18,6 +39,9 @@ gc_host <disc.iso> [--seconds N] [--pads FILE] [--dff out.dff FROM COUNT] [--ir]
   commas, or `-`) and, with X Y, its main stick (0-255, 128 centred). Lines starting with `#` are comments.
 - `--dff out.dff FROM COUNT`: records frames FROM to FROM+COUNT-1. Then `aurora_dff_runner out.dff --out-dir DIR`
   writes them as PNGs.
+- `--dsp-coef FILE`: the DSP coefficient ROM (`dsp_coef.bin`) for the AX voices' polyphase resampling. By default
+  gc_host looks next to itself, then in the source tree (`wiicompiled/runtime/assets/dsp`); without it those voices
+  are resampled linearly, as Dolphin does.
 - `--ir`: Poyo's IR interpreter instead of native code (to tell a code generation bug from a host bug).
 - `--dump-threads`: the OS thread list (retail SDK layout) at exit, for a game that stops making progress.
 
@@ -69,10 +93,24 @@ and their side effects. A timer thread advances what moves with time.
 | SI | four standard controllers (ID, origin, direct polls, polled input buffers always fresh), from the pad script |
 | EXI | the IPL device: RTC, SRAM (Dolphin's defaults), UART; the memory card slots are empty |
 | AI | the stream sample counter (AISCNT) and its interrupt |
-| DSP | mailboxes, the ROM's boot handshake, the IPL init microcode, AX's command-list protocol (lists are acknowledged, not mixed), audio DMA interrupts every 250 us per block |
+| DSP | mailboxes, the ROM's boot handshake, the IPL init microcode, AX's command lists (mixed by `ax.cpp`, below) |
+| Audio DMA | 32-byte blocks at the AI's DSP rate (32 or 48 kHz); each buffer goes to the front end as it starts, its interrupt when it ends |
 | ARAM | 16 MiB, DMA both ways |
 | CP / PE | status, draw done and token interrupts; the FIFO is consumed at once |
-| GX | walked (`gx_fifo.cpp`): vertex formats to size draws, BP state, TMEM loads (TLUT, preload), display lists in place |
+| GX | walked (`gx_fifo.cpp`): vertex formats to size draws, BP state, TMEM loads (TLUT, preload), display lists in place; drawn by Aurora in a live build |
+
+**AX.** `ax.cpp` is a port of Dolphin's AX microcode HLE (GameCube): the command lists (setup, voices, aux send and
+return, compressor, output), and per voice the DSP's sample accelerator (ADPCM, PCM8, PCM16 from ARAM, loops and
+stream history), polyphase / linear / nearest resampling, the volume envelope, the low-pass filter and the mix into the
+main and aux buses, with per-millisecond parameter updates. The oldest microcode's voice layout and mixer encoding
+(`0x4E8A8B21`) are handled too.
+
+**Live front end** (`live.cpp`, the `Frontend` interface in `machine.h`). Every gather-pipe run goes to Aurora's
+hardware FIFO decoder (`aurora_submit_guest_fifo`) as well as the walker; Aurora reads display lists, vertex arrays,
+textures and TLUTs from guest memory in place and runs EFB copies natively. At each XFB copy the CPU thread stops,
+presents the frame (the EFB carried over, as the hardware never clears it on its own) and reads the controllers into the
+SI's poll buffers. Audio is queued to an SDL stream; should the sound card's clock run slow, a buffer that would take the
+queue past 100 ms is dropped instead of letting the delay grow.
 
 Approximations worth knowing when a game misbehaves:
 
@@ -83,15 +121,18 @@ Approximations worth knowing when a game misbehaves:
   current for 3 ms after each AI control write so those measurements land in the hardware's window.
 - A stop drops every published dispatch entry, so the timer asks for one at most every 0.5 ms while an interrupt is
   pending (and every 100 ms for the status line).
-- EFB copies and EFB peeks have no effect (nothing renders): copies leave RAM unchanged, peeks read zero.
+- Headless, EFB copies leave RAM unchanged; in a live build Aurora performs them. EFB peeks (CPU reads of the EFB) read
+  zero either way.
+- Aurora reads guest memory when its GX thread decodes, a little after the CPU wrote the FIFO, as a dual-core
+  emulator does.
 
 ## Status
 
-- **Sonic Riders Tournament Edition 3.0** (`GXSRTE`): boots, menus, plays a 4-player race at 60 fps; its frames
-  render correctly through `aurora_dff_runner`. Busy time in the race is about 3-4 ms per frame.
+- **Sonic Riders Tournament Edition 3.0** (`GXSRTE`): playable. Menus and a 4-player race render correctly live at
+  60 fps, with sound. Busy time in the race is about 4.5-5 ms per frame live (3-4 ms headless).
 - **Sonic Gems Collection** (`G2XE8P`, a build that starts Sonic the Fighters): boots through the SDK (OS, DVD, AI
-  calibration, AX), reaches its SEGA logo at 60 fps with interrupts and AX running, but does not get past it, and the
-  logo's frames render untextured. Not understood yet; the missing EFB copy / peek results are the first suspect.
+  calibration, AX), reaches its first screen at 60 fps with interrupts and AX running, but does not get past it: the
+  CPU never idles there and the screen's textures are never drawn, live as headless. Not understood yet.
 
-Not done: rendering live (Aurora's hardware GPU backend), AX mixing (the game is silent), memory cards, the IPL ROM's
-fonts, PAL / progressive timing beyond what the VI registers give, DVD audio streaming, Wii titles.
+Not done: memory cards (games see empty slots), EFB peeks, the IPL ROM's fonts, PAL / progressive timing beyond what
+the VI registers give, DVD audio streaming, Wii titles.

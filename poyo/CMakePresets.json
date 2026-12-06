@@ -13,6 +13,8 @@
       }
     },
     { "name": "x64", "inherits": "native-base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "x64-live", "inherits": "native-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "GC_HOST_LIVE": "ON" } },
     { "name": "x64-debug", "inherits": "native-base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
     { "name": "x64-asan", "inherits": "native-base",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "POYO_SANITIZE": "address,undefined" } },
@@ -30,6 +32,7 @@
   ],
   "buildPresets": [
     { "name": "x64", "configurePreset": "x64" },
+    { "name": "x64-live", "configurePreset": "x64-live" },
     { "name": "x64-debug", "configurePreset": "x64-debug" },
     { "name": "x64-asan", "configurePreset": "x64-asan" },
     { "name": "x64-tsan", "configurePreset": "x64-tsan" },
