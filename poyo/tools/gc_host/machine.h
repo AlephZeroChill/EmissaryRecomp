@@ -127,10 +127,10 @@ private:
     void Store(uint32_t address, const uint8_t* bytes, uint32_t size);
     void Note(uint32_t address, uint32_t size, uint64_t v);
     void TimerLoop();
-    // Completions the hardware takes time for (a DVD transfer, an ARAM DMA, the DSP finishing a command list), raised
-    // by the timer thread when due, with mu_ held. Done at once, a completion can reach the guest between its request
-    // and its wait for it, and the wakeup is lost (a thread that starts a read and then sleeps until the callback
-    // wakes it sleeps forever).
+    // Completions the hardware takes time for (a DVD transfer, an ARAM DMA, the DSP finishing a command list), with
+    // Dolphin's timings, raised by the timer thread when due, with mu_ held. Done at once, a completion can reach the
+    // guest between its request and its wait for it, and the wakeup is lost (a thread that starts a read and then
+    // sleeps until the callback wakes it sleeps forever).
     enum class Done { Di, Aram, AxList };
     void Defer(Clock::duration after, Done what);
     void RunDeferred(Clock::time_point now);

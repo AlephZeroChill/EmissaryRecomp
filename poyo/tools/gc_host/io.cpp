@@ -67,9 +67,14 @@ void Machine::DiCommand() {
         W32(0x6014, mar + moved);
         W32(0x6018, len - moved);
     }
-    // The data is in place now; the command completes (TSTART clears, TCINT) after the drive's time: 0.5 ms, plus the
-    // transfer at 8 MiB/s (a real drive manages about 3).
-    Defer(std::chrono::microseconds(500) + std::chrono::nanoseconds(uint64_t{moved} * 1'000'000'000ull / (8u << 20)), Done::Di);
+    // The data is in place now; the command completes (TSTART clears, TCINT) after the drive's time, with Dolphin's
+    // constants (DVDInterface.cpp): 300 us for a command, 600 us for a read to start, then the transfer at 32 MiB/s
+    // (Dolphin's rate from its read-ahead buffer, which "speed up disc transfer rate" uses for every read; its default
+    // also models seeks, rotation and the disc's 2.1-3.3 MB/s).
+    const bool read = (c0 >> 24) == 0xA8;
+    Defer(std::chrono::microseconds(read ? 600 : 300) +
+              std::chrono::nanoseconds(uint64_t{moved} * 1'000'000'000ull / (32u << 20)),
+          Done::Di);
 }
 
 // ------------------------------------------------------------------------------------------------- SI

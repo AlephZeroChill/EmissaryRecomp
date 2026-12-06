@@ -242,8 +242,11 @@ void Machine::RunDeferred(Clock::time_point now) {
                 W32(0x5028, R32(0x5028) & 0x80000000u);
                 DspInterrupts();
                 break;
-            case Done::AxList:  // DSP_YIELD: the command list is done
-                if (ucode_ == Ucode::Ax) DspPush(0xDCD10002u, true);
+            case Done::AxList:  // DSP_YIELD's interrupt (its mail went up with the list)
+                if (ucode_ == Ucode::Ax) {
+                    dspcr_ |= 0x80;
+                    DspInterrupts();
+                }
                 break;
         }
     }

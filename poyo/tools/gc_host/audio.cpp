@@ -145,9 +145,10 @@ void Machine::DspMail(uint32_t mail) {
             } else if (axState_ == 1) {
                 ++axLists_;
                 ax_.RunList(mail & 0x01FFFFFFu, axListWords_);
-                // DSP_YIELD once the list is done: mixed now, reported after the DSP's time for it (Dolphin delays it
-                // too: a game that sees it at once can miss it).
-                Defer(microseconds(100), Done::AxList);
+                // DSP_YIELD: the list is mixed now and its mail readable at once, its interrupt 2500 CPU cycles later, as
+                // Dolphin's AX HLE does (AX.cpp SignalWorkEnd: a game interrupted at once can miss it).
+                DspPush(0xDCD10002u, false);
+                Defer(nanoseconds(2500ull * 1'000'000'000ull / 486'000'000ull), Done::AxList);
                 axState_ = 2;
             } else {
                 switch (mail | 0xCDD10000u) {
@@ -198,10 +199,11 @@ void Machine::DspWrite16(uint32_t off, uint16_t v) {
                 if (cnt >> 31) RamWrite(mm, aram_.data() + ar, m);  // ARAM -> main memory
                 else RamRead(mm, aram_.data() + ar, m);
             }
-            // Moved now; in progress (DSPCR 0x200) for the transfer's time at the ARAM's ~80 MB/s, then the interrupt.
+            // Moved now; in progress (DSPCR 0x200) for the transfer's time, then the interrupt: 246 CPU cycles (486 MHz) per
+            // 32 bytes, Dolphin's rate measured on hardware (DSP.cpp Do_ARAM_DMA).
             dspcr_ |= 0x200;
             W16(0x500A, dspcr_);
-            Defer(microseconds(5) + nanoseconds(uint64_t{n} * 1'000'000'000ull / 80'000'000ull), Done::Aram);
+            Defer(nanoseconds(uint64_t{n / 32} * 246 * 1'000'000'000ull / 486'000'000ull), Done::Aram);
             return;
         }
         case 0x36: {  // audio DMA: enable and block count (32 bytes = 8 stereo samples each)
