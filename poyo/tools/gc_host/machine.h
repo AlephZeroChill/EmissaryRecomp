@@ -109,7 +109,14 @@ public:
 
 private:
     // ---- machine.cpp: time, memory, interrupts, exceptions, the CPU and timer threads, boot
-    uint64_t Tb() const;  // the time base (40.5 MHz) from wall time
+    // The guest clock: wall time since boot less what the guest never got to use (Poyo building code on demand, the
+    // front end presenting a frame). The devices keep time by it, as Dolphin keeps time from the CPU's cycles: a host
+    // stall then holds the console's timers with the guest instead of letting one fire between two of its
+    // instructions (an alarm set just before a thread sleeps on it would wake no one, and the thread sleeps forever).
+    // Time points on it are t0_ + guest time. Monotonic; any thread.
+    Clock::time_point GuestNow() const;
+    void HostStall(bool begin);  // the CPU thread doing host work (the front end): guest time stands still
+    uint64_t Tb() const;  // the time base (40.5 MHz) from guest time
     uint8_t* Mm(uint32_t reg) { return mem_->MmioHost(0xCC000000u | (reg & 0xFFFFu)); }
     void W16(uint32_t reg, uint16_t v) { uint8_t* p = Mm(reg); p[0] = uint8_t(v >> 8); p[1] = uint8_t(v); }
     void W32(uint32_t reg, uint32_t v) { W16(reg, uint16_t(v >> 16)); W16(reg + 2, uint16_t(v)); }
@@ -204,8 +211,12 @@ private:
     std::atomic<bool> quit_{false};
     Clock::time_point t0_;
     uint64_t tbPreset_ = 0;
-    std::map<std::string, uint64_t> unhandled_;
-    std::vector<std::pair<Clock::time_point, Done>> deferred_;  // mu_  // MMIO writes with no model, each noted once
+    std::map<std::string, uint64_t> unhandled_;  // MMIO writes with no model, each noted once
+    uint64_t stallAtBoot_ = 0;                      // Poyo's StallNanos at t0_
+    std::atomic<int64_t> hostStallSince_{0};        // steady_clock ns (0: none)
+    std::atomic<uint64_t> hostStallTotal_{0};
+    mutable std::atomic<int64_t> lastGuestNs_{0};   // keeps GuestNow monotonic
+    std::vector<std::pair<Clock::time_point, Done>> deferred_;  // mu_; guest time
 
     // CPU loop counters
     uint64_t exceptions_[16] = {};

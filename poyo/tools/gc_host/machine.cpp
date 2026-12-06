@@ -55,8 +55,32 @@ uint32_t Disc::Read32(uint64_t offset) {
 
 constexpr double kTbHz = 40500000.0;  // the time base runs at a quarter of the 162 MHz bus
 
+Clock::time_point Machine::GuestNow() const {
+    const int64_t wall = duration_cast<nanoseconds>(Clock::now().time_since_epoch()).count();
+    const int64_t t0 = duration_cast<nanoseconds>(t0_.time_since_epoch()).count();
+    const int64_t hostSince = hostStallSince_.load(std::memory_order_acquire);
+    uint64_t stall = eng_->StallNanos(wall) - stallAtBoot_ + hostStallTotal_.load(std::memory_order_acquire);
+    if (hostSince && wall > hostSince) stall += static_cast<uint64_t>(wall - hostSince);
+    int64_t g = wall - t0 - static_cast<int64_t>(stall);
+    int64_t last = lastGuestNs_.load(std::memory_order_relaxed);
+    while (g > last && !lastGuestNs_.compare_exchange_weak(last, g, std::memory_order_relaxed)) {
+    }
+    return t0_ + nanoseconds(std::max(g, last));
+}
+
+void Machine::HostStall(bool begin) {
+    const int64_t now = duration_cast<nanoseconds>(Clock::now().time_since_epoch()).count();
+    if (begin) {
+        hostStallSince_.store(now, std::memory_order_release);
+        return;
+    }
+    const int64_t since = hostStallSince_.load(std::memory_order_acquire);
+    hostStallTotal_.fetch_add(static_cast<uint64_t>(now - since), std::memory_order_acq_rel);
+    hostStallSince_.store(0, std::memory_order_release);
+}
+
 uint64_t Machine::Tb() const {
-    return tbPreset_ + static_cast<uint64_t>(duration<double>(Clock::now() - t0_).count() * kTbHz);
+    return tbPreset_ + static_cast<uint64_t>(duration<double>(GuestNow() - t0_).count() * kTbHz);
 }
 
 void Machine::RamWrite(uint32_t phys, const void* src, uint32_t size) {
@@ -219,7 +243,7 @@ void Machine::Store(uint32_t address, const uint8_t* bytes, uint32_t size) {
 // ------------------------------------------------------------------------------------------------- timer thread
 
 void Machine::Defer(Clock::duration after, Done what) {
-    deferred_.emplace_back(Clock::now() + after, what);
+    deferred_.emplace_back(GuestNow() + after, what);
     timerCv_.notify_all();
 }
 
@@ -256,11 +280,11 @@ void Machine::TimerLoop() {
     std::unique_lock l(mu_);
     auto nextTick = Clock::now(), nextIrqStop = nextTick;
     while (!quit_) {
-        const auto now = Clock::now();
+        const auto now = Clock::now(), guest = GuestNow();
         ViUpdate();
-        DspTimer(now);
-        AiTimer(now);
-        RunDeferred(now);
+        DspTimer(guest);
+        AiTimer(guest);
+        RunDeferred(guest);
         if (decArmed_ && Tb() >= decTb_ + decValue_ + 1) {
             decArmed_ = false;
             decPending_ = true;
@@ -274,13 +298,14 @@ void Machine::TimerLoop() {
             nextIrqStop = now + microseconds(500);
             if (now >= nextTick) nextTick = now + milliseconds(100);
         }
-        if (aiPlaying_ && now < aiFineUntil_) {  // AISCNT edges the guest may be timing (AiWrite): keep it current
+        if (aiPlaying_ && guest < aiFineUntil_) {  // AISCNT edges the guest may be timing (AiWrite): keep it current
             l.unlock();
             std::this_thread::yield();
             l.lock();
         } else {
             auto until = now + microseconds(250);
-            for (const auto& d : deferred_) until = std::min(until, d.first);
+            for (const auto& d : deferred_)  // guest time runs no faster than wall time: a wall wait this long is not late
+                if (d.first > guest) until = std::min(until, now + (d.first - guest));
             timerCv_.wait_until(l, until);
         }
     }
@@ -356,6 +381,7 @@ bool Machine::Boot() {
     RamW32(0xC00, 0x4C000064);
     tbPreset_ = static_cast<uint64_t>(std::time(nullptr) - 946684800) * 40500000ull;  // since 2000-01-01
     t0_ = Clock::now();
+    stallAtBoot_ = eng_->StallNanos(duration_cast<nanoseconds>(t0_.time_since_epoch()).count());
     RamW32(0x30D8, uint32_t(tbPreset_ >> 32));
     RamW32(0x30DC, uint32_t(tbPreset_));
     st_.msr = 0x2032;                        // FP | IR | DR | RI
@@ -485,7 +511,10 @@ int Machine::Run() {
         if (rc) break;
         if (presentPending_) {  // an XFB copy went out: the front end shows it and reads the controllers
             presentPending_ = false;
-            if (!frontend->Frame(livePads_)) break;
+            HostStall(true);
+            const bool open = frontend->Frame(livePads_);
+            HostStall(false);
+            if (!open) break;
             PadFrame(fifo_.xfbCopies);
         }
         CheckInterrupts();

@@ -21,7 +21,7 @@ uint32_t Machine::AiCount(Clock::time_point now) {
 }
 
 void Machine::AiWrite(uint32_t off, uint32_t v) {
-    const auto now = Clock::now();
+    const auto now = GuestNow();
     if (off == 0x00) {  // AICR: AIINT write 1 to clear, SCRESET zeroes the counter
         uint32_t cr = R32(0x6C00);
         const uint32_t count = AiCount(now);
@@ -212,7 +212,7 @@ void Machine::DspWrite16(uint32_t off, uint16_t v) {
             aidOn_ = v & 0x8000;
             aidBlocks_ = v & 0x7FFF;
             if (aidOn_ && !was) {  // the first buffer's interrupt comes at once (Dolphin: 200 cycles)
-                aidNext_ = Clock::now() + microseconds(50);
+                aidNext_ = GuestNow() + microseconds(50);
                 timerCv_.notify_all();
             }
             W16(0x503A, uint16_t(aidBlocks_ ? aidBlocks_ - 1 : 0));

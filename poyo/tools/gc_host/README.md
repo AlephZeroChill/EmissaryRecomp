@@ -79,7 +79,8 @@ Exception handlers run at their physical vectors; Poyo fetches from the cached v
 **Engine options and hooks it relies on** (all off or unset by default, so Emissary's runtime is unaffected):
 
 - `SetStoreHandler` with the GX write-gather pipe: every MMIO store, the FIFO in runs.
-- `SetTimebase`: the time base from wall time (40.5 MHz).
+- `SetTimebase`: the time base from guest time (40.5 MHz; below).
+- `StallNanos`: the time Poyo spent compiling on demand, which guest time leaves out.
 - `SetSprHandler`: DEC reads and writes (the decrementer is scheduled from them), time-base writes.
 - `EngineOptions::pollLoops`: a loop polls for `RequestStop`, so a guest loop waiting for an interrupt's side effect
   can be stopped and the interrupt delivered.
@@ -95,14 +96,14 @@ and their side effects. A timer thread advances what moves with time.
 | Device | Modelled |
 |---|---|
 | PI | interrupt cause and mask, the CPU FIFO's base / end / write pointer |
-| VI | beam position (DPV / DPH) and display interrupts from wall time and the game's timing registers |
-| DI | reads (with the disc ID subcommand), inquiry, seek / stream / motor commands as no-ops, completion interrupt |
+| VI | beam position (DPV / DPH) and display interrupts from guest time and the game's timing registers |
+| DI | reads (with the disc ID subcommand), inquiry, seek / stream / motor commands as no-ops; each completes after Dolphin's time (300 us, a read 600 us plus 32 MiB/s) |
 | SI | four standard controllers (ID, origin, direct polls, polled input buffers always fresh), from the pad script |
 | EXI | the IPL device: RTC, SRAM (Dolphin's defaults), UART; the memory card slots are empty |
 | AI | the stream sample counter (AISCNT) and its interrupt |
-| DSP | mailboxes, the ROM's boot handshake, the IPL init microcode, AX's command lists (mixed by `ax.cpp`, below) |
+| DSP | mailboxes, the ROM's boot handshake, the IPL init microcode, AX's command lists (mixed by `ax.cpp`, below; the done mail at once, its interrupt 2500 CPU cycles later, as Dolphin) |
 | Audio DMA | 32-byte blocks at the AI's DSP rate (32 or 48 kHz); each buffer goes to the front end as it starts, its interrupt when it ends |
-| ARAM | 16 MiB, DMA both ways |
+| ARAM | 16 MiB, DMA both ways, busy for Dolphin's measured 246 CPU cycles per 32 bytes |
 | CP / PE | status, draw done and token interrupts; the FIFO is consumed at once |
 | GX | walked (`gx_fifo.cpp`): vertex formats to size draws, BP state, TMEM loads (TLUT, preload), display lists in place; drawn by Aurora in a live build |
 
@@ -121,7 +122,12 @@ queue past 100 ms is dropped instead of letting the delay grow.
 
 Approximations worth knowing when a game misbehaves:
 
-- Time is wall time, not cycle counted: runs are not deterministic.
+- Time is guest time, not cycle counted: wall time since boot, less the time the guest could not run (Poyo compiling a
+  region on demand, the front end presenting a frame). Every device keeps time by it: the time base and decrementer,
+  the video beam, the AI sample counter, the audio DMA, and the DVD / ARAM DMA / AX completions (which take Dolphin's
+  times). Kept by wall time, a host stall let console time pass between two guest instructions: an alarm set just
+  before a thread slept on it fired before the sleep, nothing woke the thread, and the game froze or never finished
+  loading. When the guest falls behind, the game runs slower, as Dolphin's does; runs are still not deterministic.
 - Reading the DSP's mailbox has no side effect here (Poyo's MMIO loads read backing), so a DSP mail is taken as read
   when the CPU next writes a mail to the DSP. The ROM handshake and AX alternate that way.
 - The SDK's `AIInit` times single sample-counter edges with interrupts off; the timer keeps AISCNT continuously

@@ -30,7 +30,7 @@ double Machine::ViHalflineSeconds() { return ViHlw() / ((R16(0x206C) & 1) ? 27.0
 // The beam (DPV / DPH) and the display interrupts (DI0..DI3) for every half-line crossed since the last update.
 void Machine::ViUpdate() {
     const uint32_t total = ViHalflines(), hlw = ViHlw();
-    const double pos = duration<double>(Clock::now() - t0_).count() / ViHalflineSeconds();
+    const double pos = duration<double>(GuestNow() - t0_).count() / ViHalflineSeconds();
     const uint64_t abs = static_cast<uint64_t>(pos);
     const uint32_t hl = static_cast<uint32_t>(abs % total);
     W16(0x202C, uint16_t(1 + hl / 2));
