@@ -91,6 +91,7 @@ void Machine::DspInterrupts() {
 void Machine::SetUcode(Ucode u) {
     ucode_ = u;
     toCpu_.clear();
+    std::erase_if(deferred_, [](const auto& d) { return d.second == Done::AxList; });  // a list the old microcode ran
     axState_ = 0;
     romNext_ = 0;
     if (u == Ucode::Rom) DspPush(0x8071FEED, false);       // the ROM, ready for a boot task
@@ -144,7 +145,9 @@ void Machine::DspMail(uint32_t mail) {
             } else if (axState_ == 1) {
                 ++axLists_;
                 ax_.RunList(mail & 0x01FFFFFFu, axListWords_);
-                DspPush(0xDCD10002u, true);  // DSP_YIELD: the list is done
+                // DSP_YIELD once the list is done: mixed now, reported after the DSP's time for it (Dolphin delays it
+                // too: a game that sees it at once can miss it).
+                Defer(microseconds(100), Done::AxList);
                 axState_ = 2;
             } else {
                 switch (mail | 0xCDD10000u) {
@@ -168,7 +171,7 @@ void Machine::DspWrite16(uint32_t off, uint16_t v) {
             return;
         case 0x0A: {  // DSPCR: AID / ARAM / DSP interrupts write 1 to clear; reset; init
             const uint16_t old = dspcr_;
-            uint16_t n = (dspcr_ & 0x0A8) & ~(v & 0x0A8);
+            uint16_t n = uint16_t(((dspcr_ & 0x0A8) & ~(v & 0x0A8)) | (dspcr_ & 0x200));  // ARAM DMA in progress: read-only
             n |= v & (0x001 | 0x002 | 0x004 | 0x010 | 0x040 | 0x100 | 0x400 | 0x800);
             if (v & 1) {  // reset: back to the ROM
                 SetUcode(Ucode::Rom);
@@ -186,7 +189,7 @@ void Machine::DspWrite16(uint32_t off, uint16_t v) {
             return;
         }
         case 0x16: W16(0x5016, uint16_t(v | 1)); return;  // AR_MODE: bit 0 reads 1 (ARAM ready)
-        case 0x2A: {  // ARAM DMA count, low half: the transfer (done at once)
+        case 0x2A: {  // ARAM DMA count, low half: the transfer
             W16(0x502A, v);
             const uint32_t mm = R32(0x5020) & 0x03FFFFE0u, ar = R32(0x5024) & 0x03FFFFE0u, cnt = R32(0x5028);
             const uint32_t n = cnt & 0x03FFFFE0u;
@@ -195,9 +198,10 @@ void Machine::DspWrite16(uint32_t off, uint16_t v) {
                 if (cnt >> 31) RamWrite(mm, aram_.data() + ar, m);  // ARAM -> main memory
                 else RamRead(mm, aram_.data() + ar, m);
             }
-            W32(0x5028, cnt & 0x80000000u);
-            dspcr_ |= 0x20;
-            DspInterrupts();
+            // Moved now; in progress (DSPCR 0x200) for the transfer's time at the ARAM's ~80 MB/s, then the interrupt.
+            dspcr_ |= 0x200;
+            W16(0x500A, dspcr_);
+            Defer(microseconds(5) + nanoseconds(uint64_t{n} * 1'000'000'000ull / 80'000'000ull), Done::Aram);
             return;
         }
         case 0x36: {  // audio DMA: enable and block count (32 bytes = 8 stereo samples each)

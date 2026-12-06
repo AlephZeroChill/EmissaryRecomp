@@ -60,15 +60,16 @@ void Machine::DiCommand() {
         case 0xAB: case 0xE1: case 0xE3: case 0xE4: break;      // seek, audio stream, stop motor, audio buffer
         default: Log("[di] unhandled command %08x %08x\n", c0, c1); break;
     }
+    uint32_t moved = 0;
     if (!buf.empty() && len) {
-        const uint32_t n = std::min<uint32_t>(len, static_cast<uint32_t>(buf.size()));
-        RamWrite(mar, buf.data(), n);
-        W32(0x6014, mar + n);
-        W32(0x6018, len - n);
+        moved = std::min<uint32_t>(len, static_cast<uint32_t>(buf.size()));
+        RamWrite(mar, buf.data(), moved);
+        W32(0x6014, mar + moved);
+        W32(0x6018, len - moved);
     }
-    W32(0x601C, R32(0x601C) & ~1u);
-    W32(0x6000, R32(0x6000) | 0x10u);  // TCINT
-    DiInterrupts();
+    // The data is in place now; the command completes (TSTART clears, TCINT) after the drive's time: 0.5 ms, plus the
+    // transfer at 8 MiB/s (a real drive manages about 3).
+    Defer(std::chrono::microseconds(500) + std::chrono::nanoseconds(uint64_t{moved} * 1'000'000'000ull / (8u << 20)), Done::Di);
 }
 
 // ------------------------------------------------------------------------------------------------- SI

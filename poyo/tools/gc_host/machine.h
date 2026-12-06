@@ -127,6 +127,13 @@ private:
     void Store(uint32_t address, const uint8_t* bytes, uint32_t size);
     void Note(uint32_t address, uint32_t size, uint64_t v);
     void TimerLoop();
+    // Completions the hardware takes time for (a DVD transfer, an ARAM DMA, the DSP finishing a command list), raised
+    // by the timer thread when due, with mu_ held. Done at once, a completion can reach the guest between its request
+    // and its wait for it, and the wakeup is lost (a thread that starts a read and then sleeps until the callback
+    // wakes it sleeps forever).
+    enum class Done { Di, Aram, AxList };
+    void Defer(Clock::duration after, Done what);
+    void RunDeferred(Clock::time_point now);
     void Report(Clock::time_point now);
     void DumpThreads();
     static void StoreThunk(void* user, uint32_t address, const uint8_t* bytes, uint32_t size) noexcept;
@@ -197,7 +204,8 @@ private:
     std::atomic<bool> quit_{false};
     Clock::time_point t0_;
     uint64_t tbPreset_ = 0;
-    std::map<std::string, uint64_t> unhandled_;  // MMIO writes with no model, each noted once
+    std::map<std::string, uint64_t> unhandled_;
+    std::vector<std::pair<Clock::time_point, Done>> deferred_;  // mu_  // MMIO writes with no model, each noted once
 
     // CPU loop counters
     uint64_t exceptions_[16] = {};

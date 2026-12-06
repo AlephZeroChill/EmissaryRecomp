@@ -218,6 +218,37 @@ void Machine::Store(uint32_t address, const uint8_t* bytes, uint32_t size) {
 
 // ------------------------------------------------------------------------------------------------- timer thread
 
+void Machine::Defer(Clock::duration after, Done what) {
+    deferred_.emplace_back(Clock::now() + after, what);
+    timerCv_.notify_all();
+}
+
+void Machine::RunDeferred(Clock::time_point now) {
+    for (size_t i = 0; i < deferred_.size();) {
+        if (deferred_[i].first > now) {
+            ++i;
+            continue;
+        }
+        const Done what = deferred_[i].second;
+        deferred_.erase(deferred_.begin() + static_cast<std::ptrdiff_t>(i));
+        switch (what) {
+            case Done::Di:  // the transfer is complete: TSTART clears, TCINT
+                W32(0x601C, R32(0x601C) & ~1u);
+                W32(0x6000, R32(0x6000) | 0x10u);
+                DiInterrupts();
+                break;
+            case Done::Aram:  // DMA no longer in progress, ARAM interrupt
+                dspcr_ = uint16_t((dspcr_ & ~0x200u) | 0x20u);
+                W32(0x5028, R32(0x5028) & 0x80000000u);
+                DspInterrupts();
+                break;
+            case Done::AxList:  // DSP_YIELD: the command list is done
+                if (ucode_ == Ucode::Ax) DspPush(0xDCD10002u, true);
+                break;
+        }
+    }
+}
+
 void Machine::TimerLoop() {
     std::unique_lock l(mu_);
     auto nextTick = Clock::now(), nextIrqStop = nextTick;
@@ -226,6 +257,7 @@ void Machine::TimerLoop() {
         ViUpdate();
         DspTimer(now);
         AiTimer(now);
+        RunDeferred(now);
         if (decArmed_ && Tb() >= decTb_ + decValue_ + 1) {
             decArmed_ = false;
             decPending_ = true;
@@ -244,7 +276,9 @@ void Machine::TimerLoop() {
             std::this_thread::yield();
             l.lock();
         } else {
-            timerCv_.wait_for(l, microseconds(250));
+            auto until = now + microseconds(250);
+            for (const auto& d : deferred_) until = std::min(until, d.first);
+            timerCv_.wait_until(l, until);
         }
     }
 }
