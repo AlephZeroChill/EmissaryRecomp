@@ -66,6 +66,9 @@ bool Live::Init(const LiveOptions& o, uint8_t* mem1, const char* title) {
     config.windowWidth = static_cast<uint32_t>(640 * o.scale);
     config.windowHeight = static_cast<uint32_t>(480 * o.scale);
     config.startFullscreen = o.fullscreen;
+    // Controllers keep playing while another window has focus (a window started from a terminal or a launcher may
+    // never get it on Wayland), as Emissary's own window does.
+    config.allowJoystickBackgroundEvents = true;
     config.msaa = 1;
     config.maxTextureAnisotropy = 16;
     config.logLevel = LOG_WARNING;

@@ -230,7 +230,7 @@ if(MKW_POYO)
     mkw_configure_object_target(mkw_poyo_bridge)
     target_compile_features(mkw_poyo_bridge PRIVATE cxx_std_20)
     set_target_properties(mkw_poyo_bridge PROPERTIES UNITY_BUILD OFF CXX_STANDARD 20)
-    target_link_libraries(mkw_poyo_bridge PRIVATE poyo_runtime poyo_loader mkw_platform mkw::toml11 aurora::gx)
+    target_link_libraries(mkw_poyo_bridge PRIVATE poyo_runtime poyo_loader gc_machine mkw_platform mkw::toml11 aurora::gx)
     mkw_apply_common_compile_options(mkw_poyo_bridge)
     if(BRAWL_ONLINE_ROOT)
         target_compile_definitions(mkw_poyo_bridge PRIVATE MKW_BRAWL_ONLINE_CORE=1)
@@ -278,7 +278,7 @@ function(mkw_configure_product target)
         # Nothing translated, no expansion gate. The bridge, Poyo, and the Gecko code handler Poyo runs (data
         # read at start-up: Sys/Gecko/codehandler.bin beside the executable).
         target_sources(${target} PRIVATE $<TARGET_OBJECTS:mkw_poyo_bridge>)
-        target_link_libraries(${target} PRIVATE poyo_runtime poyo_loader)
+        target_link_libraries(${target} PRIVATE poyo_runtime poyo_loader gc_machine)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/Sys/Gecko"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different

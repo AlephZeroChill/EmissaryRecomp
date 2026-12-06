@@ -1105,7 +1105,7 @@ std::atomic<int> g_gameSpeed{1};
 // shows something (the strap and info screens). Menus a player moves a cursor in keep their speed.
 bool TransitionOrInfo(const std::string& scene) {
     constexpr uint32_t kInstanceSlot = RuntimeConfig::SDA1_BASE - 0x43C0u;
-    const uint32_t manager = Memory::Read32(kInstanceSlot);
+    const uint32_t manager = Memory::Contains(kInstanceSlot, 4) ? Memory::Read32(kInstanceSlot) : 0;
     const bool changing = Memory::Contains(manager, 0x290) && Memory::Read32(manager + 8) != 0;
     return changing || scene == "scStrap" || scene == "scPrizeInfo";
 }

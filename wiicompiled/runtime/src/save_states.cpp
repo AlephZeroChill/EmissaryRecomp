@@ -364,6 +364,7 @@ void FrameBoundary() {
 std::string SceneName() {
     // gfSceneManager::getInstance() is lwz r3, -0x43C0(r13); m_currentScene at +4, its name at +0.
     constexpr uint32_t kInstanceSlot = RuntimeConfig::SDA1_BASE - 0x43C0u;
+    if (!Memory::Contains(kInstanceSlot, 4)) return {};  // no Brawl in memory (a GameCube disc: gamecube_mode.h)
     const uint32_t manager = Memory::Read32(kInstanceSlot);
     if (!Memory::Contains(manager, 8)) return {};
     const uint32_t scene = Memory::Read32(manager + 4);

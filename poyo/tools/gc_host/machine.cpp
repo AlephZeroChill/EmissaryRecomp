@@ -453,7 +453,7 @@ int Machine::Run() {
         }
         CheckInterrupts();
         const auto now = Clock::now();
-        if (now >= nextReport) {
+        if (opt_.status && now >= nextReport) {
             Report(now);
             nextReport = now + seconds(1);
         }

@@ -82,6 +82,7 @@ struct Options {
     double seconds = 0;          // 0: until killed
     bool ir = false;             // Poyo's IR interpreter instead of native code
     bool dumpThreads = false;    // the OS thread list at exit
+    bool status = true;          // the status line once a second
     std::string dffPath;         // record frames [dffFrom, dffFrom + dffCount) as a FIFO log
     uint32_t dffFrom = 0, dffCount = 0;
 };

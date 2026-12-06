@@ -43,5 +43,5 @@ add_subdirectory(src/runtime)
 add_subdirectory(src/loader)
 if(POYO_BUILD_TOOLS)
   add_subdirectory(tools/poyo_dump)
-  add_subdirectory(tools/gc_host)
 endif()
+add_subdirectory(tools/gc_host)  # the gc_machine library always (Emissary's GameCube mode); the tool with the tools

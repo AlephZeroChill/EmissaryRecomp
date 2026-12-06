@@ -111,6 +111,7 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include <aurora/gfx.h>
 #include <dolphin/gx/GXAurora.h>
 #include <dolphin/vi.h>
+#include "gamecube_mode.h"
 
 // Defined in `runtime/src/hle/vi.cpp` (used by GX/VI HLE).
 extern std::atomic_bool g_auroraFrameActive;
@@ -1606,8 +1607,15 @@ int RuntimeMain(int argc, char** argv) {
         }
 #endif
         RuntimeConfigFile::LogLoadedConfig();
+        // A GameCube disc image as the game: Emissary's GameCube machine plays it (gamecube_mode.h), with the window,
+        // settings and controllers below and nothing of Brawl's.
+#if MKW_POYO
+        const bool gameCube = GameCubeMode::IsGameCubeDisc(RuntimeConfigFile::ResolvedDvdRoot());
+#else
+        constexpr bool gameCube = false;
+#endif
         // The player's own extracted game (game_folder.h); on Windows it is asked for at first start.
-        if (!GameFolder::EnsureConfigured()) {
+        if (!gameCube && !GameFolder::EnsureConfigured()) {
             SetRuntimeExitCodeImpl(0);
             ShutdownProcessTranscript();
             return 0;
@@ -1677,15 +1685,17 @@ int RuntimeMain(int argc, char** argv) {
                                               total ? static_cast<float>(static_cast<double>(done) / total) : 1.0f);
             NetplayUi::OnSessionStall();
         });
-        if (RuntimeConfigFile::DiscordPresenceEnabled()) {
-            DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Super Smash Bros. Brawl");
-        }
-        SystemBridge::Initialize();
-        TranslatedFunctionRegistry::Finalize();
+        if (!gameCube) {
+            if (RuntimeConfigFile::DiscordPresenceEnabled()) {
+                DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Super Smash Bros. Brawl");
+            }
+            SystemBridge::Initialize();
+            TranslatedFunctionRegistry::Finalize();
 #if MKW_POYO
-        PoyoBridge::InstallHooks();     // the natives as Poyo hooks
-        PoyoBridge::StartPrecompile();  // queue boot AOT compiles after the hook table is complete
+            PoyoBridge::InstallHooks();     // the natives as Poyo hooks
+            PoyoBridge::StartPrecompile();  // queue boot AOT compiles after the hook table is complete
 #endif
+        }
 
         // Initialize Aurora (graphics backend)
         // We use auto backend (or specific if needed) and set a default window size.
@@ -1875,7 +1885,7 @@ int RuntimeMain(int argc, char** argv) {
         RT_LOG(RT_TAG_RUNTIME) << "graphics adapter: " << GraphicsInfo::Name() << ", compatibility fixes "
                   << (auroraInfo.gpuCompatActive ? "on" : "off") << std::endl;
         aurora_set_frame_worker_wait_callback(ServiceGuestTimingDuringAuroraFrameWait);
-        GxGuestWrite::InstallAuroraHooks();
+        if (!gameCube) GxGuestWrite::InstallAuroraHooks();  // Brawl's memory's write tracking
         DisplaySettings::OnFrameBoundary(auroraInfo.windowSize.native_fb_width,
                                          auroraInfo.windowSize.native_fb_height);
         settings_overlay::InitializeRuntimeSettings();
@@ -1888,6 +1898,16 @@ int RuntimeMain(int argc, char** argv) {
                   << " native=" << auroraInfo.windowSize.native_fb_width << "x"
                   << auroraInfo.windowSize.native_fb_height << std::endl;
         g_auroraInitialized.store(true, std::memory_order_release);
+#if MKW_POYO
+        if (gameCube) {
+            const int code = GameCubeMode::Run(RuntimeConfigFile::ResolvedDvdRoot());
+            WindowPlacementPersistence::Flush(true);
+            aurora_shutdown();
+            SetRuntimeExitCodeImpl(code);
+            ShutdownProcessTranscript();
+            return code;
+        }
+#endif
 
         auto entry = ResolveEntry();
         Gecko::Install();  // mods' Gecko codes (UserData/SD/<mod>/RSBE01.GCT), before the game's first instruction

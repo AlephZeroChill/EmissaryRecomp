@@ -1,8 +1,19 @@
 # gc_host: a GameCube disc booted on Poyo with the hardware emulated at the register level (README.md).
-add_executable(gc_host main.cpp machine.cpp video.cpp io.cpp audio.cpp ax.cpp gx_fifo.cpp)
-poyo_defaults(gc_host)
+# gc_machine is the machine itself (CPU loop, devices, AX, GX walker), for any front end: the gc_host tool here, and
+# Emissary's runtime (its GameCube mode, wiicompiled/runtime/src/gamecube_mode.cpp).
+add_library(gc_machine STATIC machine.cpp video.cpp io.cpp audio.cpp ax.cpp gx_fifo.cpp)
+poyo_defaults(gc_machine)
 find_package(Threads REQUIRED)
-target_link_libraries(gc_host PRIVATE poyo_runtime poyo_mem poyo_base Threads::Threads)
+target_include_directories(gc_machine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(gc_machine PUBLIC poyo_runtime poyo_mem poyo_base Threads::Threads)
+
+if(NOT POYO_BUILD_TOOLS)
+  return()
+endif()
+
+add_executable(gc_host main.cpp)
+poyo_defaults(gc_host)
+target_link_libraries(gc_host PRIVATE gc_machine)
 
 # The DSP coefficient ROM the AX voices' polyphase resampling reads (gc_host also looks next to itself).
 set(GC_HOST_DSP_COEF "${POYO_ROOT}/../wiicompiled/runtime/assets/dsp/dsp_coef.bin")

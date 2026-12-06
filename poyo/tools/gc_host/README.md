@@ -9,7 +9,14 @@ AX mix played through SDL, and controllers and the keyboard read through Aurora.
 the GX stream is walked for what the CPU waits on, and frames can be recorded as a Dolphin FIFO log for
 `aurora_dff_runner`.
 
-## Playing
+## In Emissary
+
+The machine is a library (`gc_machine`) and Emissary's runtime embeds it: in a Poyo build (`MKW_POYO`), a GameCube disc
+image as the game folder (`dvd_root` in `Config.toml`, a plain `.iso` / `.gcm`) plays in GameCube mode
+(`wiicompiled/runtime/src/poyo/gamecube_mode.cpp`) with Emissary's window, settings overlay, controller handling
+(including the GameCube adapter and its bindings) and audio output, and nothing of Brawl's.
+
+## Playing (standalone)
 
 ```
 (cd poyo && cmake --preset x64-live) && ninja -C build/poyo/x64-live gc_host
