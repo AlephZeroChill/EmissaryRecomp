@@ -27,6 +27,21 @@ function(_aurora_sdl3_replace file description old new)
   message(STATUS "aurora: SDL3 patch applied: ${description}")
 endfunction()
 
+# A change to a patch below for a tree an earlier version of it patched (the build folders keep their patched source:
+# AuroraSDL3Provider.cmake applies the patches to it again at each configure, and each is skipped where its new text
+# is). Done where the earlier version's text is, nothing elsewhere: a fresh tree gets the change from the patch itself.
+function(_aurora_sdl3_update file description old new)
+  file(READ "${file}" _content)
+  string(FIND "${_content}" "${new}" _already)
+  string(FIND "${_content}" "${old}" _anchor)
+  if (NOT _already EQUAL -1 OR _anchor EQUAL -1)
+    return()
+  endif ()
+  string(REPLACE "${old}" "${new}" _content "${_content}")
+  file(WRITE "${file}" "${_content}")
+  message(STATUS "aurora: SDL3 patch updated: ${description}")
+endfunction()
+
 function(aurora_sdl3_apply_patches sdl_source_dir)
   set(_wii "${sdl_source_dir}/src/joystick/hidapi/SDL_hidapi_wii.c")
   if (NOT EXISTS "${_wii}")
@@ -690,6 +705,238 @@ static bool D3D12_Submit(
     D3D12_INTERNAL_WiiTestRemoveDevice(renderer);
 ]==])
 
+  # Bug report #510 (see the controller detection thread's patches below): a tree those patches made before the
+  # first detection's DirectInput list came from the thread (EmissaryRecomp v0.7.13 and older build folders) is
+  # brought to their present text here, piece by piece.
+  set(_jc "${sdl_source_dir}/src/joystick/SDL_joystick_c.h")
+  set(_wj "${sdl_source_dir}/src/joystick/windows/SDL_windowsjoystick.c")
+  _aurora_sdl3_update("${_jc}" "Windows: first DirectInput list waited for at most 3 s (declarations)"
+[==[extern bool SDL_JoystickEnumTakeDInput(const SDL_DINPUT_Found **found, int *count, bool *ok);
+]==]
+[==[extern bool SDL_JoystickEnumTakeDInput(const SDL_DINPUT_Found **found, int *count, bool *ok);
+extern bool SDL_JoystickEnumDInputLate(void);
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (comment)"
+[==[   list was not applied waits for the next update). Started at the first update after the drivers' own first
+   detection, which stays synchronous. */
+]==]
+[==[   list was not applied waits for the next update). Started by WINDOWS_JoystickInit's first detection, which waits
+   for the thread's first DirectInput list at most SDL_JOYSTICK_ENUM_FIRST_WAIT_MS (a HID device that never answers
+   DirectInput held the window 11-21 s there: bug report #510; a list that comes later is applied by an update, as
+   after a device change), or at the first update when that did not start it. HIDAPI's own first detection stays
+   synchronous. */
+#define SDL_JOYSTICK_ENUM_FIRST_WAIT_MS 3000
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (state)"
+[==[static SDL_Condition *s_enum_cond = NULL;
+static SDL_Thread *s_enum_thread = NULL;
+]==]
+[==[static SDL_Condition *s_enum_cond = NULL;
+static SDL_Condition *s_enum_done = NULL; /* a list was published (s_enum_lock) */
+static SDL_Thread *s_enum_thread = NULL;
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (late flag)"
+[==[static bool s_enum_want_hid = false;
+]==]
+[==[static bool s_enum_want_hid = false;
+static bool s_enum_first_late = false; /* the first DirectInput list was not waited for and has not come (s_enum_lock) */
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (published)"
+[==[            SDL_JoystickEnumFreeBatch(s_enum_published);
+            s_enum_published = batch;
+        }
+]==]
+[==[            SDL_JoystickEnumFreeBatch(s_enum_published);
+            s_enum_published = batch;
+            s_enum_first_late = false;
+            SDL_BroadcastCondition(s_enum_done);
+        }
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (start)"
+[==[void SDL_JoystickEnumBeginUpdate(void)
+{
+    if (!s_enum_started) {
+        if (s_enum_tried) {
+            return;
+        }
+        s_enum_tried = true;
+        if (!SDL_GetHintBoolean("SDL_JOYSTICK_ENUM_THREAD", true)) {
+            return;
+        }
+        s_enum_lock = SDL_CreateMutex();
+        s_enum_cond = SDL_CreateCondition();
+        if (s_enum_lock && s_enum_cond) {
+            s_enum_quit = false;
+            s_enum_requested = false;
+            s_enum_thread = SDL_CreateThread(SDL_JoystickEnumThread, "SDL device enum", NULL);
+        }
+        if (!s_enum_thread) {
+            SDL_DestroyCondition(s_enum_cond);
+            SDL_DestroyMutex(s_enum_lock);
+            s_enum_cond = NULL;
+            s_enum_lock = NULL;
+            return;
+        }
+        s_enum_started = true;
+    }
+]==]
+[==[/* Starts the enumeration thread, once (not with SDL_JOYSTICK_ENUM_THREAD=0). */
+static void SDL_JoystickEnumStart(void)
+{
+    if (s_enum_started || s_enum_tried) {
+        return;
+    }
+    s_enum_tried = true;
+    if (!SDL_GetHintBoolean("SDL_JOYSTICK_ENUM_THREAD", true)) {
+        return;
+    }
+    s_enum_lock = SDL_CreateMutex();
+    s_enum_cond = SDL_CreateCondition();
+    s_enum_done = SDL_CreateCondition();
+    if (s_enum_lock && s_enum_cond && s_enum_done) {
+        s_enum_quit = false;
+        s_enum_requested = false;
+        s_enum_thread = SDL_CreateThread(SDL_JoystickEnumThread, "SDL device enum", NULL);
+    }
+    if (!s_enum_thread) {
+        SDL_DestroyCondition(s_enum_done);
+        SDL_DestroyCondition(s_enum_cond);
+        SDL_DestroyMutex(s_enum_lock);
+        s_enum_done = NULL;
+        s_enum_cond = NULL;
+        s_enum_lock = NULL;
+        return;
+    }
+    s_enum_started = true;
+}
+
+/* WINDOWS_JoystickInit's first detection: starts the thread and asks it for DirectInput's list alone (HIDAPI made
+   its own already), waiting for it at most SDL_JOYSTICK_ENUM_FIRST_WAIT_MS. The list when it came in time (the caller
+   frees it), else NULL: an update applies it once it is there. */
+static SDL_JoystickEnumBatch *SDL_JoystickEnumFirst(void)
+{
+    SDL_JoystickEnumBatch *batch = NULL;
+    Uint64 deadline;
+
+    SDL_JoystickEnumStart();
+    if (!s_enum_started) {
+        return NULL;
+    }
+    deadline = SDL_GetTicks() + SDL_JOYSTICK_ENUM_FIRST_WAIT_MS;
+    SDL_LockMutex(s_enum_lock);
+    s_enum_requested = true;
+    s_enum_want_hid = false;
+    SDL_SignalCondition(s_enum_cond);
+    while (!s_enum_published) {
+        const Uint64 now = SDL_GetTicks();
+        if (now >= deadline) {
+            break;
+        }
+        SDL_WaitConditionTimeout(s_enum_done, s_enum_lock, (Sint32)(deadline - now));
+    }
+    batch = s_enum_published;
+    s_enum_published = NULL;
+    s_enum_first_late = !batch;
+    SDL_UnlockMutex(s_enum_lock);
+    if (!batch) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT,
+                    "DirectInput did not list its game controllers in %d ms (a device that does not answer?): "
+                    "they come once it does",
+                    SDL_JOYSTICK_ENUM_FIRST_WAIT_MS);
+    }
+    return batch;
+}
+
+void SDL_JoystickEnumBeginUpdate(void)
+{
+    if (!s_enum_started) {
+        SDL_JoystickEnumStart();
+        if (!s_enum_started) {
+            return;
+        }
+    }
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (late)"
+[==[void SDL_JoystickEnumQuit(void)
+{
+]==]
+[==[/* Whether the first DirectInput list is still to come (SDL_JoystickEnumFirst gave up waiting): DirectInput is busy
+   with a device that does not answer, holding dinput8's lock, which any other DirectInput call waits for. */
+bool SDL_JoystickEnumDInputLate(void)
+{
+    bool late = false;
+
+    if (s_enum_started) {
+        SDL_LockMutex(s_enum_lock);
+        late = s_enum_first_late;
+        SDL_UnlockMutex(s_enum_lock);
+    }
+    return late;
+}
+
+void SDL_JoystickEnumQuit(void)
+{
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (quit)"
+[==[        SDL_DestroyCondition(s_enum_cond);
+        SDL_DestroyMutex(s_enum_lock);
+        s_enum_cond = NULL;
+        s_enum_lock = NULL;
+        s_enum_started = false;
+]==]
+[==[        SDL_DestroyCondition(s_enum_done);
+        SDL_DestroyCondition(s_enum_cond);
+        SDL_DestroyMutex(s_enum_lock);
+        s_enum_done = NULL;
+        s_enum_cond = NULL;
+        s_enum_lock = NULL;
+        s_enum_started = false;
+        s_enum_first_late = false;
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (first detection)"
+[==[    const bool enum_async = SDL_JoystickEnumAsync();
+
+    if (enum_async) {
+]==]
+[==[    bool enum_async = SDL_JoystickEnumAsync();
+    SDL_JoystickEnumBatch *enum_first = NULL;
+    bool enum_skip = false; /* the first detection, without DirectInput's list in time */
+
+    if (!enum_async && !s_enum_tried && WindowsDeviceChanged()) {
+        /* WiiCompiled: the first detection (WINDOWS_JoystickInit) takes DirectInput's list from the enumeration
+           thread, waiting for it at most SDL_JOYSTICK_ENUM_FIRST_WAIT_MS; without one by then, the joysticks are made
+           without DirectInput's, and an update adds them once the list is there. */
+        enum_first = SDL_JoystickEnumFirst();
+        enum_async = SDL_JoystickEnumAsync();
+        if (enum_async) {
+            s_lastDeviceChange = WIN_GetLastDeviceNotification();
+            if (enum_first) {
+                enum_found = enum_first->dinput;
+                enum_count = enum_first->dinput_count;
+                enum_ok = enum_first->dinput_ok;
+            } else {
+                enum_skip = true;
+            }
+        }
+    } else if (enum_async) {
+]==])
+  _aurora_sdl3_update("${_wj}" "Windows: first DirectInput list waited for at most 3 s (first list applied)"
+[==[    if (enum_async && enum_ok) {
+        SDL_DINPUT_JoystickDetectFound(&pCurList, enum_found, enum_count);
+    } else
+#endif
+    SDL_DINPUT_JoystickDetect(&pCurList);
+]==]
+[==[    if (enum_async && enum_ok) {
+        SDL_DINPUT_JoystickDetectFound(&pCurList, enum_found, enum_count);
+    } else if (!enum_skip)
+#endif
+    SDL_DINPUT_JoystickDetect(&pCurList);
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+    SDL_JoystickEnumFreeBatch(enum_first); /* (the first detection's list, applied) */
+#endif
+]==])
+
   # Windows: controller detection on a thread of its own. A device plugged in or out (any device interface: the
   # HIDAPI discovery window listens to all of them) made SDL_UpdateJoysticks, which the event pump runs, list every
   # HID and USB device (HIDAPI's hid and libusb backends) and every DirectInput game controller on the pumping thread
@@ -700,6 +947,12 @@ static bool D3D12_Submit(
   # an enumeration thread, and SDL_UpdateJoysticks applies the newest finished pair: HIDAPI's list first, then
   # DirectInput's, in the same update, as before. XInput's slots are still read in the update. The thread keeps a
   # DirectInput object of its own. SDL_JOYSTICK_ENUM_THREAD=0 (hint or environment) keeps the old behaviour.
+  # The first detection's DirectInput list (WINDOWS_JoystickInit) comes from that thread too, waited for at most
+  # 3 s: a HID device that never answers DirectInput's questions (hid.dll -> DeviceIoControl) held the game's window
+  # 11-21 s at every start (bug report #510, hang watch stack SDL_InitJoysticks -> WINDOWS_JoystickInit ->
+  # SDL_DINPUT_JoystickDetect -> DINPUT8 -> hid.dll, on every EmissaryRecomp start of that PC, the playback ones
+  # too). A list that comes later is applied as a plugged-in controller's is. Dolphin's own DirectInput has the same
+  # 3 s limit (Brawl Online b5e1df4e, bug report #141).
   set(_jc "${sdl_source_dir}/src/joystick/SDL_joystick_c.h")
   _aurora_sdl3_replace("${_jc}" "Windows: controller detection thread (declarations)"
 [==[extern void SDL_FreeVIDPIDList(SDL_vidpid_list *list);
@@ -718,6 +971,7 @@ extern void SDL_JoystickEnumBeginUpdate(void);
 extern void SDL_JoystickEnumEndUpdate(void);
 extern bool SDL_JoystickEnumTakeHID(struct SDL_hid_device_info **devs);
 extern bool SDL_JoystickEnumTakeDInput(const SDL_DINPUT_Found **found, int *count, bool *ok);
+extern bool SDL_JoystickEnumDInputLate(void);
 extern void SDL_JoystickEnumQuit(void);
 #endif
 ]==])
@@ -1089,8 +1343,12 @@ void WINDOWS_JoystickDetect(void)
 /* WiiCompiled (AuroraSDL3Patches.cmake): the enumeration thread. A device change asks it for HIDAPI's list (when
    HIDAPI is in use) and DirectInput's; SDL_UpdateJoysticks takes the newest finished pair at its detection step,
    HIDAPI_JoystickDetect applies the first and WINDOWS_JoystickDetect the second, in that order (a pair whose HIDAPI
-   list was not applied waits for the next update). Started at the first update after the drivers' own first
-   detection, which stays synchronous. */
+   list was not applied waits for the next update). Started by WINDOWS_JoystickInit's first detection, which waits
+   for the thread's first DirectInput list at most SDL_JOYSTICK_ENUM_FIRST_WAIT_MS (a HID device that never answers
+   DirectInput held the window 11-21 s there: bug report #510; a list that comes later is applied by an update, as
+   after a device change), or at the first update when that did not start it. HIDAPI's own first detection stays
+   synchronous. */
+#define SDL_JOYSTICK_ENUM_FIRST_WAIT_MS 3000
 extern bool SDL_DINPUT_JoystickGather(SDL_DINPUT_Found **found, int *count);
 extern void SDL_DINPUT_JoystickGatherDone(void);
 extern void SDL_DINPUT_FreeFound(SDL_DINPUT_Found *found, int count);
@@ -1108,12 +1366,14 @@ typedef struct SDL_JoystickEnumBatch
 
 static SDL_Mutex *s_enum_lock = NULL;
 static SDL_Condition *s_enum_cond = NULL;
+static SDL_Condition *s_enum_done = NULL; /* a list was published (s_enum_lock) */
 static SDL_Thread *s_enum_thread = NULL;
 static bool s_enum_tried = false;
 static bool s_enum_started = false;
 static bool s_enum_quit = false;
 static bool s_enum_requested = false;
 static bool s_enum_want_hid = false;
+static bool s_enum_first_late = false; /* the first DirectInput list was not waited for and has not come (s_enum_lock) */
 static SDL_JoystickEnumBatch *s_enum_published = NULL; /* finished, not taken yet (s_enum_lock) */
 static SDL_JoystickEnumBatch *s_enum_current = NULL;   /* being applied (joysticks locked) */
 static bool s_enum_hid_taken = false;
@@ -1160,6 +1420,8 @@ static int SDLCALL SDL_JoystickEnumThread(void *unused)
         if (batch) {
             SDL_JoystickEnumFreeBatch(s_enum_published);
             s_enum_published = batch;
+            s_enum_first_late = false;
+            SDL_BroadcastCondition(s_enum_done);
         }
     }
     SDL_UnlockMutex(s_enum_lock);
@@ -1188,31 +1450,80 @@ void SDL_JoystickEnumRequest(void)
     SDL_UnlockMutex(s_enum_lock);
 }
 
+/* Starts the enumeration thread, once (not with SDL_JOYSTICK_ENUM_THREAD=0). */
+static void SDL_JoystickEnumStart(void)
+{
+    if (s_enum_started || s_enum_tried) {
+        return;
+    }
+    s_enum_tried = true;
+    if (!SDL_GetHintBoolean("SDL_JOYSTICK_ENUM_THREAD", true)) {
+        return;
+    }
+    s_enum_lock = SDL_CreateMutex();
+    s_enum_cond = SDL_CreateCondition();
+    s_enum_done = SDL_CreateCondition();
+    if (s_enum_lock && s_enum_cond && s_enum_done) {
+        s_enum_quit = false;
+        s_enum_requested = false;
+        s_enum_thread = SDL_CreateThread(SDL_JoystickEnumThread, "SDL device enum", NULL);
+    }
+    if (!s_enum_thread) {
+        SDL_DestroyCondition(s_enum_done);
+        SDL_DestroyCondition(s_enum_cond);
+        SDL_DestroyMutex(s_enum_lock);
+        s_enum_done = NULL;
+        s_enum_cond = NULL;
+        s_enum_lock = NULL;
+        return;
+    }
+    s_enum_started = true;
+}
+
+/* WINDOWS_JoystickInit's first detection: starts the thread and asks it for DirectInput's list alone (HIDAPI made
+   its own already), waiting for it at most SDL_JOYSTICK_ENUM_FIRST_WAIT_MS. The list when it came in time (the caller
+   frees it), else NULL: an update applies it once it is there. */
+static SDL_JoystickEnumBatch *SDL_JoystickEnumFirst(void)
+{
+    SDL_JoystickEnumBatch *batch = NULL;
+    Uint64 deadline;
+
+    SDL_JoystickEnumStart();
+    if (!s_enum_started) {
+        return NULL;
+    }
+    deadline = SDL_GetTicks() + SDL_JOYSTICK_ENUM_FIRST_WAIT_MS;
+    SDL_LockMutex(s_enum_lock);
+    s_enum_requested = true;
+    s_enum_want_hid = false;
+    SDL_SignalCondition(s_enum_cond);
+    while (!s_enum_published) {
+        const Uint64 now = SDL_GetTicks();
+        if (now >= deadline) {
+            break;
+        }
+        SDL_WaitConditionTimeout(s_enum_done, s_enum_lock, (Sint32)(deadline - now));
+    }
+    batch = s_enum_published;
+    s_enum_published = NULL;
+    s_enum_first_late = !batch;
+    SDL_UnlockMutex(s_enum_lock);
+    if (!batch) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT,
+                    "DirectInput did not list its game controllers in %d ms (a device that does not answer?): "
+                    "they come once it does",
+                    SDL_JOYSTICK_ENUM_FIRST_WAIT_MS);
+    }
+    return batch;
+}
+
 void SDL_JoystickEnumBeginUpdate(void)
 {
     if (!s_enum_started) {
-        if (s_enum_tried) {
+        SDL_JoystickEnumStart();
+        if (!s_enum_started) {
             return;
         }
-        s_enum_tried = true;
-        if (!SDL_GetHintBoolean("SDL_JOYSTICK_ENUM_THREAD", true)) {
-            return;
-        }
-        s_enum_lock = SDL_CreateMutex();
-        s_enum_cond = SDL_CreateCondition();
-        if (s_enum_lock && s_enum_cond) {
-            s_enum_quit = false;
-            s_enum_requested = false;
-            s_enum_thread = SDL_CreateThread(SDL_JoystickEnumThread, "SDL device enum", NULL);
-        }
-        if (!s_enum_thread) {
-            SDL_DestroyCondition(s_enum_cond);
-            SDL_DestroyMutex(s_enum_lock);
-            s_enum_cond = NULL;
-            s_enum_lock = NULL;
-            return;
-        }
-        s_enum_started = true;
     }
 
     SDL_LockMutex(s_enum_lock);
@@ -1258,6 +1569,20 @@ bool SDL_JoystickEnumTakeDInput(const SDL_DINPUT_Found **found, int *count, bool
     return true;
 }
 
+/* Whether the first DirectInput list is still to come (SDL_JoystickEnumFirst gave up waiting): DirectInput is busy
+   with a device that does not answer, holding dinput8's lock, which any other DirectInput call waits for. */
+bool SDL_JoystickEnumDInputLate(void)
+{
+    bool late = false;
+
+    if (s_enum_started) {
+        SDL_LockMutex(s_enum_lock);
+        late = s_enum_first_late;
+        SDL_UnlockMutex(s_enum_lock);
+    }
+    return late;
+}
+
 void SDL_JoystickEnumQuit(void)
 {
     if (s_enum_started) {
@@ -1271,11 +1596,14 @@ void SDL_JoystickEnumQuit(void)
         s_enum_published = NULL;
         SDL_JoystickEnumFreeBatch(s_enum_current);
         s_enum_current = NULL;
+        SDL_DestroyCondition(s_enum_done);
         SDL_DestroyCondition(s_enum_cond);
         SDL_DestroyMutex(s_enum_lock);
+        s_enum_done = NULL;
         s_enum_cond = NULL;
         s_enum_lock = NULL;
         s_enum_started = false;
+        s_enum_first_late = false;
     }
     s_enum_tried = false;
 }
@@ -1289,9 +1617,27 @@ void WINDOWS_JoystickDetect(void)
     const SDL_DINPUT_Found *enum_found = NULL;
     int enum_count = 0;
     bool enum_ok = false;
-    const bool enum_async = SDL_JoystickEnumAsync();
+    bool enum_async = SDL_JoystickEnumAsync();
+    SDL_JoystickEnumBatch *enum_first = NULL;
+    bool enum_skip = false; /* the first detection, without DirectInput's list in time */
 
-    if (enum_async) {
+    if (!enum_async && !s_enum_tried && WindowsDeviceChanged()) {
+        /* WiiCompiled: the first detection (WINDOWS_JoystickInit) takes DirectInput's list from the enumeration
+           thread, waiting for it at most SDL_JOYSTICK_ENUM_FIRST_WAIT_MS; without one by then, the joysticks are made
+           without DirectInput's, and an update adds them once the list is there. */
+        enum_first = SDL_JoystickEnumFirst();
+        enum_async = SDL_JoystickEnumAsync();
+        if (enum_async) {
+            s_lastDeviceChange = WIN_GetLastDeviceNotification();
+            if (enum_first) {
+                enum_found = enum_first->dinput;
+                enum_count = enum_first->dinput_count;
+                enum_ok = enum_first->dinput_ok;
+            } else {
+                enum_skip = true;
+            }
+        }
+    } else if (enum_async) {
         /* WiiCompiled: a change asks the enumeration thread for the lists; the joysticks are made again once a
            finished one is there. */
         if (WindowsDeviceChanged()) {
@@ -1329,9 +1675,43 @@ void WINDOWS_JoystickDetect(void)
 #ifdef SDL_JOYSTICK_ENUM_THREAD
     if (enum_async && enum_ok) {
         SDL_DINPUT_JoystickDetectFound(&pCurList, enum_found, enum_count);
-    } else
+    } else if (!enum_skip)
 #endif
     SDL_DINPUT_JoystickDetect(&pCurList);
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+    SDL_JoystickEnumFreeBatch(enum_first); /* (the first detection's list, applied) */
+#endif
+]==])
+
+  # The haptic subsystem's DirectInput (aurora initializes it with the joysticks) lists the force feedback devices
+  # with DirectInput too, right after the joysticks' first detection: while that detection's DirectInput list is still
+  # to come, it would wait for the same device (dinput8's lock) as long as the window did before. It starts without
+  # DirectInput then, as with SDL_JOYSTICK_DIRECTINPUT=0 (controllers rumble through their joystick drivers, not this).
+  set(_dh "${sdl_source_dir}/src/haptic/windows/SDL_dinputhaptic.c")
+  _aurora_sdl3_replace("${_dh}" "Windows: haptics without DirectInput while its first joystick list is late"
+[==[    if (!SDL_GetHintBoolean(SDL_HINT_JOYSTICK_DIRECTINPUT, true)) {
+        // In some environments, IDirectInput8_Initialize / _EnumDevices can take a minute even with no controllers.
+        return true;
+    }
+
+    ret = WIN_CoInitialize();
+]==]
+[==[    if (!SDL_GetHintBoolean(SDL_HINT_JOYSTICK_DIRECTINPUT, true)) {
+        // In some environments, IDirectInput8_Initialize / _EnumDevices can take a minute even with no controllers.
+        return true;
+    }
+
+#ifdef SDL_JOYSTICK_ENUM_THREAD
+    if (SDL_JoystickEnumDInputLate()) {
+        /* WiiCompiled (AuroraSDL3Patches.cmake): DirectInput is stuck on a device that does not answer (the
+           joysticks' first list is late); its calls would wait for it. */
+        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Haptic: DirectInput is busy with a device that does not answer: "
+                                            "force feedback devices through DirectInput are off");
+        return true;
+    }
+#endif
+
+    ret = WIN_CoInitialize();
 ]==])
 endfunction()
 
