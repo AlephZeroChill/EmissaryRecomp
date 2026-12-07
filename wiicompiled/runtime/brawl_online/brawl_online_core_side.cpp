@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -349,9 +351,25 @@ const Core::CPUThreadGuard& Guard() {
 // patch, which Dolphin applies at every retrace (PatchEngine IsEnabledMusicCode, Sys/GameSettings
 // "ID-Project+ Netplay Launcher.ini"): 0 into the music volume float. It is outside the rollback
 // region set and the song streams either way, so only this PC's music goes quiet, in menus and matches.
+// Only where Dolphin applies it: the patch is in P+'s Netplay Launcher's game settings, so a build Dolphin boots
+// with a launcher of its own (BRAWL_ONLINE_BOOT_FILE: REX's, vBrawl's) never gets it, and the word may be anything
+// there (another build's sound heap).
+bool MusicPatchApplies() {
+    static const bool applies = [] {
+        const char* boot = std::getenv("BRAWL_ONLINE_BOOT_FILE");
+        if (!boot || !*boot) return true;  // P+ (the launcher names no boot file for it, or P+'s own)
+        std::string name = std::filesystem::path(boot).stem().string();
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return std::tolower(ch); });
+        const bool pplus = name == "project+ netplay launcher";
+        if (!pplus) INFO_LOG_FMT(BRAWLBACK, "music setting: not applied, {} is not P+'s Netplay Launcher", boot);
+        return pplus;
+    }();
+    return applies;
+}
+
 void ApplyMusicOff() {
     constexpr u32 kMusicVolume = 0x90E60F34;
-    if (Config::Get(Config::ONLINE_MUSIC)) return;
+    if (Config::Get(Config::ONLINE_MUSIC) || !MusicPatchApplies()) return;
     if (ReadBE32(kMusicVolume) != 0) WriteBE32(kMusicVolume, 0);
 }
 

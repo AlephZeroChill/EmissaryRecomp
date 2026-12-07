@@ -460,6 +460,25 @@ inline void MarkPendingPage(uint32_t address) {
     g_pendingRoots[word / 32 / 32].fetch_or(1u << ((word / 32) % 32), std::memory_order_release);
 }
 
+// A mod's code patch inside a function this program runs as native code (PPC_NATIVE_OVERRIDE: VI, GX, PAD...): the
+// translator skipped it and a native has no patch guard, so the patch never runs here, where it does on Dolphin. Said
+// once per function, by name, so a build whose codes need one shows it in the log (docs/design/emissary-mods.md in
+// Brawl Online's repository). The code handler's branch at VISetNextFrameBuffer's blr (0x801E9A2C, written by every
+// Project+-family codeset) is not said: the native runs the handler there itself (Gecko::RunVbiHook).
+std::unordered_set<uint32_t> g_nativeReported;
+void ReportNativePatchLocked(uint32_t address) {
+    // Natives replace main.dol's SDK functions only: a module's or a code list's word (P+'s variable in sora_melee's
+    // code changes ~70 times a frame) is never one.
+    if (address < 0x80004000u || address >= 0x80406500u || address == 0x801E9A2Cu ||
+        !TranslatedFunctionRegistry::IsLookupPublished())
+        return;
+    const auto info = TranslatedFunctionRegistry::FindNearestByAddress(address);
+    if (!info || info->kind != FunctionKind::Native || address - info->address >= 0x1000u) return;
+    if (!g_nativeReported.insert(info->address).second) return;
+    RT_LOGF(RT_TAG_MOD, "[mods] code at 0x%08X patches %s (0x%08X), which runs as native code here: the patch never runs\n",
+            address, info->name ? info->name : "?", info->address);
+}
+
 // The translated function holding `address`: the last start at or below it.
 int64_t FunctionIndex(uint32_t address) {
     const uint32_t* begin = g_mkwGuardedFunctionStarts;
@@ -775,6 +794,7 @@ void ComparePageLocked(uint32_t page) {
         if (spans != nullptr && DirtyVariantsAtLocked(*spans, offset)) variantsDirtied = true;
         if (std::memcmp(now + offset, was + offset, 4) == 0) return;
         const uint32_t address = page + offset;
+        ReportNativePatchLocked(address);
         if (!IsGuardedLocked(address)) return;
         std::memcpy(&g_sites[address], now + offset, 4);
         // BRAWL_PATCH_LOG: every changed word, once (the pristine copy stays the disc's code).
@@ -877,6 +897,7 @@ void CompareWordPairLocked(uint32_t wordAddr) {
         std::memcpy(seen + offset, now + offset, 4);
         if (std::memcmp(now + offset, was + offset, 4) == 0) continue;
         const uint32_t address = page + offset;
+        ReportNativePatchLocked(address);
         if (!IsGuardedLocked(address)) continue;
         uint32_t& site = g_sites[address];
         std::memcpy(&site, now + offset, 4);
