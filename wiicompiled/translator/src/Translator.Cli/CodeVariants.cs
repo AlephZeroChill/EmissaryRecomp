@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Translator.Core.Analysis;
 using Translator.Core.CodeGen;
+using Translator.Core.Disassembly;
 using Translator.Core.Loading;
 using Translator.Core.Translation;
 
@@ -131,7 +132,9 @@ internal static class CodeVariants
             // A conditional return (bnelr, beqlr...: bclr without link) returns to the caller's lr as well; a leaf
             // often starts with one (Project+'s fighter modules, PPOnline).
             if (word >> 26 == 19 && ((word >> 1) & 0x3FF) == 16 && (word & 1) == 0) return true;
-            if ((word & 0xFC1FFFFFu) == 0x7C0802A6u)  // mflr rD: a prologue saves it to the stack
+            // mflr rD: a prologue saves it to the stack, or the subroutine keeps it in rD across its own calls and puts it
+            // back with mtlr rD (Project+'s All-Star Versus fighter pick, 0x805557F0).
+            if ((word & 0xFC1FFFFFu) == 0x7C0802A6u)
             {
                 var rd = (word >> 21) & 31;
                 for (var next = at + 4; next < at + 4 * 4; next += 4)
@@ -139,7 +142,7 @@ internal static class CodeVariants
                     var use = Word(next);
                     if (use >> 26 is 36 or 37 && ((use >> 21) & 31) == rd && ((use >> 16) & 31) == 1) return true;
                 }
-                return false;
+                return LinkRegisterScan.RestoresLinkFrom(Word, at, rd);
             }
             if ((word & 0xFC1FFFFFu) == 0x7C0803A6u) return false;           // mtlr
             if (word >> 26 == 18)                                            // b, bl

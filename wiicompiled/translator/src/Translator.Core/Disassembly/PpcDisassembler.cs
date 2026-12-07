@@ -329,7 +329,9 @@ public sealed class PpcDisassembler : IDisposable
         // Whether the code a bl reaches at `target` takes lr as an address (the "bl over data" idiom) rather than being
         // a subroutine: along its straight line (conditional branches fall through), the first mflr comes before any
         // call, return or unconditional branch, and its register is not then saved to the stack (a prologue's
-        // "mflr r0; stw r0, d(r1)").
+        // "mflr r0; stw r0, d(r1)") nor put back into lr later (a subroutine keeping it in a register across its own
+        // calls, LinkRegisterScan.RestoresLinkFrom). Taken for data, such a subroutine's blr was the variant's own
+        // return: Project+'s All-Star Versus setup returned halfway with the hook's stack frame still pushed (bug #511).
         bool ReadsLinkAsDataAddress(uint target)
         {
             uint Word(uint at) => image.Contains(at, sizeof(uint))
@@ -348,7 +350,7 @@ public sealed class PpcDisassembler : IDisposable
                         // stw/stwu rD, d(r1)
                         if ((use >> 26 is 36 or 37) && ((use >> 21) & 31) == rd && ((use >> 16) & 31) == 1) return false;
                     }
-                    return true;
+                    return !LinkRegisterScan.RestoresLinkFrom(Word, at, rd);
                 }
                 if (primary == 18) return false;                               // b, bl
                 if (primary == 16 && (word & 1) != 0) return false;            // bcl
