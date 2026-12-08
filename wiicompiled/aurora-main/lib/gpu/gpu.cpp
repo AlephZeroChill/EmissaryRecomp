@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cwctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -1441,6 +1442,11 @@ static void log_foreign_modules(const char* when) noexcept {
     WideCharToMultiByte(CP_UTF8, 0, path, static_cast<int>(length), utf8.data(), bytes, nullptr, nullptr);
     list += count++ == 0 ? "" : "; ";
     list += utf8;
+    // Its load address: a crash report's instruction address inside [base, base + size) names the DLL.
+    char base[24];
+    std::snprintf(base, sizeof(base), " @0x%llx",
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(modules[i])));
+    list += base;
   }
   Log.info("Other programs' DLLs in the game {}: {}", when, count == 0 ? std::string("none") : list);
 #else

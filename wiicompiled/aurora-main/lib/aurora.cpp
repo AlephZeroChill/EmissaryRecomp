@@ -657,6 +657,52 @@ void remember_automatic_d3d12() {
   out << "direct3d12\n";
 }
 
+// A Vulkan start that closes the game instead of failing (bug report #514: exit 1 at every start while it made the
+// window's swapchain, likely in an overlay's Vulkan layer; #425's fallback to Direct3D 12 sees only a failed start).
+// Automatic writes this file, the process id in it, before it starts Vulkan, and removes it at the first picture
+// shown; a start that finds it from a process no longer running knows Vulkan took the game down there.
+std::atomic_bool g_vulkanStartMarked{false};
+
+std::string vulkan_start_file() {
+  return std::string(g_config.userPath != nullptr ? g_config.userPath : "") + "/vulkan-start.txt";
+}
+
+#if defined(_WIN32) && defined(AURORA_ENABLE_GX)
+// The file is there and the process that wrote it is gone (an empty file counts: written as it died). A process still
+// running is another window of the game starting now (a replay beside the game), not a crash.
+bool vulkan_start_died_before() {
+  std::ifstream in(vulkan_start_file());
+  if (!in) {
+    return false;
+  }
+  unsigned long pid = 0;
+  if (!(in >> pid) || pid == 0 || pid == GetCurrentProcessId()) {
+    return true;
+  }
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+  if (process == nullptr) {
+    return true;
+  }
+  DWORD exitCode = 0;
+  const bool running = GetExitCodeProcess(process, &exitCode) && exitCode == STILL_ACTIVE;
+  CloseHandle(process);
+  return !running;
+}
+
+void mark_vulkan_start() {
+  std::ofstream out(vulkan_start_file(), std::ios::trunc);
+  out << GetCurrentProcessId() << "\n";
+  out.flush();
+  g_vulkanStartMarked.store(true, std::memory_order_release);
+}
+#endif
+
+void clear_vulkan_start_mark() {
+  if (g_vulkanStartMarked.exchange(false, std::memory_order_acq_rel)) {
+    std::remove(vulkan_start_file().c_str());
+  }
+}
+
 
 AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexcept {
   g_config = config;
@@ -736,6 +782,15 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
 
   if (!windowCreated) {
     std::vector<AuroraBackend> order(PreferredBackendOrder.begin(), PreferredBackendOrder.end());
+#if defined(_WIN32)
+    if (requestedBackend == BACKEND_AUTO && vulkan_start_died_before()) {
+      std::remove(vulkan_start_file().c_str());
+      remember_automatic_d3d12();
+      Log.error("Vulkan closed the game before its first picture last time (likely an overlay's Vulkan "
+                "layer): Automatic picks Direct3D 12 first on this PC from now on ({})",
+                automatic_backend_file());
+    }
+#endif
     if (requestedBackend == BACKEND_AUTO && automatic_prefers_d3d12()) {
       Log.info("Automatic graphics backend: Direct3D 12 first (Vulkan failed on this PC before; {})",
                automatic_backend_file());
@@ -749,16 +804,34 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
     bool vulkanFailed = false;
     for (const auto backendType : order) {
       selectedBackend = backendType;
+#if defined(_WIN32)
+      if (requestedBackend == BACKEND_AUTO && backendType == BACKEND_VULKAN) {
+        mark_vulkan_start();
+      }
+#endif
       if (!window::create_window(selectedBackend)) {
         rememberGraphicsError();
         vulkanFailed = vulkanFailed || backendType == BACKEND_VULKAN;
+        clear_vulkan_start_mark();
         continue;
       }
+#if defined(_WIN32)
+      // Test hook: AURORA_TEST_VULKAN_START_CRASHES=1 makes Automatic's Vulkan start crash as an overlay's layer did in
+      // bug report #514 (an access violation, exit 1): the next start must go to Direct3D 12.
+      if (backendType == BACKEND_VULKAN && g_vulkanStartMarked.load(std::memory_order_acquire)) {
+        const char* crash = std::getenv("AURORA_TEST_VULKAN_START_CRASHES");
+        if (crash != nullptr && crash[0] == '1') {
+          volatile int* volatile nowhere = nullptr;
+          *nowhere = 514;
+        }
+      }
+#endif
       if (gpu::initialize(selectedBackend)) {
         windowCreated = true;
         break;
       } else {
         rememberGraphicsError();
+        clear_vulkan_start_mark();
         vulkanFailed = vulkanFailed || backendType == BACKEND_VULKAN;
         // The failed device goes with its window. Kept, it was the device the next backend's gpu::initialize took
         // (it makes one only when there is none): Direct3D 12 was never tried, the same Vulkan device claimed the
@@ -1139,6 +1212,7 @@ bool present_presentation_job(const PresentationJob& job) {
         presentDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(
             PresentClock::now() - presentStarted);
         presented = true;
+        clear_vulkan_start_mark();  // Vulkan's start got as far as a picture: not one that crashed (#514)
         gx::note_presented_slot(job.sequence, job.slot);
         {
           // Late: over 2 ms past its time. An inserted frame of a frame whose slots come faster than the screen
