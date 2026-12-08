@@ -43,6 +43,11 @@ void GuestFiberManager::PurgePendingFibers() {
 // Global VI retrace counter
 std::atomic<uint32_t> g_viRetracePendingCount{0};
 
+namespace {
+// Each host fiber waiting inside SwitchToThread: its callerContext (on its own stack). Game thread only.
+std::unordered_map<void*, CpuContext*> s_switchCallerContexts;
+}  // namespace
+
 // =============================================================================
 // Guest OS memory layout constants
 // =============================================================================
@@ -420,7 +425,10 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
 
     // Switch to the target fiber (the target fiber will load its own context). Through SaveStates, so this
     // thread can later be put back exactly as it is now.
+    void* const self = HostContext::Current();
+    if (haveCallerContext) s_switchCallerContexts[self] = &callerContext;
     SaveStates::SwitchFiber(fiberHandle);
+    s_switchCallerContexts.erase(self);
 
     // When we return here, the fiber that issued SwitchToThread has resumed.
     // That does not automatically mean the previous guest thread became runnable
@@ -696,6 +704,18 @@ std::vector<std::pair<uint32_t, GuestFiber>> GuestFiberManager::CopyFibers(uint3
     std::lock_guard<GuestThreadGuard> lock(s_guard);
     currentGuestThread = s_currentGuestThread;
     return {s_fibers.begin(), s_fibers.end()};
+}
+
+CpuContext* GuestFiberManager::SuspendedCallerContext(uint32_t guestThreadAddr) {
+    void* fiber = nullptr;
+    {
+        std::lock_guard<GuestThreadGuard> lock(s_guard);
+        const auto it = s_fibers.find(guestThreadAddr);
+        if (it == s_fibers.end()) return nullptr;
+        fiber = it->second.fiber;
+    }
+    const auto at = s_switchCallerContexts.find(fiber);
+    return at != s_switchCallerContexts.end() ? at->second : nullptr;
 }
 
 void GuestFiberManager::RestoreFibers(const std::vector<std::pair<uint32_t, GuestFiber>>& fibers, uint32_t currentGuestThread) {

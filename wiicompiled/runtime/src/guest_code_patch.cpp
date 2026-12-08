@@ -3,6 +3,7 @@
 // See include/guest_code_patch.h.
 
 #include "guest_code_patch.h"
+#include "game_switch_state.h"
 
 #include "abi_bridge.h"
 #include "guest_flat_memory.h"
@@ -1479,5 +1480,122 @@ void RunPatchedGeneral(CpuContext* ctx, uint32_t address) {
 }
 
 }  // namespace
+
+namespace {
+void PutU32(std::vector<uint8_t>& out, uint32_t v) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+    out.insert(out.end(), b, b + 4);
+}
+bool GetU32(const std::vector<uint8_t>& in, size_t& at, uint32_t& v) {
+    if (at + 4 > in.size()) return false;
+    std::memcpy(&v, in.data() + at, 4);
+    at += 4;
+    return true;
+}
+}  // namespace
+
+std::vector<uint8_t> SwitchState() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::vector<uint8_t> out;
+    PutU32(out, static_cast<uint32_t>(g_sites.size()));
+    for (const auto& [address, value] : g_sites) {
+        PutU32(out, address);
+        PutU32(out, value);
+    }
+    uint32_t redirects = 0;
+    for (const Redirect& r : g_redirects) redirects += r.start.load(std::memory_order_relaxed) != 0;
+    PutU32(out, redirects);
+    for (const Redirect& r : g_redirects) {
+        const uint32_t start = r.start.load(std::memory_order_relaxed);
+        if (start == 0) continue;
+        PutU32(out, start);
+        PutU32(out, r.end.load(std::memory_order_relaxed));
+        PutU32(out, r.target.load(std::memory_order_relaxed));
+        const auto* moves = r.moves.load(std::memory_order_relaxed);
+        PutU32(out, moves ? static_cast<uint32_t>(moves->size()) : 0u);
+        if (moves) {
+            for (const RedirectMove& m : *moves) {
+                PutU32(out, m.homeOffset);
+                PutU32(out, m.targetOffset);
+            }
+        }
+    }
+    return out;
+}
+
+bool SetSwitchState(const std::vector<uint8_t>& bytes) {
+    // Parsed whole before anything changes.
+    size_t at = 0;
+    uint32_t count = 0;
+    if (!GetU32(bytes, at, count) || count > bytes.size() / 8) return false;
+    std::unordered_map<uint32_t, uint32_t> sites;
+    sites.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t address = 0, value = 0;
+        if (!GetU32(bytes, at, address) || !GetU32(bytes, at, value)) return false;
+        sites[address] = value;
+    }
+    struct Saved {
+        uint32_t start, end, target;
+        std::vector<RedirectMove> moves;
+    };
+    std::vector<Saved> redirects;
+    if (!GetU32(bytes, at, count) || count > std::size(g_redirects)) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        Saved s{};
+        uint32_t moves = 0;
+        if (!GetU32(bytes, at, s.start) || !GetU32(bytes, at, s.end) || !GetU32(bytes, at, s.target) ||
+            !GetU32(bytes, at, moves) || moves > bytes.size() / 8)
+            return false;
+        for (uint32_t m = 0; m < moves; ++m) {
+            RedirectMove move{};
+            if (!GetU32(bytes, at, move.homeOffset) || !GetU32(bytes, at, move.targetOffset)) return false;
+            s.moves.push_back(move);
+        }
+        redirects.push_back(std::move(s));
+    }
+    if (at != bytes.size()) return false;
+
+    std::vector<uint32_t> pages;
+    size_t patchedBefore = 0, patchedAfter = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (uint32_t i = 0; i < g_mkwGuardedFunctionCount; ++i) patchedBefore += g_mkwGuestCodePatched[i] != 0;
+        // The modules this run linked in place are another build's: their home functions back to their translations
+        // (the snapshot's redirects are set again below).
+        for (Redirect& r : g_redirects) ClearSlotLocked(r);
+        UpdateLowestRedirectLocked();
+        // Every guarded page compared with the disc's code from scratch (what the last compare saw was this run's
+        // build): each function whose code differs runs in the interpreter (or its variant). One this run's build
+        // patched and the snapshot's does not stays there, running the snapshot's code as memory holds it.
+        g_seen.clear();
+        g_lastComparedPage = UINT32_MAX;
+        g_lastPatchedWordAddr = UINT32_MAX;
+        g_lastPatchedSitePtr = nullptr;
+        g_lastPatchedSeenPtr = nullptr;
+        pages.reserve(g_pristine.size());
+        for (const auto& [page, copy] : g_pristine) pages.push_back(page);
+        std::sort(pages.begin(), pages.end());
+        for (const uint32_t page : pages) ComparePageLocked(page);
+        if (g_variantState) {
+            for (uint32_t v = 0; v < g_mkwCodeVariantCount; ++v) g_variantState[v].store(kVariantUnchecked, std::memory_order_release);
+        }
+        BumpVariantCallEpoch();
+        g_sites = std::move(sites);
+        g_lastPatchedWordAddr = UINT32_MAX;  // its cached pointers were into the old table
+        g_lastPatchedSitePtr = nullptr;
+        g_lastPatchedSeenPtr = nullptr;
+        for (uint32_t i = 0; i < g_mkwGuardedFunctionCount; ++i) patchedAfter += g_mkwGuestCodePatched[i] != 0;
+    }
+    NotePatchedCallsChanged();
+    if (GuestFlat::IsActive()) {
+        for (const uint32_t page : pages) GuestFlat::ReprotectExecutablePage(page);
+    }
+    for (Saved& s : redirects) RedirectModule(s.start, s.end, s.target, "(game switch)", std::move(s.moves));
+    RT_LOGF(RT_TAG_MOD, "[mods] game switch: %zu guarded page(s) compared, %zu function(s) patched before, %zu after; "
+            "%zu recorded patch(es), %zu module redirect(s)\n", pages.size(), patchedBefore, patchedAfter, g_sites.size(),
+            redirects.size());
+    return true;
+}
 
 } // namespace GuestCodePatch

@@ -10,6 +10,7 @@
 // a mod's gigabytes are not stored twice. A run the game writes into is copied into the image first.
 
 #include "sd_card.h"
+#include "game_switch_state.h"
 
 #include "det_clock.h"
 #include "hle/gecko.h"
@@ -699,6 +700,46 @@ bool Write(uint64_t offset, const void* source, size_t length) {
         offset += count; bytes += count; length -= count;
     }
     return true;
+}
+
+bool SwitchImage(const std::string& path, const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& written,
+                 std::string* error) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_tried) OpenLocked();  // the volatile-writes setting, as the boot reads it
+    if (!g_folder.empty()) {
+        *error = "the card in the slot is built from UserData/SD: only a plain image switches";
+        return false;
+    }
+    const fs::path next(std::u8string(path.begin(), path.end()));
+    FILE* image = OpenFile(next, g_volatileWrites ? "rb" : "r+b");
+    if (!image) {
+        *error = "cannot open the SD card image " + path;
+        return false;
+    }
+    std::error_code ec;
+    const uint64_t size = fs::file_size(next, ec) / kSector * kSector;
+    if (g_image) std::fclose(g_image);
+    g_image = image;
+    g_imagePath = next;
+    g_size = size;
+    g_tried = true;
+    g_writeOverlay.clear();
+    for (const auto& [sector, bytes] : written) {
+        if (bytes.size() != kSector) continue;
+        std::array<unsigned char, kSector> block;
+        std::memcpy(block.data(), bytes.data(), kSector);
+        g_writeOverlay.emplace(sector, block);
+    }
+    RT_LOGF(RT_TAG_NAND, "[sd] SD card switched: '%s' (%llu MiB, %zu sector(s) written)\n", Utf8(g_imagePath).c_str(),
+            static_cast<unsigned long long>(g_size / kMiB), written.size());
+    return true;
+}
+
+std::vector<std::pair<uint64_t, std::vector<uint8_t>>> WrittenSectors() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> out;
+    for (const auto& [sector, block] : g_writeOverlay) out.emplace_back(sector, std::vector<uint8_t>(block.begin(), block.end()));
+    return out;
 }
 
 std::string PlainImagePath() {

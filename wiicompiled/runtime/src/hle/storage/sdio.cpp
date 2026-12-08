@@ -11,10 +11,12 @@
 
 #include "memory.h"
 #include "runtime_log.h"
+#include "game_switch_state.h"
 
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
@@ -314,3 +316,16 @@ void SetPendingEvent(uint32_t callback, uint32_t callbackArg) {
 }
 
 } // namespace Sdio
+
+std::vector<uint8_t> Sdio_HLE_SwitchState() {
+    static_assert(std::is_trivially_copyable_v<State>);
+    std::vector<uint8_t> out(sizeof(State));
+    std::memcpy(out.data(), &g_state, sizeof(State));
+    return out;
+}
+
+bool Sdio_HLE_SetSwitchState(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() != sizeof(State)) return false;
+    std::memcpy(&g_state, bytes.data(), sizeof(State));
+    return true;
+}

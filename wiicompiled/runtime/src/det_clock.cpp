@@ -399,6 +399,13 @@ void ResetPacing() noexcept {
     Anchor(Clock::now(), Now());
 }
 
+void SetNowForSwitch(uint64_t ticks) noexcept {
+    g_now.store(ticks, std::memory_order_relaxed);
+    g_frameDueValid = false;
+    g_frameLateValid = false;
+    ResetPacing();
+}
+
 void SetSpeed(double factor) noexcept {
     if (!(factor > 0.0) || factor == g_speed) return;
     // The schedule goes on from the current instant's due time at the new speed (CoreTiming::UpdateSpeedLimit).
