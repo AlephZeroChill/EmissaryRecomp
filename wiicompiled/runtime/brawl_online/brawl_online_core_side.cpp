@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include "BrawlOnline/Host.h"
 #include "BrawlOnline/Online/GameAlive.h"
 #include "BrawlOnline/Online/GameBridge.h"
+#include "BrawlOnline/Online/GameBuild.h"
 #include "BrawlOnline/Online/OnlineClient.h"
 #include "BrawlOnline/Online/OnlineSession.h"
 #include "BrawlOnline/Rollback/GameplayRollback.h"
@@ -34,6 +36,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/Logging/LogManager.h"
 #include "Core/Core.h"
+#include "Core/Online/SpecialAssets.h"
 #include "Core/Rollback/GameplayOnlineBackend.h"
 #include "Core/Rollback/InputSuggest.h"
 #include "Core/Rollback/InputTrace.h"
@@ -354,8 +357,13 @@ const Core::CPUThreadGuard& Guard() {
 // Only where Dolphin applies it: the patch is in P+'s Netplay Launcher's game settings, so a build Dolphin boots
 // with a launcher of its own (BRAWL_ONLINE_BOOT_FILE: REX's, vBrawl's) never gets it, and the word may be anything
 // there (another build's sound heap).
+// Worked out once per build: at the start, and again after a game switch (CoreGameSwitched), which names another boot file.
+std::atomic<int> s_musicPatch{-1};  // -1: not worked out yet
+
 bool MusicPatchApplies() {
-    static const bool applies = [] {
+    const int known = s_musicPatch.load(std::memory_order_relaxed);
+    if (known >= 0) return known != 0;
+    const bool applies = [] {
         const char* boot = std::getenv("BRAWL_ONLINE_BOOT_FILE");
         if (!boot || !*boot) return true;  // P+ (the launcher names no boot file for it, or P+'s own)
         std::string name = std::filesystem::path(boot).stem().string();
@@ -364,6 +372,7 @@ bool MusicPatchApplies() {
         if (!pplus) INFO_LOG_FMT(BRAWLBACK, "music setting: not applied, {} is not P+'s Netplay Launcher", boot);
         return pplus;
     }();
+    s_musicPatch.store(applies ? 1 : 0, std::memory_order_relaxed);
     return applies;
 }
 
@@ -460,6 +469,24 @@ void CoreStart(const char* user_dir, const char* replay_comm) {
     if (replay_comm && *replay_comm) Gprb::Replay::Playback::SetCommFile(replay_comm);
     B::CoreHarnessStart();
     LoadFastForward::OnBoot();
+}
+
+void CoreGameSwitched(const char* card, const char* boot) {
+    // The boot file names the build (its key for mm, the music setting's patch): the rest of the run reads it from here.
+    const std::string bootFile = boot ? boot : "";
+#ifdef _WIN32
+    _putenv_s("BRAWL_ONLINE_BOOT_FILE", bootFile.c_str());
+#else
+    if (bootFile.empty()) unsetenv("BRAWL_ONLINE_BOOT_FILE");
+    else setenv("BRAWL_ONLINE_BOOT_FILE", bootFile.c_str(), 1);
+#endif
+    s_musicPatch.store(-1, std::memory_order_relaxed);
+    if (card && *card) File::SetUserPath(F_WIISDCARDIMAGE_IDX, card);
+    // What the core knows of the build that ran: forgotten, as at a boot (Dolphin's Online/GameSwitch.cpp).
+    Online::GameBuild::OnBoot(bootFile);
+    Online::GameBridge::OnGameSwitched();
+    Online::SpecialAssets::Reset();
+    INFO_LOG_FMT(BRAWLBACK, "game switch: card {}, boot {}", card ? card : "", bootFile);
 }
 
 void CoreShutdown() {

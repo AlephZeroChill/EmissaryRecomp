@@ -10,6 +10,7 @@
 #include "ax_dsp.h"
 #include "music_attenuation.h"
 #include "runtime_log.h"
+#include "game_switch_state.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -760,6 +761,53 @@ uint64_t Audio_HLE_DetNextEventTicks()
         return DetClock::Now();  // not armed yet: the next poll arms it
     }
     return g_ai.detBlockDueTicks;
+}
+
+namespace {
+struct AiSwitchState {
+    uint32_t startAddr, registerStartAddr, length, callback, sampleRate, bytesLeft;
+    double accumulatorSeconds;
+    uint64_t detBlockDueTicks;
+    uint8_t enabled, tickActive;
+};
+}  // namespace
+
+std::vector<uint8_t> Audio_HLE_SwitchState()
+{
+    std::lock_guard<GuestThreadGuard> lock(g_ai.guard);
+    AiSwitchState s{};
+    s.startAddr = g_ai.startAddr;
+    s.registerStartAddr = g_ai.registerStartAddr;
+    s.length = g_ai.length;
+    s.callback = g_ai.callback;
+    s.sampleRate = g_ai.sampleRate;
+    s.bytesLeft = g_ai.bytesLeft;
+    s.accumulatorSeconds = g_ai.accumulatorSeconds;
+    s.detBlockDueTicks = g_ai.detBlockDueTicks;
+    s.enabled = g_ai.enabled;
+    s.tickActive = g_ai.tickActive;
+    std::vector<uint8_t> out(sizeof(s));
+    std::memcpy(out.data(), &s, sizeof(s));
+    return out;
+}
+
+bool Audio_HLE_SetSwitchState(const std::vector<uint8_t>& bytes)
+{
+    AiSwitchState s{};
+    if (bytes.size() != sizeof(s)) return false;
+    std::memcpy(&s, bytes.data(), sizeof(s));
+    std::lock_guard<GuestThreadGuard> lock(g_ai.guard);
+    g_ai.startAddr = s.startAddr;
+    g_ai.registerStartAddr = s.registerStartAddr;
+    g_ai.length = s.length;
+    g_ai.callback = s.callback;
+    g_ai.sampleRate = s.sampleRate;
+    g_ai.bytesLeft = s.bytesLeft;
+    g_ai.accumulatorSeconds = s.accumulatorSeconds;
+    g_ai.detBlockDueTicks = s.detBlockDueTicks;
+    g_ai.enabled = s.enabled != 0;
+    g_ai.tickActive = s.tickActive != 0;
+    return true;
 }
 
 void Audio_HLE_Poll(CpuContext* ctx)

@@ -36,6 +36,9 @@ void SwitchFiber(void* target);
 void MarkStackTop(void* top);
 // A fiber about to be destroyed.
 void ForgetFiber(void* fiber);
+// The host stack a switched-out fiber keeps, [stackPointer, top); false for one that never ran or never switched out.
+// For the game switch (game_switch.h), which compares the threads' stacks with another run's.
+bool FiberStack(void* fiber, char** stackPointer, char** top);
 
 // gfSceneManager's current scene ("scMelee", "scSelCharacter", ...), "" before there is one.
 std::string SceneName();

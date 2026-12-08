@@ -386,7 +386,7 @@ Object FrameTrace(const Object& a) {
 Object Status() {
     Object r;
     const uint64_t polls = s_polls.load();
-    r["state"] = picojson::value(polls > 0 ? "running" : "starting");
+    r["state"] = picojson::value(polls == 0 ? "starting" : B::HeldAtLoopTop() ? "paused" : "running");
     r["frame"] = Num(double(polls));
     r["input_polls"] = Num(double(polls));
     r["poll_source"] = picojson::value("recomp");
@@ -720,6 +720,79 @@ Object Dispatch(const std::string& cmd, const Object& a) {
         return r;
     }
     if (cmd == "screenshot") return Screenshot(Str(a, "path"));
+    // The harness's hold at the main loop's top (Dolphin's pause / resume / frame_advance, in loop passes: a game
+    // frame each).
+    if (cmd == "pause" || cmd == "resume") {
+        if (!B::HoldAtLoopTop(cmd == "pause", int(U64(a, "timeout_ms", 10000))))
+            throw Error(cmd == "pause" ? "the game did not reach its main loop's top" : "the game did not go on");
+        return {};
+    }
+    if (cmd == "frame_advance") {
+        const uint64_t n = U64(a, "n", 1);
+        if (n < 1) throw Error("n must be >= 1");
+        if (!B::HeldAtLoopTop()) throw Error("frame_advance needs the game paused");
+        if (!B::AdvanceHeld(n, int(10000 + n * 50))) throw Error("the frames did not run in time");
+        Object r;
+        r["frame"] = Num(double(s_polls.load()));
+        return r;
+    }
+    // Game switch (EmissaryRecomp's game_switch.h, docs/design/game-switch.md): Dolphin's command names. The recomp's
+    // save_state / load_state are its snapshots (made at the main loop's top, loadable by another run of the same
+    // program), not Dolphin's states.
+    if (cmd == "save_state" || cmd == "load_state" || cmd == "game_switch_prepare" || cmd == "switch_game") {
+        const auto optional = [&](const char* key) {
+            const picojson::value* v = Find(a, key);
+            return v && v->is<std::string>() ? v->get<std::string>() : std::string();
+        };
+        char error[512] = {};
+        if (cmd == "save_state") {
+            if (!B::SwitchSave(Str(a, "path").c_str(), error, sizeof(error))) throw Error(error);
+            return {};
+        }
+        if (cmd == "game_switch_prepare") {
+            if (!B::SwitchPrepare(Str(a, "state").c_str(), error, sizeof(error))) throw Error(error);
+            return {};
+        }
+        if (Gprb::Session::IsRunning() || Gprb::Session::IsPlayback()) throw Error("a session is running");
+        const std::string state = cmd == "load_state" ? Str(a, "path") : Str(a, "state");
+        B::SwitchTimings t{};
+        if (!B::SwitchLoad(optional("card").c_str(), state.c_str(), optional("boot").c_str(), &t, error, sizeof(error)))
+            throw Error(error);
+        Object r;
+        r["read_ms"] = Num(t.read_ms);
+        r["wait_ms"] = Num(t.wait_ms);
+        r["check_ms"] = Num(t.check_ms);
+        r["load_ms"] = Num(t.load_ms);
+        r["total_ms"] = Num(t.total_ms);
+        return r;
+    }
+    if (cmd == "mem_chunk_hashes") {
+        // Dolphin's: per chunk of MEM1 (24 MiB) and MEM2 (64 MiB), a hash (FNV-1a over 8-byte words here, not XXH3:
+        // compared only with the recomp's own). Read while the game is held, or it moves underneath.
+        const uint64_t chunk = U64(a, "chunk", 4096);
+        if (chunk < 64 || chunk > (1u << 24) || chunk % 8) throw Error("chunk must be 64..16 MiB, a multiple of 8");
+        const auto hashes = [&](const uint8_t* base, size_t size) {
+            picojson::array out;
+            for (size_t off = 0; off < size; off += chunk) {
+                uint64_t h = 0xcbf29ce484222325ull;
+                const size_t n = std::min<size_t>(chunk, size - off);
+                for (size_t i = 0; i + 8 <= n; i += 8) {
+                    uint64_t w;
+                    std::memcpy(&w, base + off + i, 8);
+                    h = (h ^ w) * 0x100000001b3ull;
+                }
+                char text[17];
+                std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(h));
+                out.emplace_back(text);
+            }
+            return out;
+        };
+        Object r;
+        r["chunk"] = Num(double(chunk));
+        r["mem1"] = picojson::value(hashes(B::Mem1(), std::min<size_t>(B::Mem1Size(), 0x01800000u)));
+        r["mem2"] = picojson::value(hashes(B::Mem2(), std::min<size_t>(B::Mem2Size(), 0x04000000u)));
+        return r;
+    }
     // emu_stop is closing the game's window (Dolphin: MainWindow::ForceStop); the recomp's window
     // closing ends the program after the core's stop, as quit does.
     if (cmd == "quit" || cmd == "stop_game" || cmd == "emu_stop") {

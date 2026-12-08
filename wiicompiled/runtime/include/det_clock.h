@@ -56,6 +56,9 @@ void SetFrameEndPresent(bool on) noexcept;
 bool FrameEndPresent() noexcept;
 // Forgets the real-time anchor, so the next PaceTo starts a fresh one (after a long host wait).
 void ResetPacing() noexcept;
+// The game switch (game_switch.h): the timeline at another machine's instant (back as well as forward), paced afresh
+// from it.
+void SetNowForSwitch(uint64_t ticks) noexcept;
 // Replayed frames advance guest time without consuming another wall-clock frame.
 void SetRollbackResimulating(bool active) noexcept;
 bool RollbackResimulating() noexcept;

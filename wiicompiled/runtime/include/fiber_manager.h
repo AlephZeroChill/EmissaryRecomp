@@ -103,6 +103,10 @@ public:
     // Save states (save_states.cpp): the fibers' bookkeeping, copied out and put back.
     static std::vector<std::pair<uint32_t, GuestFiber>> CopyFibers(uint32_t& currentGuestThread);
     static void RestoreFibers(const std::vector<std::pair<uint32_t, GuestFiber>>& fibers, uint32_t currentGuestThread);
+    // The registers a thread suspended inside SwitchToThread goes back to when it resumes as another thread's switch
+    // (its caller's, kept on its stack while it waits), or null when it is not waiting there. For the game switch
+    // (game_switch.h), which keeps this run's stacks and puts another run's guest state in them.
+    static CpuContext* SuspendedCallerContext(uint32_t guestThreadAddr);
 
 private:
     // The fiber entry point wrapper

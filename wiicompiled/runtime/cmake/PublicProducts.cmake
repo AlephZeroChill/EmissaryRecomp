@@ -105,6 +105,8 @@ if(BRAWL_ONLINE_ROOT)
         target_compile_definitions(mkw_brawl_online_core PRIVATE MKW_DOLPHIN_CONTROLS=1)
     endif()
     target_compile_definitions(mkw_runtime_common PRIVATE MKW_BRAWL_ONLINE_CORE=1)
+    # The game switch (include/game_switch.h): outside src/, which the translation reads.
+    target_sources(mkw_runtime_common PRIVATE "${MKW_RUNTIME_SOURCE_DIR}/game_switch/game_switch.cpp")
     # The release this build is (tools/build.py --release-version, VERSION + tag), which the core logs; empty: "dev".
     set(MKW_RELEASE_VERSION "" CACHE STRING "The EmissaryRecomp release of this build (v0.7.0); empty for a dev build")
     if(MKW_RELEASE_VERSION)

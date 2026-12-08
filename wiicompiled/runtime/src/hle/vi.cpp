@@ -1,4 +1,7 @@
 #include <vector>
+#include <cstring>
+#include <type_traits>
+#include "game_switch_state.h"
 #include "guest_code_patch.h"
 #include "guest_thread_guard.h"
 #include "hle/gecko.h"
@@ -739,6 +742,25 @@ void VI_HLE_ProcessRetracesDeferred(int maxToProcess) {
         throw;
     }
     OS_HLE_EndDeferredGuestCallbacks();
+}
+
+std::vector<uint8_t> VI_HLE_SwitchState() {
+    static_assert(std::is_trivially_copyable_v<ViState>);
+    std::lock_guard<GuestThreadGuard> lock(g_viGuard);
+    std::vector<uint8_t> out(sizeof(ViState));
+    std::memcpy(out.data(), &g_vi, sizeof(ViState));
+    return out;
+}
+
+bool VI_HLE_SetSwitchState(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() != sizeof(ViState)) return false;
+    std::lock_guard<GuestThreadGuard> lock(g_viGuard);
+    const auto lastRetrace = g_vi.lastRetrace;
+    const auto lockedInterval = g_vi.lockedInterval;
+    std::memcpy(&g_vi, bytes.data(), sizeof(ViState));
+    g_vi.lastRetrace = lastRetrace;  // real time: this run's
+    g_vi.lockedInterval = lockedInterval;
+    return true;
 }
 
 uint64_t VI_HLE_DetNextRetraceTicks() {

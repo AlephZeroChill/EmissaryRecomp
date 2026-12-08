@@ -279,6 +279,14 @@ std::string TakeMessage() {
 
 void ForgetFiber(void* fiber) { g_fibers.erase(fiber); }
 
+bool FiberStack(void* fiber, char** stackPointer, char** top) {
+    const auto it = g_fibers.find(fiber);
+    if (it == g_fibers.end() || it->second.top == nullptr) return false;
+    *stackPointer = it->second.stackPointer;
+    *top = it->second.top;
+    return true;
+}
+
 void MarkStackTop(void* top) { g_fibers[HostContext::Current()].top = static_cast<char*>(top); }
 
 // Leave room below the saved stack while returning from the context switch.
