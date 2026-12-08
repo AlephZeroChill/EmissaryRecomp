@@ -889,7 +889,10 @@ public class CodeGenTests
         var ssa = new SsaTransformer().Convert(function);
         var code = new CxxLinearCodeGenerator().Emit(0x80006000, ssa, signature, types);
 
-        Assert.Contains("f5.d = PPC_PsToScalarInline(f5.d);", code, StringComparison.Ordinal);
+        // ps_neg reads both halves of f5, so the join keeps the pair and the scalar edge is widened
+        // (PairedFlowCodeGenTests.MixedPredecessorsKeepThePairAPairedReadNeeds).
+        Assert.Contains("f5.d = PPC_PsFromScalarInline(f5.d);", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("f5.d = PPC_PsToScalarInline(f5.d);", code, StringComparison.Ordinal);
         Assert.Contains("goto loc_merge;", code, StringComparison.Ordinal);
     }
 

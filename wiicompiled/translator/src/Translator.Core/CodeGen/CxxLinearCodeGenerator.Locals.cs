@@ -288,15 +288,9 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         var isEntryBlock = new bool[blockCount];
-        var inMasks = new uint[blockCount];
-        var outMasks = new uint[blockCount];
-        // This is a forward must-analysis: non-entry blocks start at top so loop latches
-        // can converge on paired registers that are preserved through the cycle.
         for (var i = 0; i < blockCount; i++)
         {
             isEntryBlock[i] = blocks[i].Label.Equals(func.EntryLabel, StringComparison.OrdinalIgnoreCase);
-            inMasks[i] = isEntryBlock[i] ? 0u : allFloatRegisters;
-            outMasks[i] = isEntryBlock[i] ? 0u : allFloatRegisters;
         }
 
         // The CFG is immutable for the whole fixpoint, so the filtered
@@ -310,91 +304,92 @@ public sealed partial class CxxLinearCodeGenerator
                 .ToList();
         }
 
-        var changed = true;
-        while (changed)
+        // A pair that meets a scalar at a join: the scalar form keeps only ps0, so a pair made scalar on its edge
+        // (PPC_PsToScalarInline) loses its ps1. Where a paired read of the register follows (PairDemandIn), the join
+        // keeps the pair instead and the scalar edges are widened (PPC_PsFromScalarInline, ps1 = ps0, as lfs and the
+        // single-precision ops leave it). P+'s hook at 0x8057A090 (in 0x80884F00's variant) joins psq_l f2 with
+        // lfs f2 before ps_mul f1,f1,f2: the variant multiplied ps1 by ps0, Dolphin and the interpreter by ps1.
+        var pairDemandIn = ComputePairDemandIn(blocks, cfg, blockIndices);
+
+        // Two passes with the same transfer: a may-analysis first (a register paired on some path into the block;
+        // every block starts at none), then the must-analysis the representation follows (non-entry blocks start at
+        // top so loop latches can converge on paired registers that are preserved through the cycle), which also
+        // keeps a pair where the may-analysis has one and a paired read follows (pairDemandIn).
+        var mayInMasks = new uint[blockCount];
+        var inMasks = new uint[blockCount];
+        var outMasks = new uint[blockCount];
+        for (var pass = 0; pass < 2; pass++)
         {
-            changed = false;
-            for (var b = 0; b < blockCount; b++)
+            var may = pass == 0;
+            for (var i = 0; i < blockCount; i++)
             {
-                var block = blocks[b];
-                var preds = predecessors[b];
-                uint newIn;
-                // A translated entry can have CFG backedges, but it also has an external
-                // predecessor whose live FPRs use the scalar CpuContext representation.
-                if (isEntryBlock[b] || preds.Count == 0)
+                inMasks[i] = may || isEntryBlock[i] ? 0u : allFloatRegisters;
+                outMasks[i] = inMasks[i];
+            }
+
+            var changed = true;
+            while (changed)
+            {
+                changed = false;
+                for (var b = 0; b < blockCount; b++)
                 {
-                    newIn = 0u;
-                }
-                else
-                {
-                    newIn = outMasks[blockIndices[preds[0]]];
-                    for (var p = 1; p < preds.Count; p++)
+                    var block = blocks[b];
+                    var preds = predecessors[b];
+                    uint newIn;
+                    // A translated entry can have CFG backedges, but it also has an external
+                    // predecessor whose live FPRs use the scalar CpuContext representation.
+                    if (isEntryBlock[b] || preds.Count == 0)
                     {
-                        newIn &= outMasks[blockIndices[preds[p]]];
+                        newIn = 0u;
                     }
-                }
-
-                var newOut = newIn;
-                foreach (var ins in block.Instructions)
-                {
-                    switch (ins)
+                    else
                     {
-                        case IrPhi phi:
-                            {
-                                var destBit = PairedFloatRegisterBit(phi.Destination);
-                                if (destBit < 0)
-                                {
-                                    break;
-                                }
+                        newIn = outMasks[blockIndices[preds[0]]];
+                        for (var p = 1; p < preds.Count; p++)
+                        {
+                            var predOut = outMasks[blockIndices[preds[p]]];
+                            newIn = may ? newIn | predOut : newIn & predOut;
+                        }
+                        if (!may)
+                        {
+                            newIn |= mayInMasks[b] & pairDemandIn[b];
+                        }
+                    }
 
-                                var allPaired = true;
-                                foreach (var (predLabel, src) in phi.Sources)
+                    var newOut = newIn;
+                    foreach (var ins in block.Instructions)
+                    {
+                        switch (ins)
+                        {
+                            case IrPhi phi:
                                 {
-                                    var srcBit = PairedFloatRegisterBit(src);
-                                    if (srcBit < 0)
-                                    {
-                                        allPaired = false;
-                                        break;
-                                    }
-
-                                    if (!blockIndices.TryGetValue(predLabel, out var predIndex) ||
-                                        (outMasks[predIndex] & (1u << srcBit)) == 0)
-                                    {
-                                        allPaired = false;
-                                        break;
-                                    }
-                                }
-
-                                if (allPaired)
-                                {
-                                    newOut |= 1u << destBit;
-                                }
-                                else
-                                {
-                                    newOut &= ~(1u << destBit);
-                                }
-                                break;
-                            }
-                        case IrCall call:
-                            {
-                                if (IsGuestCallTarget(call.Target))
-                                {
-                                    // Normalize proven scalar arguments and treat f1 as the
-                                    // conventional scalar return. Preserve f2-f13 representation
-                                    // tags when the callee leaves their payloads untouched.
-                                    newOut = ClearPairedGuestScalarFloatArguments(
-                                        call.Target, call.Arguments, newOut, guestAbiProvider);
-                                    newOut &= ~f1Bit;
-                                }
-
-                                if (!string.IsNullOrWhiteSpace(call.Destination))
-                                {
-                                    var destBit = PairedFloatRegisterBit(call.Destination);
+                                    var destBit = PairedFloatRegisterBit(phi.Destination);
                                     if (destBit < 0)
                                     {
                                         break;
                                     }
-                                    if (IsPairedProducerTarget(call.Target))
+
+                                    var allPaired = true;
+                                    var anyPaired = false;
+                                    foreach (var (predLabel, src) in phi.Sources)
+                                    {
+                                        var srcBit = PairedFloatRegisterBit(src);
+                                        if (srcBit >= 0 &&
+                                            blockIndices.TryGetValue(predLabel, out var predIndex) &&
+                                            (outMasks[predIndex] & (1u << srcBit)) != 0)
+                                        {
+                                            anyPaired = true;
+                                        }
+                                        else
+                                        {
+                                            allPaired = false;
+                                        }
+                                    }
+
+                                    var keepPair = may
+                                        ? anyPaired
+                                        : allPaired || (mayInMasks[b] & pairDemandIn[b] & (1u << destBit)) != 0;
+                                    if (keepPair)
                                     {
                                         newOut |= 1u << destBit;
                                     }
@@ -402,116 +397,151 @@ public sealed partial class CxxLinearCodeGenerator
                                     {
                                         newOut &= ~(1u << destBit);
                                     }
-                                }
-                                break;
-                            }
-                        case IrIndirectCall icall when !string.IsNullOrWhiteSpace(icall.Destination):
-                            {
-                                newOut &= ~f1Bit;
-                                var destBit = PairedFloatRegisterBit(icall.Destination);
-                                if (destBit >= 0)
-                                {
-                                    newOut &= ~(1u << destBit);
-                                }
-                                break;
-                            }
-                        case IrIndirectCall icall:
-                            newOut &= ~f1Bit;
-                            break;
-                        case IrAssign assign:
-                            {
-                                var destBit = PairedFloatRegisterBit(assign.Destination);
-                                if (destBit < 0)
-                                {
                                     break;
                                 }
-
-                                if (assign.Value.Kind == "register" && assign.Value.RegisterName != null)
+                            case IrCall call:
                                 {
-                                    var srcBit = PairedFloatRegisterBit(assign.Value.RegisterName);
-                                    if (srcBit >= 0 && (newOut & (1u << srcBit)) != 0)
+                                    if (IsGuestCallTarget(call.Target))
                                     {
-                                        newOut |= 1u << destBit;
+                                        // Normalize proven scalar arguments and treat f1 as the
+                                        // conventional scalar return. Preserve f2-f13 representation
+                                        // tags when the callee leaves their payloads untouched.
+                                        newOut = ClearPairedGuestScalarFloatArguments(
+                                            call.Target, call.Arguments, newOut, guestAbiProvider);
+                                        newOut &= ~f1Bit;
+                                    }
+
+                                    if (!string.IsNullOrWhiteSpace(call.Destination))
+                                    {
+                                        var destBit = PairedFloatRegisterBit(call.Destination);
+                                        if (destBit < 0)
+                                        {
+                                            break;
+                                        }
+                                        if (IsPairedProducerTarget(call.Target))
+                                        {
+                                            newOut |= 1u << destBit;
+                                        }
+                                        else
+                                        {
+                                            newOut &= ~(1u << destBit);
+                                        }
+                                    }
+                                    break;
+                                }
+                            case IrIndirectCall icall when !string.IsNullOrWhiteSpace(icall.Destination):
+                                {
+                                    newOut &= ~f1Bit;
+                                    var destBit = PairedFloatRegisterBit(icall.Destination);
+                                    if (destBit >= 0)
+                                    {
+                                        newOut &= ~(1u << destBit);
+                                    }
+                                    break;
+                                }
+                            case IrIndirectCall icall:
+                                newOut &= ~f1Bit;
+                                break;
+                            case IrAssign assign:
+                                {
+                                    var destBit = PairedFloatRegisterBit(assign.Destination);
+                                    if (destBit < 0)
+                                    {
+                                        break;
+                                    }
+
+                                    if (assign.Value.Kind == "register" && assign.Value.RegisterName != null)
+                                    {
+                                        var srcBit = PairedFloatRegisterBit(assign.Value.RegisterName);
+                                        if (srcBit >= 0 && (newOut & (1u << srcBit)) != 0)
+                                        {
+                                            newOut |= 1u << destBit;
+                                        }
+                                        else
+                                        {
+                                            newOut &= ~(1u << destBit);
+                                        }
                                     }
                                     else
                                     {
                                         newOut &= ~(1u << destBit);
                                     }
+                                    break;
                                 }
-                                else
+                            case IrBinary bin:
                                 {
-                                    newOut &= ~(1u << destBit);
+                                    var destBit = PairedFloatRegisterBit(bin.Destination);
+                                    if (destBit >= 0)
+                                    {
+                                        newOut &= ~(1u << destBit);
+                                    }
+                                    break;
                                 }
-                                break;
-                            }
-                        case IrBinary bin:
-                            {
-                                var destBit = PairedFloatRegisterBit(bin.Destination);
-                                if (destBit >= 0)
+                            case IrLoad load:
                                 {
-                                    newOut &= ~(1u << destBit);
+                                    var destBit = PairedFloatRegisterBit(load.Destination);
+                                    if (destBit >= 0)
+                                    {
+                                        newOut &= ~(1u << destBit);
+                                    }
+                                    break;
                                 }
-                                break;
-                            }
-                        case IrLoad load:
-                            {
-                                var destBit = PairedFloatRegisterBit(load.Destination);
-                                if (destBit >= 0)
+                            // The resolved (range-proven) loads must match the emitter's localPaired updates: a scalar
+                            // lfs/lfd lowered to IrResolvedLoad(Pair) leaves a scalar, psq_l leaves a pair. Missing these
+                            // kept a stale "paired" tag across blocks, so a later fdivs read ps0 of a scalar (SPM side-wall
+                            // rays came out 1636x too long and blocked walking left).
+                            case IrResolvedLoad load:
                                 {
-                                    newOut &= ~(1u << destBit);
+                                    var destBit = PairedFloatRegisterBit(load.Destination);
+                                    if (destBit >= 0)
+                                    {
+                                        newOut &= ~(1u << destBit);
+                                    }
+                                    break;
                                 }
-                                break;
-                            }
-                        // The resolved (range-proven) loads must match the emitter's localPaired updates: a scalar
-                        // lfs/lfd lowered to IrResolvedLoad(Pair) leaves a scalar, psq_l leaves a pair. Missing these
-                        // kept a stale "paired" tag across blocks, so a later fdivs read ps0 of a scalar (SPM side-wall
-                        // rays came out 1636x too long and blocked walking left).
-                        case IrResolvedLoad load:
-                            {
-                                var destBit = PairedFloatRegisterBit(load.Destination);
-                                if (destBit >= 0)
+                            case IrResolvedLoadPair pair:
                                 {
-                                    newOut &= ~(1u << destBit);
+                                    var firstBit = PairedFloatRegisterBit(pair.FirstDestination);
+                                    if (firstBit >= 0)
+                                    {
+                                        newOut &= ~(1u << firstBit);
+                                    }
+                                    var secondBit = PairedFloatRegisterBit(pair.SecondDestination);
+                                    if (secondBit >= 0)
+                                    {
+                                        newOut &= ~(1u << secondBit);
+                                    }
+                                    break;
                                 }
-                                break;
-                            }
-                        case IrResolvedLoadPair pair:
-                            {
-                                var firstBit = PairedFloatRegisterBit(pair.FirstDestination);
-                                if (firstBit >= 0)
+                            case IrResolvedPsqLoad psq:
                                 {
-                                    newOut &= ~(1u << firstBit);
+                                    var destBit = PairedFloatRegisterBit(psq.Destination);
+                                    if (destBit >= 0)
+                                    {
+                                        newOut |= 1u << destBit;
+                                    }
+                                    break;
                                 }
-                                var secondBit = PairedFloatRegisterBit(pair.SecondDestination);
-                                if (secondBit >= 0)
-                                {
-                                    newOut &= ~(1u << secondBit);
-                                }
-                                break;
-                            }
-                        case IrResolvedPsqLoad psq:
-                            {
-                                var destBit = PairedFloatRegisterBit(psq.Destination);
-                                if (destBit >= 0)
-                                {
-                                    newOut |= 1u << destBit;
-                                }
-                                break;
-                            }
+                        }
+                    }
+
+                    if (newIn != inMasks[b])
+                    {
+                        inMasks[b] = newIn;
+                        changed = true;
+                    }
+
+                    if (newOut != outMasks[b])
+                    {
+                        outMasks[b] = newOut;
+                        changed = true;
                     }
                 }
+            }
 
-                if (newIn != inMasks[b])
-                {
-                    inMasks[b] = newIn;
-                    changed = true;
-                }
-
-                if (newOut != outMasks[b])
-                {
-                    outMasks[b] = newOut;
-                    changed = true;
-                }
+            if (may)
+            {
+                Array.Copy(inMasks, mayInMasks, blockCount);
             }
         }
 
@@ -524,6 +554,123 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         return new PairedFlowStateMaps(inMap, outMap);
+    }
+
+    /// <summary>
+    /// Per block, the FPRs whose ps1 a paired read (a paired-single helper's operand, psq_st W=0) may use before the
+    /// register is written again: a backward may-analysis. A copy passes the demand to its source; a guest or
+    /// indirect call ends f1's (its return value); phis and scalar reads leave it as it is.
+    /// </summary>
+    private static uint[] ComputePairDemandIn(
+        IReadOnlyList<IrBasicBlock> blocks,
+        IrCfg cfg,
+        IReadOnlyDictionary<string, int> blockIndices)
+    {
+        var blockCount = blocks.Count;
+        var demandIn = new uint[blockCount];
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            for (var b = blockCount - 1; b >= 0; b--)
+            {
+                var block = blocks[b];
+                uint demand = 0;
+                foreach (var succ in cfg.Successors(block.Label))
+                {
+                    if (blockIndices.TryGetValue(succ, out var succIndex))
+                    {
+                        demand |= demandIn[succIndex];
+                    }
+                }
+
+                for (var i = block.Instructions.Count - 1; i >= 0; i--)
+                {
+                    switch (block.Instructions[i])
+                    {
+                        case IrPhi:
+                            break;
+                        case IrAssign assign:
+                            {
+                                var destBit = PairedFloatRegisterBit(assign.Destination);
+                                if (destBit < 0)
+                                {
+                                    break;
+                                }
+                                var demanded = (demand & (1u << destBit)) != 0;
+                                demand &= ~(1u << destBit);
+                                if (demanded && assign.Value.Kind == "register" && assign.Value.RegisterName != null)
+                                {
+                                    demand |= FloatRegisterMask(assign.Value.RegisterName);
+                                }
+                                break;
+                            }
+                        case IrCall call:
+                            demand &= ~FloatRegisterMask(call.Destination);
+                            if (IsGuestCallTarget(call.Target))
+                            {
+                                // f1 is the guest call's return, as in the forward transfer.
+                                demand &= ~(1u << 1);
+                            }
+                            if (IsPairedConsumerTarget(call.Target))
+                            {
+                                foreach (var arg in call.Arguments)
+                                {
+                                    if (arg.Kind == "register" && arg.RegisterName != null)
+                                    {
+                                        demand |= FloatRegisterMask(arg.RegisterName);
+                                    }
+                                }
+                            }
+                            break;
+                        case IrIndirectCall icall:
+                            demand &= ~FloatRegisterMask(icall.Destination);
+                            demand &= ~(1u << 1);
+                            break;
+                        case IrBinary bin:
+                            demand &= ~FloatRegisterMask(bin.Destination);
+                            break;
+                        case IrLoad load:
+                            demand &= ~FloatRegisterMask(load.Destination);
+                            break;
+                        case IrResolvedLoad load:
+                            demand &= ~FloatRegisterMask(load.Destination);
+                            break;
+                        case IrResolvedLoadPair pair:
+                            demand &= ~FloatRegisterMask(pair.FirstDestination);
+                            demand &= ~FloatRegisterMask(pair.SecondDestination);
+                            break;
+                        case IrResolvedPsqLoad psq:
+                            demand &= ~FloatRegisterMask(psq.Destination);
+                            break;
+                        case IrResolvedPsqStore store:
+                            if (store.W == 0 && store.Source.Kind == "register" && store.Source.RegisterName != null)
+                            {
+                                demand |= FloatRegisterMask(store.Source.RegisterName);
+                            }
+                            break;
+                    }
+                }
+
+                if (demand != demandIn[b])
+                {
+                    demandIn[b] = demand;
+                    changed = true;
+                }
+            }
+        }
+
+        return demandIn;
+    }
+
+    private static uint FloatRegisterMask(string? register)
+    {
+        if (string.IsNullOrWhiteSpace(register))
+        {
+            return 0;
+        }
+        var bit = PairedFloatRegisterBit(register);
+        return bit >= 0 ? 1u << bit : 0u;
     }
 
     private static uint ClearPairedGuestScalarFloatArguments(

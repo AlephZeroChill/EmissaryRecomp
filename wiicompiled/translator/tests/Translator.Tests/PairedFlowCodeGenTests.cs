@@ -8,8 +8,10 @@ namespace Translator.Tests;
 
 public sealed class PairedFlowCodeGenTests
 {
+    // A pair that meets a scalar at a join and is then read as a pair (ps_neg reads both halves) stays a pair: the
+    // scalar edge is widened (ps1 = ps0, as lfs leaves it) instead of the pair losing its ps1 on its own edge.
     [Fact]
-    public void MixedScalarAndPairedPredecessorsNormalizeLiveFprOnTheEdge()
+    public void MixedPredecessorsKeepThePairAPairedReadNeeds()
     {
         var function = new IrFunction(
             "mixed_ps_merge",
@@ -53,14 +55,102 @@ public sealed class PairedFlowCodeGenTests
         var code = new CxxLinearCodeGenerator().Emit(
             0x80006000, new SsaTransformer().Convert(function), signature, types);
 
-        Assert.Contains(
-            "f5.d = PPC_PsToScalarInline(f5.d);",
-            code,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "PPC_PsNegInline(PPC_PsFromScalarInline(f5.d))",
-            code,
-            StringComparison.Ordinal);
+        Assert.Contains("f5.d = PPC_PsFromScalarInline(f5.d);", code, StringComparison.Ordinal);
+        Assert.Contains("PPC_PsNegInline(f5.d)", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("f5.d = PPC_PsToScalarInline(f5.d);", code, StringComparison.Ordinal);
+    }
+
+    // The same join read only as a scalar (fcmpu reads ps0) keeps the scalar form: the pair's edge takes its ps0.
+    [Fact]
+    public void MixedPredecessorsReadAsAScalarStayScalar()
+    {
+        var function = new IrFunction(
+            "mixed_scalar_read",
+            "entry",
+            new[]
+            {
+                new IrBasicBlock("entry", new IrInstruction[]
+                {
+                    new IrBranch("beq", "paired", "scalar")
+                }),
+                new IrBasicBlock("paired", new IrInstruction[]
+                {
+                    new IrCall("f5", "PPC_PsMul", new[] { IrValue.Register("f1"), IrValue.Register("f2") }),
+                    new IrJump("merge")
+                }),
+                new IrBasicBlock("scalar", new IrInstruction[]
+                {
+                    new IrAssign("f5", IrValue.Register("f3")),
+                    new IrJump("merge")
+                }),
+                new IrBasicBlock("merge", new IrInstruction[]
+                {
+                    new IrSetCrField(0, IrValue.Register("f5"), IrValue.Register("f1"), false),
+                    new IrReturn(null)
+                })
+            });
+        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
+        {
+            ["f1"] = ValueRepresentation.Float64,
+            ["f2"] = ValueRepresentation.Float64,
+            ["f3"] = ValueRepresentation.Float64,
+            ["f5"] = ValueRepresentation.Float64,
+            ["cr0"] = ValueRepresentation.UInt32
+        });
+        var signature = new FunctionAbiClassification("mixed_scalar_read", ValueRepresentation.Void);
+
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x80006000, new SsaTransformer().Convert(function), signature, types);
+
+        Assert.Contains("f5.d = PPC_PsToScalarInline(f5.d);", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(f5.d);", code, StringComparison.Ordinal);
+    }
+
+    // A guest call returns in f1, so a paired read of f1 after it does not reach back to a join before it.
+    [Fact]
+    public void PairedReadAfterAGuestCallDoesNotWidenF1BeforeIt()
+    {
+        var function = new IrFunction(
+            "mixed_then_call",
+            "entry",
+            new[]
+            {
+                new IrBasicBlock("entry", new IrInstruction[]
+                {
+                    new IrBranch("beq", "paired", "scalar")
+                }),
+                new IrBasicBlock("paired", new IrInstruction[]
+                {
+                    new IrCall("f1", "PPC_PsMul", new[] { IrValue.Register("f2"), IrValue.Register("f3") }),
+                    new IrJump("merge")
+                }),
+                new IrBasicBlock("scalar", new IrInstruction[]
+                {
+                    new IrAssign("f1", IrValue.Register("f4")),
+                    new IrJump("merge")
+                }),
+                new IrBasicBlock("merge", new IrInstruction[]
+                {
+                    new IrCall(string.Empty, "0x8003FB64", Array.Empty<IrValue>()),
+                    new IrCall("f6", "PPC_PsNeg", new[] { IrValue.Register("f1") }),
+                    new IrReturn(null)
+                })
+            });
+        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
+        {
+            ["f1"] = ValueRepresentation.Float64,
+            ["f2"] = ValueRepresentation.Float64,
+            ["f3"] = ValueRepresentation.Float64,
+            ["f4"] = ValueRepresentation.Float64,
+            ["f6"] = ValueRepresentation.Float64,
+            ["cr0"] = ValueRepresentation.UInt32
+        });
+        var signature = new FunctionAbiClassification("mixed_then_call", ValueRepresentation.Void);
+
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x80006000, new SsaTransformer().Convert(function), signature, types);
+
+        Assert.DoesNotContain("f1.d = PPC_PsFromScalarInline(f1.d);", code, StringComparison.Ordinal);
     }
 
     [Fact]
