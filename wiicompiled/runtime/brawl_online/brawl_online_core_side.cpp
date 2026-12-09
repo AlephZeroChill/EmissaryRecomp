@@ -28,6 +28,7 @@
 #include "BrawlOnline/Online/GameAlive.h"
 #include "BrawlOnline/Online/GameBridge.h"
 #include "BrawlOnline/Online/GameBuild.h"
+#include "BrawlOnline/Online/GameSwitchKept.h"
 #include "BrawlOnline/Online/OnlineClient.h"
 #include "BrawlOnline/Online/OnlineSession.h"
 #include "BrawlOnline/Rollback/GameplayRollback.h"
@@ -63,12 +64,81 @@ void WriteBE32(u32 addr, u32 v) {
 #define MKW_RELEASE_VERSION "dev"  // a build without --release-version (tools/build.py)
 #endif
 
+// ---- A search of several games: the snapshots this recomp keeps of each build it ran ----------------------------
+// Brawl Online's docs/design/game-switch.md §4.3 and §6; where they go and whether one is current: the core's
+// Online/GameSwitchKept. A snapshot is the game switch's own (game_switch.cpp: the guest state at the main loop's top),
+// made at the build's menus and loaded when mm pairs the player in that build.
+namespace KeptSwitch {
+// Loop-top passes a switch the core asks may wait for the game's threads to be the snapshot's: mm's answer ends the
+// search, and the game leaves its training room for its character select first (about 2 s; 10 s at most).
+constexpr int kLoadWaitPasses = 600;
+
+std::atomic<bool> s_saving{false};
+
+std::string SaveDir() {
+    std::array<char, 1024> dir{};
+    return B::BrawlSaveDir(dir.data(), dir.size()) ? std::string(dir.data()) : std::string();
+}
+
+// The build `key` has sat at its menus for 2 s: a snapshot of it unless the one kept is current. The game's thread, at
+// the frame's end; the save is made at the next loop top, which this thread must reach first, so another waits for it.
+void AtMenus(const std::string& key) {
+    if (!Online::GameSwitchKept::LongAtMenus(key)) return;
+    const std::string fingerprint =
+        Online::GameSwitchKept::Fingerprint(key, File::GetUserPath(F_WIISDCARDIMAGE_IDX), SaveDir());
+    if (Online::GameSwitchKept::Current(key, fingerprint) || s_saving.exchange(true)) return;
+    std::thread([key, fingerprint] {
+        const std::string sav = Online::GameSwitchKept::Path(key, ".sav");
+        File::CreateFullPath(sav);
+        std::array<char, 512> error{};
+        if (B::SwitchSave(sav.c_str(), error.data(), error.size())) {
+            Online::GameSwitchKept::Noted(key, fingerprint);
+            INFO_LOG_FMT(BRAWLBACK, "game switch: kept a snapshot of {} at its menus ({})", key, sav);
+        } else {
+            WARN_LOG_FMT(BRAWLBACK, "game switch: no snapshot of {} kept: {}", key, error.data());
+        }
+        s_saving.store(false);
+    }).detach();
+}
+
+// mm paired the player in build `key`: that build from its kept snapshot, under the black card naming it. False
+// (nothing changed): none that is current, or it did not load. mm's thread.
+bool SwitchTo(const std::string& key, const std::string& name, const std::string& card, const std::string& boot) {
+    if (!Online::GameSwitchKept::Current(key, Online::GameSwitchKept::Fingerprint(key, card, SaveDir()))) {
+        INFO_LOG_FMT(BRAWLBACK, "game switch: no current snapshot of {}", key);
+        return false;
+    }
+    const std::string sav = Online::GameSwitchKept::Path(key, ".sav");
+    Online::GameSwitchKept::BeforeLoad(key);
+    Online::GameSwitchKept::BeginCard(name);
+    std::this_thread::sleep_for(std::chrono::milliseconds(Online::GameSwitchKept::CARD_IN_MS));
+    B::SwitchTimings t{};
+    std::array<char, 512> error{};
+    if (!B::SwitchLoad(card.c_str(), sav.c_str(), boot.c_str(), &t, error.data(), error.size(), kLoadWaitPasses)) {
+        WARN_LOG_FMT(BRAWLBACK, "game switch: the switch to {} failed: {}", key, error.data());
+        Online::GameSwitchKept::TakeDirectSeq();
+        Online::GameSwitchKept::Failed();
+        return false;
+    }
+    Online::GameSwitchKept::Switched();
+    INFO_LOG_FMT(BRAWLBACK, "game switch: {} from its snapshot: waited {:.0f} ms, loaded in {:.0f} ms (all {:.0f} ms)",
+                 key, t.wait_ms, t.load_ms, t.total_ms);
+    return true;
+}
+}  // namespace KeptSwitch
+
 // ---- The engine ----------------------------------------------------------------------------------
 class RecompEngine final : public BrawlOnline::Engine {
 public:
     // Who this player runs, in mm's hello and tickets and the game reports (Brawl Online's
     // `engine` / `engineVersion`; docs/design/brawl-online-core.md §10, "Which engine").
     BrawlOnline::EngineIdentity Identity() const override { return {"emissary", MKW_RELEASE_VERSION}; }
+    // A search of several games (KeptSwitch above).
+    void AtMenus(const std::string& key) override { KeptSwitch::AtMenus(key); }
+    bool SwitchGame(const std::string& key, const std::string& name, const std::string& card,
+                    const std::string& boot) override {
+        return KeptSwitch::SwitchTo(key, name, card, boot);
+    }
 
     B::Action action = B::Action::Normal;
     u32 call_target = 0;

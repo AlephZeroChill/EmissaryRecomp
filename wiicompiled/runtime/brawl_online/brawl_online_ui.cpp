@@ -217,6 +217,7 @@ void CoreUiDraw(float top) {
                         OSD::Duration::VERY_LONG, OSD::Color::YELLOW);
     }
     OSD::DrawMessages(std::max(top, ChatUI::CornerBarBottom()));
+    OSD::DrawGameSwitchCard();  // over everything: a game switch's black card
 
     ImGui::PopFont();
     style = runtime_style;
