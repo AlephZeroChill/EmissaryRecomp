@@ -31,6 +31,7 @@
 #include "BrawlOnline/Online/GameSwitchKept.h"
 #include "BrawlOnline/Online/OnlineClient.h"
 #include "BrawlOnline/Online/OnlineSession.h"
+#include "BrawlOnline/Online/Rooms.h"
 #include "BrawlOnline/Rollback/GameplayRollback.h"
 #include "BrawlOnline/Rollback/GameplaySession.h"
 #include "Common/FileUtil.h"
@@ -125,6 +126,51 @@ bool SwitchTo(const std::string& key, const std::string& name, const std::string
                  key, t.wait_ms, t.load_ms, t.total_ms);
     return true;
 }
+// No snapshot of build `key` yet: the black card naming it goes up (the game muted under it) and stays while the
+// launcher's snapshot maker makes one (Rooms::AskLauncherSnapshot: a hidden EmissaryRecomp of its own boots that build,
+// keeps the snapshot at its menus and quits); then the switch loads it in place. The game never closes. False (the
+// card down, the sound back, nothing changed): none came in kMakeWait, or it did not load. mm's thread.
+constexpr auto kMakeWait = std::chrono::seconds(50);   // (the card holds a reboot for 60 s at most)
+
+bool MadeThenSwitch(const std::string& key, const std::string& name, const std::string& card, const std::string& boot) {
+    const auto start = std::chrono::steady_clock::now();
+    Online::GameSwitchKept::BeginCard(name);   // (held until Switched or Failed below)
+    B::SetAudioMuted(true);
+    Online::Rooms::AskLauncherSnapshot(key, name, card, boot);
+    INFO_LOG_FMT(BRAWLBACK, "game switch: no snapshot of {}: the launcher makes one", key);
+    bool made = false;
+    while (std::chrono::steady_clock::now() - start < kMakeWait) {
+        if (Online::GameSwitchKept::Current(key, Online::GameSwitchKept::Fingerprint(key, card, SaveDir()))) {
+            made = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    Online::Rooms::AskLauncherSnapshot("", "", "", "");
+    const double made_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (!made) {
+        WARN_LOG_FMT(BRAWLBACK, "game switch: no snapshot of {} came in {:.0f} ms", key, made_ms);
+        Online::GameSwitchKept::Failed();
+        B::SetAudioMuted(false);
+        return false;
+    }
+    const std::string sav = Online::GameSwitchKept::Path(key, ".sav");
+    Online::GameSwitchKept::BeforeLoad(key);
+    B::SwitchTimings t{};
+    std::array<char, 512> error{};
+    if (!B::SwitchLoad(card.c_str(), sav.c_str(), boot.c_str(), &t, error.data(), error.size(), kLoadWaitPasses)) {
+        WARN_LOG_FMT(BRAWLBACK, "game switch: the switch to {} failed: {}", key, error.data());
+        Online::GameSwitchKept::TakeDirectSeq();
+        Online::GameSwitchKept::Failed();
+        B::SetAudioMuted(false);
+        return false;
+    }
+    Online::GameSwitchKept::Switched();
+    B::SetAudioMuted(false);
+    INFO_LOG_FMT(BRAWLBACK, "game switch: {} from a snapshot made for it: made in {:.0f} ms, loaded in {:.0f} ms", key,
+                 made_ms, t.load_ms);
+    return true;
+}
 }  // namespace KeptSwitch
 
 // ---- The engine ----------------------------------------------------------------------------------
@@ -138,6 +184,10 @@ public:
     bool SwitchGame(const std::string& key, const std::string& name, const std::string& card,
                     const std::string& boot) override {
         return KeptSwitch::SwitchTo(key, name, card, boot);
+    }
+    bool RebootGame(const std::string& key, const std::string& name, const std::string& card,
+                    const std::string& boot) override {
+        return KeptSwitch::MadeThenSwitch(key, name, card, boot);
     }
 
     B::Action action = B::Action::Normal;
@@ -460,6 +510,7 @@ void ApplyMusicOff() {
 namespace LoadFastForward {
 
 constexpr u64 kCapTicks = 20 * 60'750'000ull;  // 20 s of game: past it, normal speed (a prompt waiting for a press)
+constexpr u64 kMakerCapTicks = 120 * 60'750'000ull;  // a snapshot maker: on to its menus and the 2 s there
 
 struct Boot {
     bool on = false;
@@ -492,7 +543,8 @@ void End(const std::string& to) {
 
 void OnBoot() {
     if (!Allowed()) return;
-    s_boot = {.on = true, .until = B::TimeBase() + kCapTicks, .since = std::chrono::steady_clock::now()};
+    const u64 cap = Online::GameSwitchKept::Maker() ? kMakerCapTicks : kCapTicks;
+    s_boot = {.on = true, .until = B::TimeBase() + cap, .since = std::chrono::steady_clock::now()};
     B::SetBootFastForward(true, s_boot.until);
 }
 
@@ -501,7 +553,8 @@ void OnLoopTop() {
     if (!Allowed()) return End("a session or setting");
     std::array<char, 64> name{};
     const std::string scene = B::SceneName(name.data(), name.size()) ? name.data() : "";
-    if (!IsBootScene(scene)) return End(scene);
+    // A snapshot maker (GameSwitchKept::Maker) boots unseen: fast to its snapshot, then it quits.
+    if (!IsBootScene(scene) && !Online::GameSwitchKept::Maker()) return End(scene);
     ++s_boot.frames;
 }
 
