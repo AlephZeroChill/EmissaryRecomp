@@ -137,8 +137,30 @@ const bool g_leanFallbackFast = [] {
 }();
 } // namespace
 #endif
+namespace {
+// A guest store to an address below 0x80000000: Dolphin's BATs map none of them for a Wii title with translation on,
+// so it drops the store (MMU.cpp GenerateDSIException without MMU emulation: "Invalid write to ...") and the game goes
+// on; a Wii would take a DSI. The lean window's mask folds them onto the cached views (0x00000008 is 0x80000008's
+// byte), so a mod's store through a null pointer changed MEM1's low memory here and nowhere else: Cobalt X's netplay
+// codes store through a Code Menu line pointer that is 0 (its hook at 0x801CAD70: 0x80000004, 0x80000008-0x80000017),
+// and its character select later reads 0x80000010 as an object (board card 1411). True (and the store is dropped) for
+// such an address. Only stores that reach the checked path are seen: MEM1's first page always does (the store policy's
+// page 0, RefreshLeanStorePolicy), and a store into any other physical-view page only where its cached page is flagged.
+// Loads there still read MEM1 (Dolphin reads 0).
+bool GuestStoreUnmapped(uint32_t addr, size_t size) {
+    if (addr >= 0x80000000u) return false;
+    static std::atomic<int> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 16)
+        RT_LOG(RT_TAG_MEMORY) << "a guest store of " << size << " byte(s) to 0x" << std::hex << std::uppercase << addr
+                              << std::dec << " (no memory there on Dolphin, with translation on) was dropped"
+                              << std::endl;
+    return true;
+}
+} // namespace
+
 template <typename T>
 void MemoryInline::WriteResolvedFallback(uint32_t addr, T value) {
+    if (GuestStoreUnmapped(addr, sizeof(T))) [[unlikely]] return;
     HZ_PERF_ADD(kHzFallbackWrites, 1);
 #if MKW_LEAN_MEMORY
     // The lean policy flags a 4 KiB page that holds guarded code and, unless the code page is head-open, the page before
@@ -180,8 +202,14 @@ template void MemoryInline::WriteResolvedFallback<uint8_t>(uint32_t, uint8_t);
 template void MemoryInline::WriteResolvedFallback<uint16_t>(uint32_t, uint16_t);
 template void MemoryInline::WriteResolvedFallback<uint32_t>(uint32_t, uint32_t);
 template void MemoryInline::WriteResolvedFallback<uint64_t>(uint32_t, uint64_t);
-void MemoryInline::WriteResolvedFallbackFloat32(uint32_t addr, double val) { Memory::WriteFloat32(addr, val); }
-void MemoryInline::WriteResolvedFallbackFloat64(uint32_t addr, double val) { Memory::WriteFloat64(addr, val); }
+void MemoryInline::WriteResolvedFallbackFloat32(uint32_t addr, double val) {
+    if (GuestStoreUnmapped(addr, 4)) [[unlikely]] return;
+    Memory::WriteFloat32(addr, val);
+}
+void MemoryInline::WriteResolvedFallbackFloat64(uint32_t addr, double val) {
+    if (GuestStoreUnmapped(addr, 8)) [[unlikely]] return;
+    Memory::WriteFloat64(addr, val);
+}
 namespace {
 struct Region {
     Memory::RegionConfig config;
@@ -316,6 +344,10 @@ void RefreshLeanStorePolicy() {
     }
     for (uint64_t address = 0xCC000000u; address < 0xCE000000u; address += 1u << kShift)
         own[(address & MemoryInline::kLeanMask) >> kShift] = 1;
+    // MEM1's first page: every store to it takes the checked path, so WriteResolvedFallback can tell a store through a
+    // null pointer (0x00000000-0x00000FFF, which the mask folds onto 0x80000000-0x80000FFF) from one to the cached view
+    // and drop it, as Dolphin does (GuestStoreUnmapped). The cached view's stores there (the OS's globals) are few.
+    own[0] = 1;
     // The runtime's own tables in the window's top 32 MiB (dirty marks, this policy): no guest store lands there.
     for (uint64_t address = MemoryInline::kLeanDirtyOffset; address < MemoryInline::kLeanWindowSize; address += 1u << kShift)
         own[address >> kShift] = 1;
