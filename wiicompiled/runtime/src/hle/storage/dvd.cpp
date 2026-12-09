@@ -198,6 +198,26 @@ bool ReadHostFile(const fs::path& path, uint64_t offset, uint32_t length, std::v
 void StartReadCachePreload() {
 #if defined(_WIN32)
     constexpr uint64_t kCacheLimitBytes = 1ull << 30;  // mods can be larger than the disc; stop at 1 GiB
+    // The cache is private memory, so on a PC already short of RAM it pushes the game's own code and
+    // everything else out to the page file and every page fault waits on the disk: bug #530 (7.3 GiB,
+    // 0.6-0.9 GiB free, 9-13 GiB committed) froze 15 s at a time, the window "not responding". Only
+    // what stays clear of this reserve is cached; the disc is read as the game asks for it otherwise.
+    constexpr uint64_t kFreeMemoryReserveBytes = 2ull << 30;
+    const auto availablePhysical = [] {
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        return ::GlobalMemoryStatusEx(&status) ? static_cast<uint64_t>(status.ullAvailPhys) : 0ull;
+    };
+    const uint64_t availableAtStart = availablePhysical();
+    const uint64_t cacheLimit =
+        availableAtStart > kFreeMemoryReserveBytes
+            ? std::min<uint64_t>(kCacheLimitBytes, availableAtStart - kFreeMemoryReserveBytes)
+            : 0;
+    if (cacheLimit < (64ull << 20)) {
+        RT_LOG(RT_TAG_DVD) << "read cache: off, " << (availableAtStart >> 20)
+                           << " MiB of memory free (the disc is read as the game asks)" << std::endl;
+        return;
+    }
     std::vector<fs::path> paths;
     // Files inside an image: read through the preloader's own reader (readers are per thread).
     std::vector<DiscImage::DiscFile> imageFiles;
@@ -209,7 +229,8 @@ void StartReadCachePreload() {
         }
     }
     const fs::path image = g_image ? g_dvdRoot : fs::path{};
-    std::thread([paths = std::move(paths), imageFiles = std::move(imageFiles), image] {
+    std::thread([paths = std::move(paths), imageFiles = std::move(imageFiles), image, cacheLimit,
+                 availablePhysical] {
         ::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         const auto start = std::chrono::steady_clock::now();
         const std::unique_ptr<DiscImage::FileSystem> reader = image.empty() ? nullptr : DvdRoot::OpenImage(image);
@@ -218,13 +239,19 @@ void StartReadCachePreload() {
         }
         uint64_t total = 0;
         size_t files = 0;
+        bool stoppedForMemory = false;
         for (size_t i = 0; i < paths.size(); ++i) {
             const fs::path& path = paths[i];
             const bool inImage = reader && !imageFiles[i].path.empty();
             std::error_code ec;
             const uint64_t size = inImage ? imageFiles[i].size : fs::file_size(path, ec);
-            if (ec || size == 0 || total + size > kCacheLimitBytes || CachedFile(path)) {
+            if (ec || size == 0 || total + size > cacheLimit || CachedFile(path)) {
                 continue;
+            }
+            // Other programs keep allocating while this fills (the game itself, a browser).
+            if (availablePhysical() < kFreeMemoryReserveBytes + size) {
+                stoppedForMemory = true;
+                break;
             }
             auto bytes = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(size));
             if (inImage) {
@@ -247,7 +274,8 @@ void StartReadCachePreload() {
                            << std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - start)
                                   .count()
-                           << " ms" << std::endl;
+                           << " ms" << (stoppedForMemory ? " (stopped: memory running short)" : "")
+                           << std::endl;
     }).detach();
 #endif
 }
