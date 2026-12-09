@@ -497,7 +497,21 @@ void destroy_window() {
   }
 }
 
+// AURORA_HIDDEN_WINDOW=1: the window is never shown and the game runs as if it were (no pause for a
+// hidden or unfocused window): a program that runs a game unseen (Brawl Online's game switch snapshot
+// maker, which boots a game in the background and quits).
+bool hidden_mode() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("AURORA_HIDDEN_WINDOW");
+    return v != nullptr && v[0] == '1';
+  }();
+  return on;
+}
+
 void show_window() {
+  if (hidden_mode()) {
+    return;
+  }
   if (g_window != nullptr) {
     TRY_WARN(SDL_ShowWindow(g_window), "Failed to show window: {}", SDL_GetError());
   }
@@ -635,6 +649,9 @@ SDL_Renderer* get_sdl_renderer() { return g_renderer; }
 bool is_paused() noexcept {
   if (!is_presentable()) {
     return true;
+  }
+  if (hidden_mode()) {
+    return false;
   }
   const auto flags = SDL_GetWindowFlags(g_window);
   if ((flags & SDL_WINDOW_HIDDEN) != 0u) {
