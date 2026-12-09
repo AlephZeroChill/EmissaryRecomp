@@ -493,11 +493,24 @@ std::string LoadProblem(const Snapshot& s, const CpuContext& ctx, const char* ma
         std::sort(h.threads.begin(), h.threads.end(), [](const Thread& a, const Thread& b) { return a.guest < b.guest; });
         return h;
     }();
-    if (here.current != s.current) return "another thread runs the loop";
+    // The guest thread at the loop top: the fiber manager's current one, where none (0) and the main thread (the one on
+    // the scheduler fiber, which runs the loop) are the same. Which of the two it notes depends on how the last thread
+    // switch came back (a game that has been through a match notes the main thread, one fresh from its boot none), and
+    // the load puts the snapshot's note back with the rest of the fibers' (RestoreFibers).
+    const auto loopThread = [](const Snapshot& x) -> uint32_t {
+        for (const Thread& t : x.threads)
+            if (t.guest == x.current && t.fiber.isSchedulerFiber) return 0;
+        return x.current;
+    };
+    char text[160];
+    if (loopThread(here) != loopThread(s)) {
+        std::snprintf(text, sizeof(text), "another thread runs the loop (%08x here, %08x in the snapshot)", here.current,
+                      s.current);
+        return text;
+    }
     if (here.threads.size() != s.threads.size()) {
         return "the snapshot has " + std::to_string(s.threads.size()) + " threads, this game " + std::to_string(here.threads.size());
     }
-    char text[160];
     for (size_t i = 0; i < s.threads.size(); ++i) {
         const Thread& a = here.threads[i];
         const Thread& b = s.threads[i];
@@ -632,6 +645,8 @@ struct Request {
     BrawlOnlineBridge::SwitchTimings timings{};
     Clock::time_point asked;
     int waited = 0;
+    int waitPasses = kWaitFrames;  // passes it may wait for the disc and the threads (a load the core asks waits longer)
+    std::string problem, scene;     // a load's last reason not to load yet and its scene (logged when either changes)
     std::shared_ptr<const Snapshot> snapshot;  // a load's, once read
 };
 
@@ -653,7 +668,7 @@ void Finish(Request& r, bool ok, std::string error = {}) {
 // One request, on the game's thread at the loop top. False: not now (the disc busy, or the threads elsewhere), the
 // next pass tries again.
 bool Serve(Request& r, CpuContext& ctx, const char* mainSp) {
-    if (DvdPendingCallbackCount() != 0 && ++r.waited < kWaitFrames) return false;  // a disc read still finishing
+    if (DvdPendingCallbackCount() != 0 && ++r.waited < r.waitPasses) return false;  // a disc read still finishing
     const auto reached = Clock::now();
     r.timings.wait_ms = Ms(r.asked, reached);
     if (r.op == Op::Save) {
@@ -699,7 +714,15 @@ bool Serve(Request& r, CpuContext& ctx, const char* mainSp) {
     const std::shared_ptr<const Snapshot> snapshot = r.snapshot;
     const auto read = Clock::now();
     if (const std::string problem = LoadProblem(*snapshot, ctx, mainSp); !problem.empty()) {
-        if (++r.waited < kWaitFrames) return false;  // a thread still busy: the next passes may find it back in place
+        char scene[64] = {};
+        BrawlOnlineBridge::SceneName(scene, sizeof(scene));
+        if (problem != r.problem || r.scene != scene) {
+            r.problem = problem;
+            r.scene = scene;
+            RT_LOGF(RT_TAG_RUNTIME, "[game switch] load waits (pass %d, scene %s): %s\n", r.waited, scene,
+                    problem.c_str());
+        }
+        if (++r.waited < r.waitPasses) return false;  // a thread still busy: the next passes may find it back in place
         Finish(r, false, "the snapshot does not fit this game now: " + problem);
         return true;
     }
@@ -732,7 +755,7 @@ bool WaitDone(std::unique_lock<std::mutex>& lock, Request& r, int timeoutMs) {
         if (g_request == &r) g_request = nullptr;
         return false;
     }
-    g_cv.wait(lock, [&] { return r.done; });  // being served: it ends within its own wait (kWaitFrames passes)
+    g_cv.wait(lock, [&] { return r.done; });  // being served: it ends within its own wait (waitPasses)
     return true;
 }
 
@@ -825,13 +848,15 @@ bool SwitchPrepare(const char* path, char* error, size_t size) {
     return true;
 }
 
-bool SwitchLoad(const char* card, const char* path, const char* boot, SwitchTimings* timings, char* error, size_t size) {
+bool SwitchLoad(const char* card, const char* path, const char* boot, SwitchTimings* timings, char* error, size_t size,
+                int waitPasses) {
     GameSwitch::Request r;
+    if (waitPasses > 0) r.waitPasses = waitPasses;
     r.op = GameSwitch::Op::Load;
     r.path = path;
     r.card = card ? card : "";
     r.boot = boot ? boot : "";
-    const bool ok = GameSwitch::Ask(r, error, size, 20000);
+    const bool ok = GameSwitch::Ask(r, error, size, std::max(20000, r.waitPasses * 50));
     if (timings) *timings = r.timings;
     return ok;
 }

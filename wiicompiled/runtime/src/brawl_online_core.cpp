@@ -20,6 +20,7 @@
 #include "hle/storage/sd_card.h"
 #include "memory.h"
 #include "memory_access.h"
+#include "nand_path.h"
 #include "save_states.h"
 #include "settings_overlay.h"
 #include "aurora_events.h"
@@ -413,6 +414,15 @@ bool SdCardImage(char* out, size_t size) {
     const std::string path = SdCard::PlainImagePath();
     if (path.empty() || path.size() >= size) return false;
     std::memcpy(out, path.c_str(), path.size() + 1);
+    return true;
+}
+
+bool BrawlSaveDir(char* out, size_t size) {
+    const std::filesystem::path dir = RuntimeNandPath::DiscoverNandRootPath() / "title" / "00010000" / "52534245" / "data";
+    const std::u8string text = dir.generic_u8string();
+    if (size == 0 || text.size() >= size) return false;
+    std::memcpy(out, text.data(), text.size());
+    out[text.size()] = ' ';
     return true;
 }
 
