@@ -110,6 +110,8 @@ void SetFrameEndPresent(bool on);
 // threads to be where the snapshot's are (the core's switch asks for more: the game is leaving its training room).
 bool SwitchSave(const char* path, char* error, size_t size);
 bool SwitchPrepare(const char* path, char* error, size_t size);
+// Drops what SwitchPrepare read of `path`.
+void SwitchForget(const char* path);
 struct SwitchTimings {
     double read_ms, wait_ms, check_ms, load_ms, total_ms;  // reading the file (0 prepared), reaching the loop top, the
                                                             // threads' check, the load, all of it

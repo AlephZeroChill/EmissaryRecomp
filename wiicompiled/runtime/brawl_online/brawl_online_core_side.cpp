@@ -102,7 +102,7 @@ void AtMenus(const std::string& key) {
     }).detach();
 }
 
-// mm paired the player in build `key`: that build from its kept snapshot, under the black card naming it. False
+// mm paired the player in build `key`: that build from its kept snapshot, under the card naming it. False
 // (nothing changed): none that is current, or it did not load. mm's thread.
 bool SwitchTo(const std::string& key, const std::string& name, const std::string& card, const std::string& boot) {
     if (!Online::GameSwitchKept::Current(key, Online::GameSwitchKept::Fingerprint(key, card, SaveDir()))) {
@@ -112,10 +112,20 @@ bool SwitchTo(const std::string& key, const std::string& name, const std::string
     const std::string sav = Online::GameSwitchKept::Path(key, ".sav");
     Online::GameSwitchKept::BeforeLoad(key);
     Online::GameSwitchKept::BeginCard(name);
-    std::this_thread::sleep_for(std::chrono::milliseconds(Online::GameSwitchKept::CARD_IN_MS));
-    B::SwitchTimings t{};
+    // The snapshot is read while the card comes in, so the switch is only its load as the card stops: the new game
+    // takes its Play (and plays its confirm sound, the card's picture slamming) right after (Brawl Online's
+    // docs/design/game-switch.md §4.8). The load starts when the card is 99% in.
+    const auto card_in = std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(Online::GameSwitchKept::CARD_IN_MS - 30);
     std::array<char, 512> error{};
-    if (!B::SwitchLoad(card.c_str(), sav.c_str(), boot.c_str(), &t, error.data(), error.size(), kLoadWaitPasses)) {
+    if (!B::SwitchPrepare(sav.c_str(), error.data(), error.size()))
+        WARN_LOG_FMT(BRAWLBACK, "game switch: {}", error.data());
+    std::this_thread::sleep_until(card_in);
+    B::SwitchTimings t{};
+    const bool loaded = B::SwitchLoad(card.c_str(), sav.c_str(), boot.c_str(), &t, error.data(), error.size(),
+                                      kLoadWaitPasses);
+    B::SwitchForget(sav.c_str());   // (the read snapshot, ~86 MiB)
+    if (!loaded) {
         WARN_LOG_FMT(BRAWLBACK, "game switch: the switch to {} failed: {}", key, error.data());
         Online::GameSwitchKept::TakeDirectSeq();
         Online::GameSwitchKept::Failed();

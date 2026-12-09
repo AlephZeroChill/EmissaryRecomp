@@ -848,6 +848,11 @@ bool SwitchPrepare(const char* path, char* error, size_t size) {
     return true;
 }
 
+void SwitchForget(const char* path) {
+    std::lock_guard<std::mutex> lock(GameSwitch::g_mutex);
+    GameSwitch::g_prepared.erase(path);
+}
+
 bool SwitchLoad(const char* card, const char* path, const char* boot, SwitchTimings* timings, char* error, size_t size,
                 int waitPasses) {
     GameSwitch::Request r;
