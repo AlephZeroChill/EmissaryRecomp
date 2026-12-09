@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,6 +20,7 @@
 #include <SDL3/SDL_mouse.h>
 
 #include <aurora/aurora.h>
+#include <aurora/imgui.h>
 #include <dolphin/pad.h>
 
 #include "BrawlOnline/Config/OnlineSettings.h"
@@ -33,6 +36,8 @@
 #include "Common/FileUtil.h"
 #include "Common/Logging/Log.h"
 #include "input_expr.h"
+
+extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint32_t* height);
 
 namespace settings_overlay {
 void NotifyStrapInputAccepted() noexcept;  // runtime/include/settings_overlay.h (the runtime's headers stay out)
@@ -162,11 +167,50 @@ void Start() {
 
 }  // namespace
 
+namespace {
+// A picture handed to ImGui (aurora keeps it for good): the game switch's card's.
+class AuroraImage final : public UI::IconTexture {
+public:
+    AuroraImage(ImTextureID id, uint32_t w, uint32_t h) : m_id(id), m_w(w), m_h(h) {}
+    u64 Id() const override { return static_cast<u64>(m_id); }
+    float Width() const override { return static_cast<float>(m_w); }
+    float Height() const override { return static_cast<float>(m_h); }
+
+private:
+    ImTextureID m_id;
+    uint32_t m_w, m_h;
+};
+
+// A PNG as an ImGui texture, once per file for the process (aurora never frees its images).
+std::unique_ptr<UI::IconTexture> PngImage(const std::string& path) {
+    struct Made {
+        ImTextureID id;
+        uint32_t w, h;
+    };
+    static std::unordered_map<std::string, Made> s_made;
+    auto it = s_made.find(path);
+    if (it == s_made.end()) {
+        uint32_t w = 0, h = 0;
+        uint8_t* rgba = aurora_load_png_rgba(path.c_str(), &w, &h);
+        if (!rgba) return nullptr;
+        const ImTextureID id = w && h ? aurora_imgui_add_texture(w, h, rgba) : ImTextureID{};
+        std::free(rgba);
+        if (!w || !h) return nullptr;
+        it = s_made.emplace(path, Made{id, w, h}).first;
+    }
+    return std::make_unique<AuroraImage>(it->second.id, it->second.w, it->second.h);
+}
+}  // namespace
+
 namespace BrawlOnlineBridge {
 
 // At the core's start (before any message): messages are logged as before, and drawn.
 void CoreUiStart() {
     UI::Hooks hooks;
+    // A game switch's card: the game's picture (the launcher's PNG), and Emissary's mask in its
+    // corner while it waits (tools/make_emissary_title.py, in Sys/Resources).
+    hooks.make_image = [](const std::string& path) { return PngImage(path); };
+    hooks.card_mark = File::GetSysDirectory() + RESOURCES_DIR DIR_SEP "emissary_mask.png";
     hooks.show_messages = [] { return Config::Get(OSD_MESSAGES); };
     hooks.message_added = [](std::string_view text, u32 ms, u32 argb) {
         const std::string t(text);
