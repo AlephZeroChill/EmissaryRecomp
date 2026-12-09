@@ -768,19 +768,42 @@ PPC_NATIVE_OVERRIDE(80215D5C, PAD__Recalibrate_HLE, uint32_t, (uint32_t mask), (
 
 // PADControlMotor(chan, command): the motor of in-game port `chan`. Brawl Online's P+ plugin replaces this function
 // (PPOnline online.cpp, hkPadControlMotor: online only this player's port rumbles, in a replay or a watched game
-// nothing), but this native override skips the guest code, so the plugin's patch never runs here. A replay or a
-// spectated game (the core's playback) rumbles nothing, as in Dolphin's playback (SI_DeviceGCController.cpp): its
-// ports are the recorded players', and a hit in one rumbled this computer's controller in the same port (Sarah's
-// board, 2026-12-04: "my controller rumbles when i spectate a game through emissary"). Stops still go out, so a
-// motor running when a playback starts stops.
+// nothing), but this native override skips the guest code, so the plugin's patch never runs here. So the core's
+// rules stand in for it:
+// - A replay or a spectated game (the core's playback) rumbles nothing, as in Dolphin's playback
+//   (SI_DeviceGCController.cpp): its ports are the recorded players', and a hit in one rumbled this computer's
+//   controller in the same port (Sarah's board, 2026-12-04). Stops still go out, so a motor running when a playback
+//   starts stops.
+// - An online match (Gprb::MotorPadOf) rumbles only this player's own in-game port, on the controller they play
+//   with; the other players' ports rumble nothing (bug report #536, 2026-12-09: a hit on the opponent rumbled the
+//   controller plugged into the opponent's port number on this computer). When that route changes, every motor
+//   stops, as the plugin's setRumblePorts does: a stop sent under the new route would miss a motor the old one
+//   started.
+static std::atomic<uint32_t> s_motorRouteGeneration{0};
+
+static void MotorTo(int32_t pad, uint32_t command)
+{
+    if (BrawlOnlineCore::DolphinControlsRumble(pad, command == PAD_MOTOR_RUMBLE)) return;
+    PADControlMotor(pad, command);
+}
+
+static void StopMotorsOnRouteChange(uint32_t generation)
+{
+    if (s_motorRouteGeneration.exchange(generation, std::memory_order_relaxed) == generation) return;
+    for (int32_t pad = 0; pad < PAD_CHANMAX; ++pad) MotorTo(pad, PAD_MOTOR_STOP);
+}
+
 extern "C" void PAD__ControlMotor_HLE(int32_t chan, uint32_t command)
 {
     if (command == PAD_MOTOR_RUMBLE &&
         (!g_rumbleEnabled.load(std::memory_order_relaxed) || BrawlOnlineCore::Playback())) {
         command = PAD_MOTOR_STOP;
     }
-    if (BrawlOnlineCore::DolphinControlsRumble(chan, command == PAD_MOTOR_RUMBLE)) return;
-    PADControlMotor(chan, command);
+    uint32_t generation = 0;
+    const int32_t pad = BrawlOnlineCore::MotorPad(chan, &generation);
+    StopMotorsOnRouteChange(generation);
+    if (pad < 0 || pad >= PAD_CHANMAX) return;
+    MotorTo(pad, command);
 }
 // Brawl (RSBE01): GameCube controllers are its main input.
 PPC_NATIVE_OVERRIDE_VOID(802162A4, PAD__ControlMotor_HLE, (int32_t chan, uint32_t command), (chan, command));

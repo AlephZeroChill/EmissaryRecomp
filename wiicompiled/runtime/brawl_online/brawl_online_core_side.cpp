@@ -683,6 +683,10 @@ bool CoreSoundStop(uint32_t sound) { return Gprb::Session::OnSoundStop(Guard(), 
 void CoreLoopEnd() { Gprb::Session::OnLoopEnd(Guard()); }
 bool CoreDrivesLoop() { return Gprb::Session::DrivesLoop(); }
 bool CorePlayback() { return Gprb::Session::IsPlayback(); }
+int CoreMotorPad(int chan, uint32_t* generation) {
+    *generation = Gprb::MotorRouteGeneration();
+    return Gprb::MotorPadOf(chan);
+}
 void CoreStageCreate() { Gprb::Session::OnStageCreate(Guard()); }
 void CoreStageFile() { Gprb::Session::OnStageFileLoad(Guard()); }
 void CorePadRead() { Gprb::PadsOnPadRead(); }

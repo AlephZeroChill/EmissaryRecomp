@@ -81,6 +81,10 @@ void ApplyDolphinControls(PADStatus* statuses, bool peek = false);
 bool DolphinControlsRumble(int32_t chan, bool on);
 // A replay or a spectated game is armed or plays (the core's Gprb::Session::IsPlayback): nobody plays here.
 bool Playback();
+// The local controller in-game port `chan`'s motor command goes to, -1 none: online only this player's own port
+// rumbles, on the controller they play with (the core's Gprb::MotorPadOf); `chan` itself without the core. The
+// route's generation in `generation` (0 without the core): when it changes, every motor is to be stopped.
+int32_t MotorPad(int32_t chan, uint32_t* generation);
 bool DolphinControlsActive();
 int DolphinControlsSiDevice(int port);
 std::string DolphinControlsDevice(int port);

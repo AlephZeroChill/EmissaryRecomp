@@ -974,6 +974,10 @@ bool DolphinControlsRumble(int32_t chan, bool on) {
 }
 
 bool Playback() { return Enabled() && B::CorePlayback(); }
+int32_t MotorPad(int32_t chan, uint32_t* generation) {
+    *generation = 0;
+    return Enabled() ? B::CoreMotorPad(chan, generation) : chan;
+}
 bool DolphinControlsActive() { return Enabled() && B::DolphinControlsActive(); }
 int DolphinControlsSiDevice(int port) { return Enabled() ? B::DolphinControlsSiDevice(port) : 0; }
 std::string DolphinControlsDevice(int port) {
