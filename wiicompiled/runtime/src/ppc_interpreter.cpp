@@ -793,7 +793,7 @@ Step Exec(Frame& f, uint32_t pc, uint32_t w, uint32_t& next, uint32_t returnAddr
         if (xo6 == 6 || xo6 == 7 || xo6 == 38 || xo6 == 39) {  // psq_lx, psq_stx, psq_lux, psq_stux
             const uint32_t wBit = Bits(w, 10, 1), i = Bits(w, 7, 3);
             const uint32_t ea = ((xo6 & 32u) || a) ? c->gpr[a] + c->gpr[b] : c->gpr[b];
-            if (xo6 == 6 || xo6 == 38) SetPaired(f, d, PPC_PsqL(ea, wBit, i));
+            if (xo6 == 6 || xo6 == 38) SetPaired(f, d, GuestPsqL(ea, wBit, i));
             else PPC_PsqSt(ea, Paired(f, d), wBit, i);
             if (xo6 & 32u) c->gpr[a] = ea;
             break;
@@ -1013,16 +1013,16 @@ Step Exec(Frame& f, uint32_t pc, uint32_t w, uint32_t& next, uint32_t returnAddr
         case 32: c->crv[(static_cast<int>(d >> 2)) & 7] = PpcCrvCompare(c->gpr[a], c->gpr[b], c->xer); break;
         case 4: break;  // tw
         case 19: c->gpr[d] = PpcGetCr(c); break;  // mfcr
-        case 20: case 23: c->gpr[d] = MemoryInline::FlatRead32(EaX(c, w)); break;  // lwarx, lwzx
+        case 20: case 23: c->gpr[d] = GuestLoad32(EaX(c, w)); break;  // lwarx, lwzx
         case 24: result = PPC_Slw(c->gpr[d], c->gpr[b]); writeA = true; break;
         case 26: result = PPC_CntlzwInline(c->gpr[d]); writeA = true; break;
         case 28: result = c->gpr[d] & c->gpr[b]; writeA = true; break;
         case 54: case 86: case 246: case 278: case 470: case 982: case 598: case 854: break;  // cache ops, sync, eieio
-        case 55: { const uint32_t ea = EaX(c, w); c->gpr[d] = MemoryInline::FlatRead32(ea); c->gpr[a] = ea; break; }
+        case 55: { const uint32_t ea = EaX(c, w); c->gpr[d] = GuestLoad32(ea); c->gpr[a] = ea; break; }
         case 60: result = c->gpr[d] & ~c->gpr[b]; writeA = true; break;
         case 83: c->gpr[d] = c->msr; break;
-        case 87: c->gpr[d] = MemoryInline::FlatRead8(EaX(c, w)); break;
-        case 119: { const uint32_t ea = EaX(c, w); c->gpr[d] = MemoryInline::FlatRead8(ea); c->gpr[a] = ea; break; }
+        case 87: c->gpr[d] = GuestLoad8(EaX(c, w)); break;
+        case 119: { const uint32_t ea = EaX(c, w); c->gpr[d] = GuestLoad8(ea); c->gpr[a] = ea; break; }
         case 124: result = ~(c->gpr[d] | c->gpr[b]); writeA = true; break;
         case 144: {  // mtcrf
             const uint32_t crm = Bits(w, 12, 8);
@@ -1040,14 +1040,14 @@ Step Exec(Frame& f, uint32_t pc, uint32_t w, uint32_t& next, uint32_t returnAddr
         case 210: case 242: break;  // mtsr, mtsrin
         case 215: MemoryInline::FlatWrite8(EaX(c, w), static_cast<uint8_t>(c->gpr[d])); break;
         case 247: { const uint32_t ea = EaX(c, w); MemoryInline::FlatWrite8(ea, static_cast<uint8_t>(c->gpr[d])); c->gpr[a] = ea; break; }
-        case 279: c->gpr[d] = MemoryInline::FlatRead16(EaX(c, w)); break;
+        case 279: c->gpr[d] = GuestLoad16(EaX(c, w)); break;
         case 284: result = ~(c->gpr[d] ^ c->gpr[b]); writeA = true; break;
-        case 311: { const uint32_t ea = EaX(c, w); c->gpr[d] = MemoryInline::FlatRead16(ea); c->gpr[a] = ea; break; }
+        case 311: { const uint32_t ea = EaX(c, w); c->gpr[d] = GuestLoad16(ea); c->gpr[a] = ea; break; }
         case 316: result = c->gpr[d] ^ c->gpr[b]; writeA = true; break;
         case 339: c->gpr[d] = ReadSpr(c, (b << 5) | a, pc, w); break;
-        case 343: c->gpr[d] = static_cast<uint32_t>(static_cast<int16_t>(MemoryInline::FlatRead16(EaX(c, w)))); break;
+        case 343: c->gpr[d] = static_cast<uint32_t>(static_cast<int16_t>(GuestLoad16(EaX(c, w)))); break;
         case 371: c->gpr[d] = ((b << 5) | a) == 269 ? PPC_Mftbu() : PPC_Mftb(); break;
-        case 375: { const uint32_t ea = EaX(c, w); c->gpr[d] = static_cast<uint32_t>(static_cast<int16_t>(MemoryInline::FlatRead16(ea))); c->gpr[a] = ea; break; }
+        case 375: { const uint32_t ea = EaX(c, w); c->gpr[d] = static_cast<uint32_t>(static_cast<int16_t>(GuestLoad16(ea))); c->gpr[a] = ea; break; }
         case 407: MemoryInline::FlatWrite16(EaX(c, w), static_cast<uint16_t>(c->gpr[d])); break;
         case 412: result = c->gpr[d] | ~c->gpr[b]; writeA = true; break;
         case 439: { const uint32_t ea = EaX(c, w); MemoryInline::FlatWrite16(ea, static_cast<uint16_t>(c->gpr[d])); c->gpr[a] = ea; break; }
@@ -1059,21 +1059,21 @@ Step Exec(Frame& f, uint32_t pc, uint32_t w, uint32_t& next, uint32_t returnAddr
             c->xer &= 0x0FFFFFFFu;
             break;
         }
-        case 534: c->gpr[d] = __builtin_bswap32(MemoryInline::FlatRead32(EaX(c, w))); break;  // lwbrx
-        case 535: SetScalar(f, d, MemoryInline::FlatReadFloat32(EaX(c, w))); break;  // lfsx
+        case 534: c->gpr[d] = __builtin_bswap32(GuestLoad32(EaX(c, w))); break;  // lwbrx
+        case 535: SetScalar(f, d, GuestLoadFloat32(EaX(c, w))); break;  // lfsx
         case 536: result = PPC_Srw(c->gpr[d], c->gpr[b]); writeA = true; break;
-        case 567: { const uint32_t ea = EaX(c, w); SetScalar(f, d, MemoryInline::FlatReadFloat32(ea)); c->gpr[a] = ea; break; }
+        case 567: { const uint32_t ea = EaX(c, w); SetScalar(f, d, GuestLoadFloat32(ea)); c->gpr[a] = ea; break; }
         case 533: case 597: {  // lswx (XER bytes from rA|0 + rB: a P+ poke loop), lswi
             uint32_t ea = xo == 533 ? EaX(c, w) : a ? c->gpr[a] : 0;
             uint32_t n = xo == 533 ? (c->xer & 0x7Fu) : b ? b : 32, r = d - 1;
             for (uint32_t k = 0; k < n; ++k) {
                 if (k % 4 == 0) { r = (r + 1) & 31u; c->gpr[r] = 0; }
-                c->gpr[r] |= static_cast<uint32_t>(MemoryInline::FlatRead8(ea++)) << (24 - 8 * (k % 4));
+                c->gpr[r] |= static_cast<uint32_t>(GuestLoad8(ea++)) << (24 - 8 * (k % 4));
             }
             break;
         }
-        case 599: SetScalar(f, d, MemoryInline::FlatReadFloat64(EaX(c, w))); break;  // lfdx
-        case 631: { const uint32_t ea = EaX(c, w); SetScalar(f, d, MemoryInline::FlatReadFloat64(ea)); c->gpr[a] = ea; break; }
+        case 599: SetScalar(f, d, GuestLoadFloat64(EaX(c, w))); break;  // lfdx
+        case 631: { const uint32_t ea = EaX(c, w); SetScalar(f, d, GuestLoadFloat64(ea)); c->gpr[a] = ea; break; }
         case 662: MemoryInline::FlatWrite32(EaX(c, w), __builtin_bswap32(c->gpr[d])); break;  // stwbrx
         case 663: MemoryInline::FlatWriteFloat32(EaX(c, w), Scalar(f, d)); break;  // stfsx
         case 695: { const uint32_t ea = EaX(c, w); MemoryInline::FlatWriteFloat32(ea, Scalar(f, d)); c->gpr[a] = ea; break; }
@@ -1088,7 +1088,7 @@ Step Exec(Frame& f, uint32_t pc, uint32_t w, uint32_t& next, uint32_t returnAddr
         }
         case 727: MemoryInline::FlatWriteFloat64(EaX(c, w), Scalar(f, d)); break;  // stfdx
         case 759: { const uint32_t ea = EaX(c, w); MemoryInline::FlatWriteFloat64(ea, Scalar(f, d)); c->gpr[a] = ea; break; }
-        case 790: c->gpr[d] = __builtin_bswap16(MemoryInline::FlatRead16(EaX(c, w))); break;  // lhbrx
+        case 790: c->gpr[d] = __builtin_bswap16(GuestLoad16(EaX(c, w))); break;  // lhbrx
         case 792: {  // sraw
             const uint32_t sh = c->gpr[b] & 63u;
             const int32_t s = static_cast<int32_t>(c->gpr[d]);
@@ -1122,23 +1122,23 @@ Step Exec(Frame& f, uint32_t pc, uint32_t w, uint32_t& next, uint32_t returnAddr
         }
         break;
     }
-    case 32: c->gpr[RD(w)] = MemoryInline::FlatRead32(Ea(c, w)); break;
-    case 33: { const uint32_t ea = Ea(c, w); c->gpr[RD(w)] = MemoryInline::FlatRead32(ea); c->gpr[RA(w)] = ea; break; }
-    case 34: c->gpr[RD(w)] = MemoryInline::FlatRead8(Ea(c, w)); break;
-    case 35: { const uint32_t ea = Ea(c, w); c->gpr[RD(w)] = MemoryInline::FlatRead8(ea); c->gpr[RA(w)] = ea; break; }
+    case 32: c->gpr[RD(w)] = GuestLoad32(Ea(c, w)); break;
+    case 33: { const uint32_t ea = Ea(c, w); c->gpr[RD(w)] = GuestLoad32(ea); c->gpr[RA(w)] = ea; break; }
+    case 34: c->gpr[RD(w)] = GuestLoad8(Ea(c, w)); break;
+    case 35: { const uint32_t ea = Ea(c, w); c->gpr[RD(w)] = GuestLoad8(ea); c->gpr[RA(w)] = ea; break; }
     case 36: MemoryInline::FlatWrite32(Ea(c, w), c->gpr[RD(w)]); break;
     case 37: { const uint32_t ea = Ea(c, w); MemoryInline::FlatWrite32(ea, c->gpr[RD(w)]); c->gpr[RA(w)] = ea; break; }
     case 38: MemoryInline::FlatWrite8(Ea(c, w), static_cast<uint8_t>(c->gpr[RD(w)])); break;
     case 39: { const uint32_t ea = Ea(c, w); MemoryInline::FlatWrite8(ea, static_cast<uint8_t>(c->gpr[RD(w)])); c->gpr[RA(w)] = ea; break; }
-    case 40: c->gpr[RD(w)] = MemoryInline::FlatRead16(Ea(c, w)); break;
-    case 41: { const uint32_t ea = Ea(c, w); c->gpr[RD(w)] = MemoryInline::FlatRead16(ea); c->gpr[RA(w)] = ea; break; }
-    case 42: c->gpr[RD(w)] = static_cast<uint32_t>(static_cast<int16_t>(MemoryInline::FlatRead16(Ea(c, w)))); break;
-    case 43: { const uint32_t ea = Ea(c, w); c->gpr[RD(w)] = static_cast<uint32_t>(static_cast<int16_t>(MemoryInline::FlatRead16(ea))); c->gpr[RA(w)] = ea; break; }
+    case 40: c->gpr[RD(w)] = GuestLoad16(Ea(c, w)); break;
+    case 41: { const uint32_t ea = Ea(c, w); c->gpr[RD(w)] = GuestLoad16(ea); c->gpr[RA(w)] = ea; break; }
+    case 42: c->gpr[RD(w)] = static_cast<uint32_t>(static_cast<int16_t>(GuestLoad16(Ea(c, w)))); break;
+    case 43: { const uint32_t ea = Ea(c, w); c->gpr[RD(w)] = static_cast<uint32_t>(static_cast<int16_t>(GuestLoad16(ea))); c->gpr[RA(w)] = ea; break; }
     case 44: MemoryInline::FlatWrite16(Ea(c, w), static_cast<uint16_t>(c->gpr[RD(w)])); break;
     case 45: { const uint32_t ea = Ea(c, w); MemoryInline::FlatWrite16(ea, static_cast<uint16_t>(c->gpr[RD(w)])); c->gpr[RA(w)] = ea; break; }
     case 46: {  // lmw
         uint32_t ea = Ea(c, w);
-        for (uint32_t r = RD(w); r < 32; ++r, ea += 4) c->gpr[r] = MemoryInline::FlatRead32(ea);
+        for (uint32_t r = RD(w); r < 32; ++r, ea += 4) c->gpr[r] = GuestLoad32(ea);
         break;
     }
     case 47: {  // stmw
@@ -1146,10 +1146,10 @@ Step Exec(Frame& f, uint32_t pc, uint32_t w, uint32_t& next, uint32_t returnAddr
         for (uint32_t r = RD(w); r < 32; ++r, ea += 4) MemoryInline::FlatWrite32(ea, c->gpr[r]);
         break;
     }
-    case 48: SetScalar(f, RD(w), MemoryInline::FlatReadFloat32(Ea(c, w))); break;
-    case 49: { const uint32_t ea = Ea(c, w); SetScalar(f, RD(w), MemoryInline::FlatReadFloat32(ea)); c->gpr[RA(w)] = ea; break; }
-    case 50: SetScalar(f, RD(w), MemoryInline::FlatReadFloat64(Ea(c, w))); break;
-    case 51: { const uint32_t ea = Ea(c, w); SetScalar(f, RD(w), MemoryInline::FlatReadFloat64(ea)); c->gpr[RA(w)] = ea; break; }
+    case 48: SetScalar(f, RD(w), GuestLoadFloat32(Ea(c, w))); break;
+    case 49: { const uint32_t ea = Ea(c, w); SetScalar(f, RD(w), GuestLoadFloat32(ea)); c->gpr[RA(w)] = ea; break; }
+    case 50: SetScalar(f, RD(w), GuestLoadFloat64(Ea(c, w))); break;
+    case 51: { const uint32_t ea = Ea(c, w); SetScalar(f, RD(w), GuestLoadFloat64(ea)); c->gpr[RA(w)] = ea; break; }
     case 52: MemoryInline::FlatWriteFloat32(Ea(c, w), Scalar(f, RD(w))); break;
     case 53: { const uint32_t ea = Ea(c, w); MemoryInline::FlatWriteFloat32(ea, Scalar(f, RD(w))); c->gpr[RA(w)] = ea; break; }
     case 54: MemoryInline::FlatWriteFloat64(Ea(c, w), Scalar(f, RD(w))); break;
@@ -1160,7 +1160,7 @@ Step Exec(Frame& f, uint32_t pc, uint32_t w, uint32_t& next, uint32_t returnAddr
         const uint32_t op = w >> 26, a = RA(w);
         const uint32_t ea = ((op == 57 || op == 61) || a ? c->gpr[a] : 0) + static_cast<uint32_t>(disp);
         const uint32_t wBit = Bits(w, 15, 1), i = Bits(w, 12, 3);
-        if (op <= 57) SetPaired(f, RD(w), PPC_PsqL(ea, wBit, i));
+        if (op <= 57) SetPaired(f, RD(w), GuestPsqL(ea, wBit, i));
         else PPC_PsqSt(ea, Paired(f, RD(w)), wBit, i);
         if (op == 57 || op == 61) c->gpr[a] = ea;
         break;
@@ -2653,39 +2653,39 @@ MKW_PPC_FORCE_INLINE Act RunOp(Frame& f, CpuContext* const c, Cursor& at) {
     case K::RlwnmRc: r[o.a] = PpcRotl32Inline(r[o.d], r[o.b] & 31u) & o.imm; SetCr0(c, r[o.a]); break;
     case K::Mfspr: r[o.d] = ReadSpr(c, o.imm, PcOf(at), 0); break;
     case K::Mtspr: WriteSpr(c, o.imm, r[o.d]); break;
-    case K::Lwz: r[o.d] = MemoryInline::FlatRead32(BaseD(c, o)); break;
-    case K::Lwzu: { const uint32_t ea = BaseD(c, o); r[o.d] = MemoryInline::FlatRead32(ea); r[o.a] = ea; break; }
-    case K::Lbz: r[o.d] = MemoryInline::FlatRead8(BaseD(c, o)); break;
-    case K::Lbzu: { const uint32_t ea = BaseD(c, o); r[o.d] = MemoryInline::FlatRead8(ea); r[o.a] = ea; break; }
-    case K::Lhz: r[o.d] = MemoryInline::FlatRead16(BaseD(c, o)); break;
-    case K::Lhzu: { const uint32_t ea = BaseD(c, o); r[o.d] = MemoryInline::FlatRead16(ea); r[o.a] = ea; break; }
-    case K::Lha: r[o.d] = static_cast<uint32_t>(static_cast<int16_t>(MemoryInline::FlatRead16(BaseD(c, o)))); break;
+    case K::Lwz: r[o.d] = GuestLoad32(BaseD(c, o)); break;
+    case K::Lwzu: { const uint32_t ea = BaseD(c, o); r[o.d] = GuestLoad32(ea); r[o.a] = ea; break; }
+    case K::Lbz: r[o.d] = GuestLoad8(BaseD(c, o)); break;
+    case K::Lbzu: { const uint32_t ea = BaseD(c, o); r[o.d] = GuestLoad8(ea); r[o.a] = ea; break; }
+    case K::Lhz: r[o.d] = GuestLoad16(BaseD(c, o)); break;
+    case K::Lhzu: { const uint32_t ea = BaseD(c, o); r[o.d] = GuestLoad16(ea); r[o.a] = ea; break; }
+    case K::Lha: r[o.d] = static_cast<uint32_t>(static_cast<int16_t>(GuestLoad16(BaseD(c, o)))); break;
     case K::Stw: MemoryInline::FlatWrite32(BaseD(c, o), r[o.d]); break;
     case K::Stwu: { const uint32_t ea = BaseD(c, o); MemoryInline::FlatWrite32(ea, r[o.d]); r[o.a] = ea; break; }
     case K::Stb: MemoryInline::FlatWrite8(BaseD(c, o), static_cast<uint8_t>(r[o.d])); break;
     case K::Stbu: { const uint32_t ea = BaseD(c, o); MemoryInline::FlatWrite8(ea, static_cast<uint8_t>(r[o.d])); r[o.a] = ea; break; }
     case K::Sth: MemoryInline::FlatWrite16(BaseD(c, o), static_cast<uint16_t>(r[o.d])); break;
     case K::Sthu: { const uint32_t ea = BaseD(c, o); MemoryInline::FlatWrite16(ea, static_cast<uint16_t>(r[o.d])); r[o.a] = ea; break; }
-    case K::Lmw: { uint32_t ea = BaseD(c, o); for (uint32_t k = o.d; k < 32; ++k, ea += 4) r[k] = MemoryInline::FlatRead32(ea); break; }
+    case K::Lmw: { uint32_t ea = BaseD(c, o); for (uint32_t k = o.d; k < 32; ++k, ea += 4) r[k] = GuestLoad32(ea); break; }
     case K::Stmw: { uint32_t ea = BaseD(c, o); for (uint32_t k = o.d; k < 32; ++k, ea += 4) MemoryInline::FlatWrite32(ea, r[k]); break; }
-    case K::Lwzx: r[o.d] = MemoryInline::FlatRead32(BaseX(c, o)); break;
-    case K::Lbzx: r[o.d] = MemoryInline::FlatRead8(BaseX(c, o)); break;
-    case K::Lhzx: r[o.d] = MemoryInline::FlatRead16(BaseX(c, o)); break;
+    case K::Lwzx: r[o.d] = GuestLoad32(BaseX(c, o)); break;
+    case K::Lbzx: r[o.d] = GuestLoad8(BaseX(c, o)); break;
+    case K::Lhzx: r[o.d] = GuestLoad16(BaseX(c, o)); break;
     case K::Stwx: MemoryInline::FlatWrite32(BaseX(c, o), r[o.d]); break;
     case K::Stbx: MemoryInline::FlatWrite8(BaseX(c, o), static_cast<uint8_t>(r[o.d])); break;
     case K::Sthx: MemoryInline::FlatWrite16(BaseX(c, o), static_cast<uint16_t>(r[o.d])); break;
-    case K::Lfs: SetScalar(f, o.d, MemoryInline::FlatReadFloat32(BaseD(c, o))); break;
-    case K::Lfsu: { const uint32_t ea = BaseD(c, o); SetScalar(f, o.d, MemoryInline::FlatReadFloat32(ea)); r[o.a] = ea; break; }
-    case K::Lfd: SetScalar(f, o.d, MemoryInline::FlatReadFloat64(BaseD(c, o))); break;
-    case K::Lfdu: { const uint32_t ea = BaseD(c, o); SetScalar(f, o.d, MemoryInline::FlatReadFloat64(ea)); r[o.a] = ea; break; }
+    case K::Lfs: SetScalar(f, o.d, GuestLoadFloat32(BaseD(c, o))); break;
+    case K::Lfsu: { const uint32_t ea = BaseD(c, o); SetScalar(f, o.d, GuestLoadFloat32(ea)); r[o.a] = ea; break; }
+    case K::Lfd: SetScalar(f, o.d, GuestLoadFloat64(BaseD(c, o))); break;
+    case K::Lfdu: { const uint32_t ea = BaseD(c, o); SetScalar(f, o.d, GuestLoadFloat64(ea)); r[o.a] = ea; break; }
     case K::Stfs: MemoryInline::FlatWriteFloat32(BaseD(c, o), Scalar(f, o.d)); break;
     case K::Stfsu: { const uint32_t ea = BaseD(c, o); MemoryInline::FlatWriteFloat32(ea, Scalar(f, o.d)); r[o.a] = ea; break; }
     case K::Stfd: MemoryInline::FlatWriteFloat64(BaseD(c, o), Scalar(f, o.d)); break;
     case K::Stfdu: { const uint32_t ea = BaseD(c, o); MemoryInline::FlatWriteFloat64(ea, Scalar(f, o.d)); r[o.a] = ea; break; }
-    case K::Lfsx: SetScalar(f, o.d, MemoryInline::FlatReadFloat32(BaseX(c, o))); break;
+    case K::Lfsx: SetScalar(f, o.d, GuestLoadFloat32(BaseX(c, o))); break;
     case K::Stfsx: MemoryInline::FlatWriteFloat32(BaseX(c, o), Scalar(f, o.d)); break;
-    case K::PsqL: SetPaired(f, o.d, PPC_PsqL(BaseD(c, o), o.b >> 3, o.b & 7u)); break;
-    case K::PsqLu: { const uint32_t ea = BaseD(c, o); SetPaired(f, o.d, PPC_PsqL(ea, o.b >> 3, o.b & 7u)); r[o.a] = ea; break; }
+    case K::PsqL: SetPaired(f, o.d, GuestPsqL(BaseD(c, o), o.b >> 3, o.b & 7u)); break;
+    case K::PsqLu: { const uint32_t ea = BaseD(c, o); SetPaired(f, o.d, GuestPsqL(ea, o.b >> 3, o.b & 7u)); r[o.a] = ea; break; }
     case K::PsqSt: PPC_PsqSt(BaseD(c, o), Paired(f, o.d), o.b >> 3, o.b & 7u); break;
     case K::PsqStu: { const uint32_t ea = BaseD(c, o); PPC_PsqSt(ea, Paired(f, o.d), o.b >> 3, o.b & 7u); r[o.a] = ea; break; }
     case K::Fadds: SetScalar(f, o.d, PpcForceSingleValueInline(PpcFaddInline(Scalar(f, o.a), Scalar(f, o.b)))); break;

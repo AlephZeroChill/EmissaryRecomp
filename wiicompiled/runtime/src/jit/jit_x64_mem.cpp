@@ -5,8 +5,9 @@
 // writes its register, then an update form writes rA; a store that leaves the lean window's fast path (the policy byte of
 // its first byte's 4 KiB page is set: MMIO, guarded code in the page or the next (unless head-open), anything outside the guest regions) calls the same routine the
 // interpreter's FlatWriteN ends in for such a chunk, before rA is written, so an access violation it throws leaves rA as
-// it was. A guest access is [r12 + (ea & kLeanMask)] (memory_access.h): loads are and, load, byte swap; stores are the
-// policy test, the swapped bytes, then the dirty marks (LeanTryStore's 16-bit pair).
+// it was. A guest access is [r12 + (ea & kLeanMask)] (memory_access.h): loads are the test of the address's top bit (one
+// below 0x80000000 reads 0 in cold code, GuestLoadUnmapped), and, load, byte swap; stores are the policy test, the
+// swapped bytes, then the dirty marks (LeanTryStore's 16-bit pair).
 //
 // Registers inside an op: eax holds the effective address, ecx its canonical form (ea & kLeanMask), edx the value (host
 // order); esi and edi are temporaries. Slow paths are Cold code that calls a noexcept shim of this file (an exception
@@ -360,7 +361,7 @@ uint32_t SubnormalSingle(uint64_t bits) noexcept {
 uint32_t PsqLoad(Frame* f, uint32_t ea, uint32_t packed) noexcept {
     try {
         const uint32_t wi = packed >> 8;
-        SetPaired(*f, packed & 0xFFu, PPC_PsqL(ea, wi >> 3, wi & 7u));
+        SetPaired(*f, packed & 0xFFu, GuestPsqL(ea, wi >> 3, wi & 7u));  // 0 below 0x80000000 (GuestLoadUnmapped)
         JitNoteEpoch();
         return 0;
     } catch (...) {
@@ -469,47 +470,6 @@ void EmitCanonical(BlockEmitter& e) {
     e.a.and_(ecx, kMask);
 }
 
-// ecx = the canonical offset of the effective address, for an op that does not need the address itself afterwards (not an
-// update form, and no slow path that passes it on): one register less to copy.
-void EmitCanonicalEa(BlockEmitter& e, const Op& o, bool indexed, bool zeroBase = false) {
-    Xbyak::CodeGenerator& a = e.a;
-    if (zeroBase) {
-        if (indexed) {
-            if (e.WantCacheGpr(o.b)) a.mov(ecx, e.ReadGpr(o.b));
-            else a.mov(ecx, e.Gpr(o.b));
-        } else {
-            a.mov(ecx, o.imm);
-        }
-        a.and_(ecx, kMask);
-        return;
-    }
-    if (e.WantCacheGpr(o.a)) {
-        const Xbyak::Reg32& ra = e.ReadGpr(o.a);
-        if (indexed) {
-            if (e.WantCacheGpr(o.b)) {
-                const Xbyak::Reg32& rb = e.ReadGpr(o.b, 1u << o.a);
-                a.lea(ecx, a.ptr[ra.cvt64() + rb.cvt64()]);
-            } else {
-                a.mov(ecx, ra);
-                a.add(ecx, e.Gpr(o.b));
-            }
-        } else if (o.imm != 0) {
-            a.lea(ecx, a.ptr[ra.cvt64() + static_cast<int32_t>(o.imm)]);
-        } else {
-            a.mov(ecx, ra);
-        }
-    } else {
-        a.mov(ecx, e.Gpr(o.a));
-        if (indexed) {
-            if (e.WantCacheGpr(o.b)) a.add(ecx, e.ReadGpr(o.b));
-            else a.add(ecx, e.Gpr(o.b));
-        } else if (o.imm != 0) {
-            a.add(ecx, o.imm);
-        }
-    }
-    a.and_(ecx, kMask);
-}
-
 // An update form's write of rA (the address is in eax; a slow path that clobbered it rebuilds it first from memory).
 void EmitRebuildEa(Xbyak::CodeGenerator& a, BlockEmitter& e, uint32_t ra, uint32_t imm, bool indexed = false, uint32_t rb = 0) {
     a.mov(eax, e.Gpr(ra));
@@ -611,7 +571,7 @@ struct Patch {
     uint32_t at;  // offset of the 32-bit displacement
 };
 
-enum Cc : uint8_t { kB = 0x2, kE = 0x4, kNe = 0x5, kBe = 0x6, kA = 0x7 };
+enum Cc : uint8_t { kB = 0x2, kE = 0x4, kNe = 0x5, kBe = 0x6, kA = 0x7, kNs = 0x9 };
 
 Patch EmitJcc(Xbyak::CodeGenerator& a, Cc cc) {
     a.db(0x0F);
@@ -630,6 +590,28 @@ void Resolve(Xbyak::CodeGenerator& a, Patch p) {
 
 uint32_t Here(Xbyak::CodeGenerator& a) { return static_cast<uint32_t>(a.getSize()); }
 void JmpTo(Xbyak::CodeGenerator& a, uint32_t offset) { a.jmp(static_cast<const void*>(a.getCode() + offset), CG::T_NEAR); }
+
+// A load below 0x80000000 reads 0, as the interpreter's (GuestLoadUnmapped, ppc_interpreter_internal.h): with the effective
+// address in eax, the jump to cold code that writes 0 where the load's value goes and comes back after the load.
+Patch EmitUnmappedLoadTest(Xbyak::CodeGenerator& a) {
+    a.test(eax, eax);
+    return EmitJcc(a, kNs);
+}
+struct UnmappedLoadCold {
+    Patch low;
+    uint32_t join;
+    int reg;  // the 32-bit register the load writes (zeroing it clears its upper half too)
+    void operator()(BlockEmitter& e) const {
+        Resolve(e.a, low);
+        const Xbyak::Reg32 r(reg);
+        e.a.xor_(r, r);
+        JmpTo(e.a, join);
+    }
+};
+// The unmasked address of a load whose effective address is in eax (the aliased view, EmitAliasedAddress's view).
+Xbyak::RegExp AliasedAtEax() {
+    return kLean + rax + (LeanWindow::g_storeView ? static_cast<int>(LeanWindow::kStoreViewOffset) : 0);
+}
 
 // Up to a few jumps to one cold entry.
 struct Patches {
@@ -1321,45 +1303,31 @@ uint32_t EmitIntStoreD(BlockEmitter& e, const Op& o, const Shape& s) {
 
 uint32_t EmitIntLoad(BlockEmitter& e, const Op& o, const Shape& s) {
     Xbyak::CodeGenerator& a = e.a;
-    if (LeanWindow::g_aliased) {  // no mask: the byte the masked address names (EmitAliasedAddress)
-        const Xbyak::RegExp at = EmitAliasedAddress(e, o, s);
-        const uint32_t keep = s.zeroBase ? 0u : 1u << o.a;  // the base stays cached for the ops after
-        if (e.GprReadLater(o.d)) {
-            const Xbyak::Reg32& dst = e.WriteGpr(o.d, keep);
-            EmitLoadSwappedAt(a, s.width, dst, at, s.reverse);
-            if (s.sign) a.movsx(dst, dst.cvt16());
-        } else {
-            e.DropGpr(o.d);
-            EmitLoadSwappedAt(a, s.width, edx, at, s.reverse);
-            if (s.sign) a.movsx(edx, dx);
-            a.mov(e.Gpr(o.d), edx);
-        }
-        if (s.update) {
-            if (e.GprReadLater(o.a)) a.mov(e.WriteGpr(o.a, 1u << o.d), eax);
-            else { e.DropGpr(o.a); a.mov(e.Gpr(o.a), eax); }
-        }
-        return 1;
-    }
-    if (s.update) {
-        EmitEa(e, o, s.indexed);
+    // eax = the effective address (the unmapped-load test reads it; update forms write it to rA), then the bytes: unmasked
+    // in the aliased view (the byte the masked address names, EmitAliasedAddress), else at the canonical address
+    EmitEa(e, o, s.indexed, s.zeroBase);
+    Xbyak::RegExp at = kLean + rcx;
+    uint32_t keep = 0;
+    if (LeanWindow::g_aliased) {
+        at = AliasedAtEax();
+        keep = s.zeroBase ? 0u : 1u << o.a;  // the base stays cached for the ops after
+    } else {
         EmitCanonical(e);
-    } else {
-        EmitCanonicalEa(e, o, s.indexed, s.zeroBase);
     }
-    if (e.GprReadLater(o.d)) {
-        const Xbyak::Reg32& dst = e.WriteGpr(o.d);
-        EmitLoadSwappedTo(a, s.width, dst, s.reverse);
-        if (s.sign) a.movsx(dst, dst.cvt16());
-    } else {
-        e.DropGpr(o.d);
-        EmitLoadSwappedTo(a, s.width, edx, s.reverse);
-        if (s.sign) a.movsx(edx, dx);
-        a.mov(e.Gpr(o.d), edx);
-    }
+    const bool cached = e.GprReadLater(o.d);
+    Xbyak::Reg32 dst = edx;
+    if (cached) dst = e.WriteGpr(o.d, keep);
+    else e.DropGpr(o.d);
+    const Patch low = EmitUnmappedLoadTest(a);
+    EmitLoadSwappedAt(a, s.width, dst, at, s.reverse);
+    const uint32_t join = Here(a);
+    if (s.sign) a.movsx(dst, dst.cvt16());
+    if (!cached) a.mov(e.Gpr(o.d), edx);
     if (s.update) {
         if (e.GprReadLater(o.a)) a.mov(e.WriteGpr(o.a, 1u << o.d), eax);
         else { e.DropGpr(o.a); a.mov(e.Gpr(o.a), eax); }
     }
+    e.Cold(UnmappedLoadCold{low, join, dst.getIdx()});
     return 1;
 }
 
@@ -1400,16 +1368,28 @@ uint32_t EmitIntStore(BlockEmitter& e, const Op& o, const Shape& s, bool fromFpr
 
 // lmw: one load per register (unrolled), each as FlatRead32 at ea + 4 * k. The words lie in the lean window one after
 // the other (the last 128 bytes below the window's top are unbacked, the first word faults there as in the interpreter).
+// lmw below 0x80000000: every register it loads reads 0 (GuestLoadUnmapped); the cache is flushed, so in memory.
+struct LmwUnmappedCold {
+    Patch low;
+    uint32_t join;
+    uint8_t d;
+    void operator()(BlockEmitter& e) const {
+        Resolve(e.a, low);
+        for (uint32_t k = d; k < 32; ++k) e.a.mov(e.Gpr(k), 0);
+        JmpTo(e.a, join);
+    }
+};
+
 uint32_t EmitLmw(BlockEmitter& e, const Op& o) {
     Xbyak::CodeGenerator& a = e.a;
+    // eax = the address (each word at its own unmasked address in the aliased view, else at the canonical one); the flush
+    // below keeps eax and ecx
+    EmitEa(e, o, false);
     Xbyak::RegExp first = kLean + rcx;
-    if (LeanWindow::g_aliased) {  // each word at its own unmasked address (the flush below keeps the base register)
-        first = EmitAliasedAddress(e, o, Shape{4, false, false, false});
-    } else {
-        EmitEa(e, o, false);
-        EmitCanonical(e);
-    }
+    if (LeanWindow::g_aliased) first = AliasedAtEax();
+    else EmitCanonical(e);
     e.FlushAllGprs();
+    const Patch low = EmitUnmappedLoadTest(a);
     for (uint32_t k = o.d; k < 32; ++k) {
         const Xbyak::RegExp at = first + static_cast<int>(4 * (k - o.d));
 #if defined(__MOVBE__)
@@ -1420,6 +1400,7 @@ uint32_t EmitLmw(BlockEmitter& e, const Op& o) {
 #endif
         a.mov(e.Gpr(k), edx);
     }
+    e.Cold(LmwUnmappedCold{low, Here(a), o.d});
     return 1;
 }
 
@@ -1552,22 +1533,25 @@ struct LfsCold {
     }
 };
 
-// The address of a float load's bytes: unmasked in the aliased view (EmitAliasedAddress, which sets eax for an update form), else
-// [r12 + rcx] with ecx the canonical address (and eax the address for an update form).
-Xbyak::RegExp EmitFloatLoadAddress(BlockEmitter& e, const Op& o, unsigned width, bool update, bool indexed, bool zeroBase) {
-    if (LeanWindow::g_aliased) return EmitAliasedAddress(e, o, Shape{static_cast<uint8_t>(width), update, indexed, false, zeroBase});
-    if (update) {
-        EmitEa(e, o, indexed, zeroBase);
-        EmitCanonical(e);
-    } else {
-        EmitCanonicalEa(e, o, indexed, zeroBase);
-    }
+// The address of a float load's bytes, with eax the effective address (the unmapped-load test reads it, update forms write
+// it to rA): unmasked in the aliased view, else [r12 + rcx] with ecx the canonical address.
+Xbyak::RegExp EmitFloatLoadAddress(BlockEmitter& e, const Op& o, bool indexed, bool zeroBase) {
+    EmitEa(e, o, indexed, zeroBase);
+    if (LeanWindow::g_aliased) return AliasedAtEax();
+    EmitCanonical(e);
     return kLean + rcx;
+}
+
+// A float load's bytes into edx (rdx for 8), or 0 for an address below 0x80000000 (GuestLoadUnmapped).
+void EmitFloatLoad(BlockEmitter& e, unsigned width, const Xbyak::RegExp& at) {
+    const Patch low = EmitUnmappedLoadTest(e.a);
+    EmitLoadSwappedAt(e.a, width, edx, at);
+    e.Cold(UnmappedLoadCold{low, Here(e.a), edx.getIdx()});
 }
 
 uint32_t EmitLfs(BlockEmitter& e, const Op& o, bool update, bool indexed, bool zeroBase = false) {
     Xbyak::CodeGenerator& a = e.a;
-    EmitLoadSwappedAt(a, 4, edx, EmitFloatLoadAddress(e, o, 4, update, indexed, zeroBase));
+    EmitFloatLoad(e, 4, EmitFloatLoadAddress(e, o, indexed, zeroBase));
     const BlockEmitter::GprSnapshot snap = e.SnapshotGprs();
     Patch other{};
 #if !MKW_FAST_FLOAT
@@ -1603,7 +1587,7 @@ uint32_t EmitLfs(BlockEmitter& e, const Op& o, bool update, bool indexed, bool z
 uint32_t EmitLfd(BlockEmitter& e, const Op& o, bool update, bool indexed = false, bool zeroBase = false) {
     Xbyak::CodeGenerator& a = e.a;
     // FlatReadFloat64 under lean memory is FlatLoad<uint64_t>
-    EmitLoadSwappedAt(a, 8, edx, EmitFloatLoadAddress(e, o, 8, update, indexed, zeroBase));
+    EmitFloatLoad(e, 8, EmitFloatLoadAddress(e, o, indexed, zeroBase));
     if (e.FprReadLater(o.d) && (e.FindCachedFpr(o.d) >= 0 || e.FprSlotFree(0))) {
         FpMovqTo(a, e.ReserveFpr(o.d), rdx);
         e.MarkFprDirty(o.d);
@@ -1758,7 +1742,7 @@ uint32_t EmitStf(BlockEmitter& e, const Op& o, bool single, bool update, bool in
 // psq_l: the float GQR (the test PPC_PsqLInline makes) is native; any other state calls PPC_PsqL in a shim. Both shims write
 // the destination in memory.
 struct PsqLCold {
-    Patch generic, quiet;
+    Patch generic, quiet, low;
     uint32_t join, pcIndex, imm;
     uint8_t d, b, ra;
     bool update, hasQuiet;
@@ -1776,6 +1760,7 @@ struct PsqLCold {
             JmpTo(a, join);
         }
         Resolve(a, generic);
+        Resolve(a, low);
         e.EmitFlushSnapshot(snap);
         e.StorePc(pcIndex);
         e.CallHelper(&PsqLoad, kFrame, eax, static_cast<uint32_t>(d) | (static_cast<uint32_t>(b) << 8));
@@ -1796,6 +1781,7 @@ uint32_t EmitPsqL(BlockEmitter& e, const Op& o, bool update) {
     if (w == 0) a.test(e.Gqr(i), 0xFFFF0000u);  // type 0 and load scale 0
     else a.test(e.Gqr(i), 0x00070000u);         // type 0
     cold.generic = EmitJcc(a, kNe);
+    cold.low = EmitUnmappedLoadTest(a);  // below 0x80000000: the shim's GuestPsqL (the lanes of zero bytes)
     // the bytes at eax unmasked in the aliased view (EmitAliasedAddress), else at the canonical address
     Xbyak::RegExp at = kLean + rcx;
     if (LeanWindow::g_aliased) at = kLean + rax + (LeanWindow::g_storeView ? static_cast<int>(LeanWindow::kStoreViewOffset) : 0);
