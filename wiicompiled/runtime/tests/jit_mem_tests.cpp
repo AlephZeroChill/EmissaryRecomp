@@ -593,6 +593,70 @@ void IntegerLoads() {
     }
 }
 
+// Loads below 0x80000000 read 0, as on Dolphin, where no BAT maps them (GuestLoadUnmapped, ppc_interpreter_internal.h). The
+// bytes the lean window folds them onto (MEM1's low memory, MEM1 and MEM2 through their physical views) hold others, and
+// 0x7FFFFFF0 has no backing at all. Both engines agree, and the loaded register is what the same load of zero bytes at a
+// mapped address gives (Brawl Online bug report #571: a mod's hook loaded an object through a null handle at 0x18, the disc
+// magic 0x5D1C9EA3 in MEM1's low memory, and called through it).
+void UnmappedLoads() {
+    constexpr uint32_t kZeroAt = 0x80300400u;
+    std::vector<uint8_t> lowMemory(MemoryInline::LeanHost(0x80000000u), MemoryInline::LeanHost(0x80000000u) + 0x1000u);
+    const auto plant = [] {
+        for (uint32_t at : {0x80000000u, 0x80330000u - 0x40u, 0x90100000u - 0x40u}) {
+            uint8_t* p = MemoryInline::LeanHost(at);
+            for (uint32_t i = 0; i < 0x1000u; ++i) p[i] = static_cast<uint8_t>(0xA5u ^ (i * 7u));
+        }
+        std::memset(MemoryInline::LeanHost(kZeroAt - 0x40u), 0, 0x80u);
+    };
+    const auto compare = [](const Case& c, const Snap& got, const Snap& want, uint32_t reg) {
+        if (got.threw || want.threw || got.ctx.gpr[reg] != want.ctx.gpr[reg] || got.ctx.fpr[reg].raw != want.ctx.fpr[reg].raw) {
+            if (++g_failures <= 12)
+                std::printf("FAIL %s: r%u %08X f%u %016llX (threw %d), the load of zero bytes: %08X %016llX (threw %d)\n",
+                            c.name.c_str(), reg, got.ctx.gpr[reg], reg, static_cast<unsigned long long>(got.ctx.fpr[reg].raw),
+                            got.threw, want.ctx.gpr[reg], static_cast<unsigned long long>(want.ctx.fpr[reg].raw), want.threw);
+        }
+    };
+    const auto run = [&](const Case& c, uint32_t zeroBase, uint32_t reg) {
+        Run(c);  // classic against the JIT
+        const uint32_t entry = g_codeNext;
+        g_codeNext = (g_codeNext + 4u * static_cast<uint32_t>(c.words.size()) + 0x20u + 31u) & ~31u;
+        for (size_t i = 0; i < c.words.size(); ++i) Memory::Write32(entry + 4u * static_cast<uint32_t>(i), c.words[i]);
+        Case zero = c;
+        zero.init.gpr[3] = zeroBase;
+        const Snap want = RunOne(Engine::Classic, zero, entry);
+        compare(c, RunOne(Engine::Classic, c, entry), want, reg);
+        compare(c, RunOne(Engine::Jit, c, entry), want, reg);
+    };
+    for (const LoadKind& k : kLoads) {
+        for (uint32_t ea : {0x00000008u, 0x00000018u, 0x00000FFCu, 0x00330000u, 0x10100000u, 0x7FFFFFF0u}) {
+            const uint32_t w = k.encode(5, 3);
+            const bool raZero = (w >> 26) == 31 && ((w >> 16) & 31) == 0;  // the address is r3 alone
+            const uint32_t back = raZero ? 0u : static_cast<uint32_t>(kDisp);
+            char name[96];
+            std::snprintf(name, sizeof name, "%s unmapped load %08X", k.name, ea);
+            Case c;
+            c.name = name;
+            c.init = BaseContext(7100 + ea);
+            c.init.gpr[3] = ea - back;
+            c.words = {w, kBlr};
+            c.compareBytes = false;
+            c.prepare = plant;
+            run(c, kZeroAt - back, 5);
+        }
+    }
+    for (uint32_t ea : {0x00000010u, 0x00330000u}) {  // lmw r29, kDisp(r3)
+        Case c;
+        c.name = "lmw unmapped load " + std::to_string(ea);
+        c.init = BaseContext(7200 + ea);
+        c.init.gpr[3] = ea - kDisp;
+        c.words = {D(46, 29, 3, kDisp), kBlr};
+        c.compareBytes = false;
+        c.prepare = plant;
+        for (uint32_t reg : {29u, 30u, 31u}) run(c, kZeroAt - kDisp, reg);
+    }
+    std::memcpy(MemoryInline::LeanHost(0x80000000u), lowMemory.data(), lowMemory.size());
+}
+
 // Words and doubles of every class, planted at the address; the register is then stored as a scalar and as a pair.
 void FloatLoads() {
     std::vector<uint32_t> singles;
@@ -644,6 +708,7 @@ void FloatLoads() {
 void Frames() {
     for (uint32_t first : {31u, 27u, 14u}) {
         for (const Place& p : kPlaces) {
+            if (p.base < 0x80000000u) continue;  // a stack there reads back 0, as on Dolphin (UnmappedLoads)
             Case c;
             c.name = std::string("frame ") + p.name;
             const uint32_t sp = p.base + 0x200;
@@ -1089,6 +1154,7 @@ int main() {
     stage("unmapped stores", UnmappedStores);
     stage("integer loads", IntegerLoads);
     stage("float and quantized loads", FloatLoads);
+    stage("loads below 0x80000000", UnmappedLoads);
     stage("frames", Frames);
     stage("store groups", StoreGroups);
     stage("wrapping addresses", WrappingAddresses);
@@ -1110,13 +1176,14 @@ int main() {
                 static_cast<unsigned long long>(groups.leaders), static_cast<unsigned long long>(groups.members),
                 static_cast<unsigned long long>(groups.rangeBack), static_cast<unsigned long long>(groups.slowGoOn),
                 static_cast<unsigned long long>(groups.slowLeave), static_cast<unsigned long long>(g_groupedMarks));
-    // With the store view a leader tests no range (its members fault for themselves): no range test comes back. Nor does a
-    // slow path go on: the view is read-only only in pages that need the checked path themselves (code, MMIO, outside the
-    // regions), so a leader that faults wrote a byte of such a page and its range is never plain RAM.
+    // With the store view a leader tests no range (its members fault for themselves): no range test comes back. A slow path
+    // goes on only in MEM1's first page (0x80000000-0x80000FFF, plain RAM the policy flags so that stores through a null
+    // pointer reach the checked path and are dropped, memory.cpp): elsewhere the view is read-only only in pages that need
+    // the checked path themselves (code, MMIO, outside the regions), so a leader that faults wrote a byte of such a page and
+    // its range is never plain RAM. The edge groups at 0x80000000 reach it.
     const bool storeView = LeanWindow::g_storeView;
     if (std::getenv("BRAWL_JIT_FALLBACK") == nullptr &&
-        (groups.leaders == 0 || groups.members == 0 || (groups.rangeBack == 0) != storeView ||
-         (groups.slowGoOn == 0) != storeView ||
+        (groups.leaders == 0 || groups.members == 0 || (groups.rangeBack == 0) != storeView || groups.slowGoOn == 0 ||
          groups.slowLeave == 0 || g_groupedMarks == 0)) {
         std::printf("jit mem tests: a store group path was never reached\n");
         ++g_failures;

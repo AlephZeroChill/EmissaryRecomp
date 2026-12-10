@@ -12,6 +12,8 @@
 #include "guest_float_abi.h"
 #include "ppc_interpreter.h"
 #include "ppc_runtime.h"
+#include "isa/ppc_isa_quantized.h"
+#include "memory_access.h"
 
 #ifndef MKW_JIT
 #define MKW_JIT 0
@@ -479,5 +481,24 @@ bool IsHookPc(uint32_t pc);
 bool RunCompiledEntry(CpuContext* ctx, uint32_t entry);
 // Run without its RunCompiledEntry attempt: for a caller that has just made it.
 void RunGeneral(CpuContext* ctx, uint32_t entry);
+
+// The guest loads of the interpreter and the JIT (the code a mod brings, and every function a mod patches): an address
+// below 0x80000000 reads 0, as on Dolphin. Dolphin's BATs map none of them for a Wii title with translation on, so its
+// read takes the invalid-access path (PowerPC/MMU.cpp without MMU emulation: "Invalid read from ...") and answers 0, and
+// the game goes on; a Wii would take a DSI. The lean window's mask folds them onto MEM1 (0x00000018 is 0x80000018's
+// word, the disc magic 0x5D1C9EA3), so a load through a null pointer read the OS globals here and 0 there: REX's effect
+// hook at 0x8005FB44 reads three objects off a null handle at 0x8, 0x10 and 0x18, finds 0x5D1C9EA3 at the last and calls
+// through it (Brawl Online bug report #571). Stores there are dropped on the checked path (GuestStoreUnmapped,
+// memory.cpp). Translated code keeps its masked loads: the game's own code, where Dolphin logs no such read.
+inline bool GuestLoadUnmapped(uint32_t ea) { return static_cast<int32_t>(ea) >= 0; }
+inline uint32_t GuestLoad32(uint32_t ea) { return GuestLoadUnmapped(ea) ? 0u : MemoryInline::FlatRead32(ea); }
+inline uint16_t GuestLoad16(uint32_t ea) { return GuestLoadUnmapped(ea) ? uint16_t{0} : MemoryInline::FlatRead16(ea); }
+inline uint8_t GuestLoad8(uint32_t ea) { return GuestLoadUnmapped(ea) ? uint8_t{0} : MemoryInline::FlatRead8(ea); }
+inline double GuestLoadFloat32(uint32_t ea) { return GuestLoadUnmapped(ea) ? 0.0 : MemoryInline::FlatReadFloat32(ea); }
+inline double GuestLoadFloat64(uint32_t ea) { return GuestLoadUnmapped(ea) ? 0.0 : MemoryInline::FlatReadFloat64(ea); }
+// psq_l of zero bytes: every quantized type dequantizes 0 to 0.0f whatever the scale; W = 1 sets ps1 to 1.0f.
+inline double GuestPsqL(uint32_t ea, uint32_t w, uint32_t i) {
+    return GuestLoadUnmapped(ea) ? PpcMakePairedResultInline(0.0f, w != 0 ? 1.0f : 0.0f).d : PPC_PsqL(ea, w, i);
+}
 
 }  // namespace PpcInterpreter::detail
