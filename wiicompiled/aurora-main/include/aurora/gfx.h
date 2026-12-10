@@ -74,6 +74,7 @@ typedef struct {
   float glideLargest;
   uint64_t discontinuousFrames;
   uint64_t joltFrames;  // frames shown as drawn because the camera jolted (screen shake)
+  uint64_t jumpHeld;    // Interpolate: draws that jumped across the screen, shown as drawn in the inserted frames
   // Cost and latency, since start: CPU time of the seal's interpolation work and of encoding every slot, the
   // frames encoded, presentation jobs dropped for a newer frame, and from a frame being ready to its own image's
   // present call (sum, count, largest).
