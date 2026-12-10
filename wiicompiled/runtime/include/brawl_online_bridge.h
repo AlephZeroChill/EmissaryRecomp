@@ -108,6 +108,8 @@ void SetFrameEndPresent(bool on);
 // next loop top (or at once while held there); false with `error` set when it could not be done (a load that fails
 // leaves the game as it was). `wait_passes` (0: ~3 s of them): how many loop-top passes a load waits for the game's
 // threads to be where the snapshot's are (the core's switch asks for more: the game is leaving its training room).
+// Whether this build can make and load game-switch snapshots (ProgramIdentity is available on this platform).
+bool SwitchSupported();
 bool SwitchSave(const char* path, char* error, size_t size);
 bool SwitchPrepare(const char* path, char* error, size_t size);
 // Drops what SwitchPrepare read of `path`.

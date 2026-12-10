@@ -84,6 +84,7 @@ std::string SaveDir() {
 // The build `key` has sat at its menus for 2 s: a snapshot of it unless the one kept is current. The game's thread, at
 // the frame's end; the save is made at the next loop top, which this thread must reach first, so another waits for it.
 void AtMenus(const std::string& key) {
+    if (!B::SwitchSupported()) return;
     if (!Online::GameSwitchKept::LongAtMenus(key)) return;
     const std::string fingerprint =
         Online::GameSwitchKept::Fingerprint(key, File::GetUserPath(F_WIISDCARDIMAGE_IDX), SaveDir());
@@ -105,6 +106,7 @@ void AtMenus(const std::string& key) {
 // mm paired the player in build `key`: that build from its kept snapshot, under the card naming it. False
 // (nothing changed): none that is current, or it did not load. mm's thread.
 bool SwitchTo(const std::string& key, const std::string& name, const std::string& card, const std::string& boot) {
+    if (!B::SwitchSupported()) return false;
     if (!Online::GameSwitchKept::Current(key, Online::GameSwitchKept::Fingerprint(key, card, SaveDir()))) {
         INFO_LOG_FMT(BRAWLBACK, "game switch: no current snapshot of {}", key);
         return false;
@@ -143,6 +145,11 @@ bool SwitchTo(const std::string& key, const std::string& name, const std::string
 constexpr auto kMakeWait = std::chrono::seconds(50);   // (the card holds a reboot for 60 s at most)
 
 bool MadeThenSwitch(const std::string& key, const std::string& name, const std::string& card, const std::string& boot) {
+    if (!B::SwitchSupported()) {
+        INFO_LOG_FMT(BRAWLBACK, "game switch: no snapshot of {}: game switch snapshots are not supported on this platform",
+                     key);
+        return false;
+    }
     const auto start = std::chrono::steady_clock::now();
     Online::GameSwitchKept::BeginCard(name);   // (held until Switched or Failed below)
     B::SetAudioMuted(true);
