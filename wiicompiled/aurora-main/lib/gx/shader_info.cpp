@@ -433,6 +433,9 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     layout.postexRemap.fill(UniformMatrixLayout::kAbsent);
 
     const bool dynamicPnMtx = config.attrs[GX_VA_PNMTXIDX].attrType != GX_NONE;
+    // Per-vertex position matrix indices into rows 30..59 as well (GXState::pnMtxTexRows): both arrays hold all twenty
+    // slots, so `postex_mtx[in_pnmtxidx]` and `nrm_mtx[in_pnmtxidx]` stay in them.
+    const bool texRowPnMtx = dynamicPnMtx && config.pnMtxTexRows;
     bool dynamicTexMtx = false;
     std::bitset<MaxPostexMtx> literalSlots;
     for (size_t i = 0; i < info.sampledTexCoords.size(); ++i) {
@@ -488,11 +491,15 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       }
     }
     for (u32 slot = MaxPnMtx; slot < MaxPostexMtx; ++slot) {
-      if (!dynamicTexMtx && !literalSlots.test(slot)) {
+      if (!dynamicTexMtx && !texRowPnMtx && !literalSlots.test(slot)) {
         continue;
       }
       layout.postexRemap[slot] = layout.postexCount;
       pushPostex(static_cast<u8>(slot));
+      if (texRowPnMtx) {
+        // Every slot is pushed, so the normal array's compact indices line up with the position array's here too.
+        pushNrm(static_cast<u8>(slot));
+      }
     }
     // `postex_mtx[in_pnmtxidx]` and `nrm_mtx[in_pnmtxidx]` are emitted unconditionally, so neither array can ever be empty.
     info.uniformSize += sizeof(Mat3x4<float>) * (layout.postexCount + layout.nrmCount);
@@ -558,7 +565,7 @@ static u32 line_texcoord_mask() noexcept {
 namespace {
 // Largest possible staged prefix: scalar head (80) + line/point block (16) + projection matrix + every matrix the uncompacted layout can hold.
 constexpr size_t kStagedUniformBytes =
-    96 + sizeof(Mat4x4<float>) + sizeof(Mat3x4<float>) * (MaxPostexMtx + MaxPnMtx);
+    96 + sizeof(Mat4x4<float>) + sizeof(Mat3x4<float>) * (MaxPostexMtx + MaxPostexMtx);
 
 // The host viewport always receives the normalized GX depth window (render_pass_impl clamps to minDepth <= maxDepth).
 //
@@ -646,7 +653,8 @@ UniformRanges build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGrou
   for (u32 i = 0; i < layout.nrmCount; ++i) {
     const u32 slot = layout.nrmSlots[i] == UniformMatrixLayout::kCurrentPnMtx ? currentNrmSlot
                                                                              : layout.nrmSlots[i];
-    stage(&g_gxState.pnMtx[slot].nrm, sizeof(Mat3x4<float>));
+    stage(slot < MaxPnMtx ? &g_gxState.pnMtx[slot].nrm : &g_gxState.texRowNrmMtxs[slot - MaxPnMtx],
+          sizeof(Mat3x4<float>));
   }
   buf.append(staged.data(), stagedSize);
 

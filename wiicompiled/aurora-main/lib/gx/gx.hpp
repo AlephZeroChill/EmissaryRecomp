@@ -454,6 +454,18 @@ struct GXState {
   // Covers XF 0x00-0x5F: the scalar bank, viewport/projection, and the TexGen and post-transform registers that every material's display list re-emits.
   std::array<u32, 0x60> xfRegCache{};
   std::array<u64, 2> xfRegCacheValid{};
+  // XF matrix memory is one bank of 64 rows, and a vertex's position matrix index (PNMTXIDX) may name any row, also
+  // rows 30..59 that GX's API keeps for texture matrices (texMtxs holds them). Nintendo's tools give a skinned shape at
+  // most ten position matrices, rows 0..27, but a model made with other tools can load more into one shape's palette
+  // (REX's Sceptile: the down special's sprout loads 18, rows 0..51, bug report #551). Set while the last indexed
+  // position matrix load (GX_LOAD_INDX_A) into row 0 was followed by one into rows 30..59; g3d loads a skinned shape's
+  // palette from row 0 up, so the next shape's palette clears it. Draws with per-vertex indices then read the
+  // twenty-slot layout (ShaderConfig::pnMtxTexRows), the normal matrices of slots 10..19 from texRowNrmMtxs.
+  bool pnMtxTexRows = false;
+  // The normal matrices loaded for position matrices in rows 30..59: XF 0x45A..0x4B3, where normal matrix k of a
+  // palette goes (0x400 + 9 * k). The console's normal memory ends at 0x45F, so on it (and in Dolphin) these vertices
+  // light with other rows' normals; here they light with their own.
+  std::array<Mat3x4<float>, MaxTexMtx> texRowNrmMtxs{};
 
   [[nodiscard]] bool xfRegMatches(u32 reg, u32 val) const {
     return (xfRegCacheValid[reg >> 6] >> (reg & 63) & 1) != 0 && xfRegCache[reg] == val;
@@ -579,7 +591,10 @@ struct ShaderConfig {
   u8 dualTexEnabled : 1 = 0;
   u8 fogRangeAdjust : 1 = 0;
   u8 zFreeze : 1 = 0; // GX coplanar mode (genMode bit 19): depth comes from the reference plane
-  u8 pad1 : 3 = 0;
+  // Per-vertex position matrix indices may name XF rows 30..59 (GXState::pnMtxTexRows): the shader's matrix arrays
+  // then cover all twenty slots instead of the ten position slots.
+  u8 pnMtxTexRows : 1 = 0;
+  u8 pad1 : 2 = 0;
   u8 numTexGens = 0;
   u32 zTexture = 0; // bias[0:23], format[24:25], op[26:27]; 0 disables shader depth output.
   std::array<AttrConfig, MaxVtxAttr> attrs;
@@ -752,8 +767,8 @@ struct UniformMatrixLayout {
   std::array<u8, MaxPostexMtx> postexSlots{};
   // Absolute postex slot -> compact index (or kAbsent).
   std::array<u8, MaxPostexMtx> postexRemap{};
-  // Compact index -> absolute position slot (or kCurrentPnMtx).
-  std::array<u8, MaxPnMtx> nrmSlots{};
+  // Compact index -> absolute slot (or kCurrentPnMtx); slots 10..19 only with ShaderConfig::pnMtxTexRows.
+  std::array<u8, MaxPostexMtx> nrmSlots{};
   u8 postexCount = 0;
   u8 nrmCount = 0;
   // Position slots 0..MaxPnMtx-1 are uploaded 1:1 at compact indices 0..9, so `current_pnmtx` and any per-vertex index need no remapping.

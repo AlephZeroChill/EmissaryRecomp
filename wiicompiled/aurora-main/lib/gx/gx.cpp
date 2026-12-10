@@ -1966,6 +1966,7 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   config.shaderConfig.numTexGens = g_gxState.numTexGens;
   if (g_gxState.zFreeze) resolve_zfreeze_plane();
   config.shaderConfig.zFreeze = g_gxState.zFreeze && g_gxState.zFreezePlane.w() != 0.f;
+  config.shaderConfig.pnMtxTexRows = g_gxState.pnMtxTexRows && g_gxState.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
   if (g_gxState.zTextureOp != GX_ZT_DISABLE && !g_gxState.zCompLocBeforeTex) {
     config.shaderConfig.zTexture = (g_gxState.zTextureBias & 0x00FFFFFFu) |
                                     ((static_cast<u32>(g_gxState.zTextureFmt) & 0x3u) << 24) |

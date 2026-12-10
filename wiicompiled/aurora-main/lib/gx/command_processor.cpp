@@ -392,15 +392,15 @@ static bool copy_xf_data(u32 addr, const u8* data, u32 len, bool bigEndian) {
     }
     g_gxState.stateDirty = true;
     return true;
-  } else if (addr >= 0x400 && addr < 0x45A) {
-    // Normal matrices (0x400-0x459)
+  } else if (addr >= 0x400 && addr < 0x4B4) {
+    // Normal matrices (0x400-0x459), and from 0x45A those of position matrices in rows 30..59 (GXState::texRowNrmMtxs)
     u32 nrmBase = addr - 0x400;
     u32 mtxIdx = nrmBase / 9;
     u32 startOffset = nrmBase % 9;
     // We only support full writes to matrices
-    XF_REQUIRE(mtxIdx < MaxPnMtx, "XF: NrmMtx copy oob; mtxIdx={}", mtxIdx);
+    XF_REQUIRE(mtxIdx < MaxPostexMtx, "XF: NrmMtx copy oob; mtxIdx={}", mtxIdx);
     XF_REQUIRE(startOffset == 0 && len == 9, "XF: NrmMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    auto& mtx = g_gxState.pnMtx[mtxIdx].nrm;
+    auto& mtx = mtxIdx < MaxPnMtx ? g_gxState.pnMtx[mtxIdx].nrm : g_gxState.texRowNrmMtxs[mtxIdx - MaxPnMtx];
     f32* flat = reinterpret_cast<f32*>(&mtx);
     f32 words[9];  // len == 9: rows of 3 into the 3x4 rows
     read_f32_words<9>(words, data, bigEndian);
@@ -691,6 +691,15 @@ static void handle_load_indx(u8 opcode, u32 value, bool bigEndian) {
     return;
   }
   u8* srcData = ((u8*)array.data) + byteOffset;
+  if (arrayType == GX_POS_MTX_ARRAY) {
+    // A palette reaching the texture matrix rows (GXState::pnMtxTexRows): from its first load there until a palette
+    // starts again at row 0. Changing it changes the pipeline (ShaderConfig::pnMtxTexRows) and ends draw merging.
+    const bool texRows = dstAddr == 0 ? false : dstAddr >= 0x78 && dstAddr < 0xF0 ? true : g_gxState.pnMtxTexRows;
+    if (texRows != g_gxState.pnMtxTexRows) UNLIKELY {
+      g_gxState.pnMtxTexRows = texRows;
+      mark_pipeline_state_dirty();
+    }
+  }
   if (MergeSuspectsOn()) UNLIKELY {
     load_indx_merge_suspects(dstAddr, srcData, len, byteCount, bigEndian);
     return;
