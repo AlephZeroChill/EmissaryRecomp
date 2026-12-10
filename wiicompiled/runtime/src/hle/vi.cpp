@@ -1323,7 +1323,8 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace, bool atDisplayCo
                         "frames: %s at %u fps, frame latency %.2f ms (%llu frames, max since start %.2f), seal %.3f ms + "
                         "encode %.3f ms per game frame, process CPU %.2f ms per presented frame (%.1f presented/s), "
                         "predict held %llu of %llu draws, glide %llu draws in %llu frames (largest %.2f), rollback frames "
-                        "%llu, camera jolt frames %llu, dropped for a newer frame %llu\n",
+                        "%llu, camera jolt frames %llu, jumps held %llu draws, dropped for a newer frame "
+                        "%llu\n",
                         d.mode == AURORA_FRAME_INTERPOLATION_PREDICT ? "predict" : "interpolate", d.targetFps,
                         frames ? (d.frameLatencyNanos - last.frameLatencyNanos) / 1e6 / double(frames) : 0.0,
                         (unsigned long long)frames, d.frameLatencyMaxNanos / 1e6, (d.sealNanos - last.sealNanos) / 1e6 / n,
@@ -1334,6 +1335,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace, bool atDisplayCo
                         (unsigned long long)(d.glideFrames - last.glideFrames), d.glideLargest,
                         (unsigned long long)(d.discontinuousFrames - last.discontinuousFrames),
                         (unsigned long long)(d.joltFrames - last.joltFrames),
+                        (unsigned long long)(d.jumpHeld - last.jumpHeld),
                         (unsigned long long)(d.supersededJobs - last.supersededJobs));
                 last = d;
                 lastCpu100ns = cpu100ns;

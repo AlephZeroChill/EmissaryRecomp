@@ -330,6 +330,16 @@ constexpr float kPredictMaxLinearChange = 0.35f;
 // 2 = the screen's width or height. Gameplay motion starts from rest far slower than this.
 constexpr float kPredictRestScreenStep = 0.0002f;
 constexpr float kPredictMaxScreenJump = 0.06f;
+// Interpolate's jump (interpolate_jumps): over a tenth of the screen in one frame, and four times the last frame's step.
+// A hard-hit fighter flies a few hundredths of the screen a frame; a wrap or a respawn crosses most of it.
+constexpr float kInterpolateJumpScreenStep = 0.2f;
+constexpr float kInterpolateJumpRatio = 4.0f;
+std::atomic<uint64_t> s_diagJumpHeld{0};
+// AURORA_INTERPOLATE_JUMP_LOG=1: one line per held jump.
+const bool s_jumpLog = [] {
+  const char* v = std::getenv("AURORA_INTERPOLATE_JUMP_LOG");
+  return v != nullptr && std::strcmp(v, "0") != 0;
+}();
 // Glide (finalize_frame_interpolation): the overshoot undone over this fraction of a game frame; larger corrections snap.
 constexpr float kGlideFrames = 0.5f;
 constexpr float kGlideMax = 12.0f;
@@ -825,6 +835,20 @@ bool predict_jumps(const FrameTransformEntry& entry, const FrameTransformEntry* 
     return false;
   }
   return screen_step(*previous) <= kPredictRestScreenStep && screen_step(entry) > kPredictMaxScreenJump;
+}
+
+// Interpolate: whether the draw jumped this frame, so the in-between frames would draw it somewhere it never was: a
+// step on screen over kInterpolateJumpScreenStep and kInterpolateJumpRatio times its step last frame (or a draw that
+// stood still). Brawl Online's waiting room banner, whose text goes back past the right edge (127 units) once it has
+// scrolled off the left, and Yoshi's Island's birds, which stand still and then start a flight 170 units away: drawn
+// half way, they flashed in the middle of the screen for one inserted frame (bug report #561). A draw with no measured
+// step last frame (new, or not interpolated) is left alone, as Predict's predict_jumps leaves it.
+bool interpolate_jumps(const FrameTransformEntry& entry, const FrameTransformEntry* previous) noexcept {
+  if (previous == nullptr || !previous->stepped) {
+    return false;
+  }
+  const float step = screen_step(entry);
+  return step > kInterpolateJumpScreenStep && step > kInterpolateJumpRatio * screen_step(*previous);
 }
 
 // The translation step of a prepared pair (current - previous), in view space.
@@ -1704,6 +1728,102 @@ void finalize_frame_interpolation() noexcept {
       return palette < 0 ? draw : paletteDraws[unitOf(static_cast<uint32_t>(palette))];
     };
 
+    // One decision per coupled unit (unitKey): its members' pairs are pooled for the gates and the median step, and
+    // every member takes the unit's step, hold and glide, so the mesh's seams stay shut.
+    static std::vector<std::pair<size_t, size_t>> unitOrder;  // (unit key, draw)
+    unitOrder.clear();
+    for (size_t index = 0; index < s_currentFrameTransforms.size(); ++index) {
+      if (preparedTransformState[index] != 0) {
+        unitOrder.emplace_back(unitKey(index), index);
+      }
+    }
+    std::sort(unitOrder.begin(), unitOrder.end());
+
+    // Interpolate: the units that jumped (interpolate_jumps) keep this frame's pose in the inserted frames. Each unit's
+    // step is measured here as Predict measures it below, so the next frame can tell a jump from motion that goes on.
+    std::vector<uint8_t> interpolateHold;
+    if (!predicts) {
+      interpolateHold.assign(s_currentFrameTransforms.size(), 0);
+      std::array<std::vector<float>, 3> steps;
+      std::vector<float> depths;
+      uint64_t held = 0;
+      for (size_t unitStart = 0; unitStart < unitOrder.size();) {
+        size_t unitEnd = unitStart + 1;
+        while (unitEnd < unitOrder.size() && unitOrder[unitEnd].first == unitOrder[unitStart].first) {
+          ++unitEnd;
+        }
+        const size_t first = unitStart, members = unitEnd - unitStart;
+        unitStart = unitEnd;
+        for (auto& v : steps) v.clear();
+        depths.clear();
+        // A unit with a pair the interpolator rejects (or none) shows its own pose in the inserted frames anyway.
+        bool whole = true;
+        const auto addPair = [&](size_t offset) {
+          if (offset == kNoPreparedPair || !preparedPairs[offset].valid) {
+            whole = false;
+            return;
+          }
+          const auto step = pair_step(preparedPairs[offset]);
+          for (size_t c = 0; c < 3; ++c) steps[c].push_back(step[c]);
+          depths.push_back(preparedPairs[offset].current.m2.w());
+        };
+        for (size_t k = 0; k < members && whole; ++k) {
+          const size_t draw = unitOrder[first + k].second;
+          const auto& entry = s_currentFrameTransforms[draw];
+          const auto& prepared = preparedTransforms[draw];
+          if (entry.transform.indexedMatrices) {
+            if (!prepared.indexedValid) {
+              whole = false;
+            } else {
+              for (size_t slot = 0; slot < MaxPnMtx && whole; ++slot) {
+                if ((entry.transform.usedMatrixMask & (1u << slot)) != 0) addPair(prepared.indexedPairOffsets[slot]);
+              }
+            }
+          } else {
+            addPair(prepared.nonIndexedPairOffset);
+          }
+        }
+        if (!whole || steps[0].empty()) {
+          continue;
+        }
+        std::array<float, 3> velocity{};
+        for (size_t c = 0; c < 3; ++c) {
+          auto& v = steps[c];
+          std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+          velocity[c] = v[v.size() / 2];
+        }
+        std::nth_element(depths.begin(), depths.begin() + static_cast<std::ptrdiff_t>(depths.size() / 2), depths.end());
+        const float depth = depths[depths.size() / 2];
+        bool jumps = false;
+        for (size_t k = 0; k < members; ++k) {
+          const size_t draw = unitOrder[first + k].second;
+          auto& entry = s_currentFrameTransforms[draw];
+          entry.velocity = velocity;
+          entry.depth = depth;
+          entry.stepped = true;
+          const size_t previousIndex = currentToPrevious[draw];
+          const FrameTransformEntry* previous =
+              previousIndex < s_previousFrameTransforms.size() ? &s_previousFrameTransforms[previousIndex] : nullptr;
+          if (interpolate_jumps(entry, previous)) {
+            jumps = true;
+            if (s_jumpLog) {
+              Log.info("interpolate: jump held, unit of {} draws: screen step {:.4f} after {:.4f}, step ({:.2f}, "
+                       "{:.2f}, {:.2f}) at depth {:.1f}",
+                       members, screen_step(entry), screen_step(*previous), velocity[0], velocity[1], velocity[2],
+                       depth);
+            }
+          }
+        }
+        if (jumps) {
+          for (size_t k = 0; k < members; ++k) {
+            interpolateHold[unitOrder[first + k].second] = 1;
+          }
+          held += members;
+        }
+      }
+      s_diagJumpHeld.fetch_add(held, std::memory_order_relaxed);
+    }
+
     // Predict: which draws carry their motion forward, their step, and the glide back from what the previous frame
     // showed ahead of the game.
     std::vector<uint8_t> predictHold;
@@ -1716,16 +1836,6 @@ void finalize_frame_interpolation() noexcept {
       uint64_t held = 0, predicted = 0, glided = 0;
       uint32_t moving = 0, reversed = 0;
       float largest = 0.0f;
-      // One decision per coupled unit (unitKey): its members' pairs are pooled for the hold gates and the median
-      // step, and every member takes the unit's step, hold and glide, so the mesh's seams stay shut.
-      static std::vector<std::pair<size_t, size_t>> unitOrder;  // (unit key, draw)
-      unitOrder.clear();
-      for (size_t index = 0; index < s_currentFrameTransforms.size(); ++index) {
-        if (preparedTransformState[index] != 0) {
-          unitOrder.emplace_back(unitKey(index), index);
-        }
-      }
-      std::sort(unitOrder.begin(), unitOrder.end());
       for (size_t unitStart = 0; unitStart < unitOrder.size();) {
         size_t unitEnd = unitStart + 1;
         while (unitEnd < unitOrder.size() && unitOrder[unitEnd].first == unitOrder[unitStart].first) {
@@ -1954,7 +2064,7 @@ void finalize_frame_interpolation() noexcept {
         }
         return;
       }
-      if (task.indexedMatrices && !prepared.indexedValid) {
+      if ((task.indexedMatrices && !prepared.indexedValid) || interpolateHold[task.currentTransformIndex] != 0) {
         return;
       }
       // The projection comes from whichever previous entry supplied the transforms, which
@@ -2043,6 +2153,7 @@ void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& di
   }
   diagnostics.discontinuousFrames = s_diagDiscontinuousFrames.load(std::memory_order_relaxed);
   diagnostics.joltFrames = s_diagJoltFrames.load(std::memory_order_relaxed);
+  diagnostics.jumpHeld = s_diagJumpHeld.load(std::memory_order_relaxed);
   diagnostics.sealNanos = s_diagSealNanos.load(std::memory_order_relaxed);
 }
 
