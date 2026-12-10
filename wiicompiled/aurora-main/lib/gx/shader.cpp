@@ -1729,6 +1729,11 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
       vtxXfrAttrs += fmt::format("\n    vec3 tc{0}_proj = tc{0}_tmp;", i);
     } else {
       u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
+      if (info.compactPTTexMtx) {
+        // The array holds the used post matrices in slot order (build_uniform).
+        postMtxIdx = static_cast<u32>(
+            (info.usesPTTexMtx & std::bitset<MaxPTTexMtx>((u64{1} << postMtxIdx) - 1)).count());
+      }
       vtxXfrAttrs +=
           fmt::format("\n    vec3 tc{0}_proj = vec4(tc{0}_tmp.xyz, 1.0) * ubuf.postmtx[{1}];", i, postMtxIdx);
     }
@@ -2024,7 +2029,8 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
   }
 
   if (info.usesPTTexMtx.any())
-    uniBufAttrs += fmt::format("\n  mat3x4 postmtx[{}];", MaxPTTexMtx);
+    uniBufAttrs += fmt::format("\n  mat3x4 postmtx[{}];",
+                               info.compactPTTexMtx ? info.usesPTTexMtx.count() : size_t{MaxPTTexMtx});
   if (info.usesFog) {
     structs +=
         "struct Fog {\n"

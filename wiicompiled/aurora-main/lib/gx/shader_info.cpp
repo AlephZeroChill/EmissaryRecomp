@@ -517,6 +517,23 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     info.zFreeze = true;
     info.uniformSize += sizeof(Vec4<float>);
   }
+  // A skinned shape with matrices in XF rows 30..59 (pnMtxTexRows: 20 position and 20 normal matrices) that is also
+  // lit and has a dual-texture post matrix can pass the cap with all 20 post matrices in the block: 3936 bytes in a
+  // REX Raturdays match (bug report #579), and the cap is a fatal error. Such a shader gets only the post matrices its
+  // texgens name. Every shader that fits keeps the whole array, so its code and its cached pipelines stay as they were.
+  if (info.uniformSize > MaxUniformSize && info.usesPTTexMtx.any()) {
+    info.compactPTTexMtx = true;
+    info.uniformSize -= sizeof(Mat3x4<float>) * (MaxPTTexMtx - info.usesPTTexMtx.count());
+  }
+  // The largest block a compacted shader can have: head, line block, TEV registers, lights, channel colors, konst
+  // colors, one post matrix per texgen, both full matrix arrays, fog, indirect matrices, texcoord scales, texture
+  // sizes, z-freeze plane.
+  static_assert(144 + 16 + MaxTevRegs * sizeof(Vec4<float>) + 16 + sizeof(Light) * GX::MaxLights +
+                    MaxColorChannels * 2 * sizeof(Vec4<float>) + MaxKColors * sizeof(Vec4<float>) +
+                    MaxTexCoord * sizeof(Mat3x4<float>) + 2 * MaxPostexMtx * sizeof(Mat3x4<float>) + sizeof(Fog) +
+                    MaxIndTexMtxs * 2 * sizeof(Vec4<s32>) + MaxTexCoord * sizeof(Vec4<float>) +
+                    MaxTextures * sizeof(Vec4<float>) + sizeof(Vec4<float>) <=
+                MaxUniformSize);
   info.uniformSize = gfx::align_uniform(info.uniformSize);
   if (info.uniformSize > MaxUniformSize) {
     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
@@ -707,7 +724,9 @@ UniformRanges build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGrou
   }
   if (info.usesPTTexMtx.any()) {
     for (int i = 0; i < info.usesPTTexMtx.size(); ++i) {
-      buf.append(g_gxState.ptTexMtxs[i]);
+      if (!info.compactPTTexMtx || info.usesPTTexMtx.test(i)) {
+        buf.append(g_gxState.ptTexMtxs[i]);
+      }
     }
   }
   if (info.usesFog) {

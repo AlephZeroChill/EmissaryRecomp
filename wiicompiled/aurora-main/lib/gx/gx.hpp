@@ -796,6 +796,9 @@ struct ShaderInfo {
   bool lightingEnabled : 1 = false;
   bool zFreeze : 1 = false;
   u8 lineMode : 2 = 0;
+  // `postmtx` holds only the post matrices in usesPTTexMtx, in slot order, instead of all MaxPTTexMtx; set only for a
+  // shader whose full array would pass MaxUniformSize (see build_shader_info).
+  bool compactPTTexMtx : 1 = false;
 };
 struct BindGroupRanges {
   std::array<gfx::Range, MaxIndexAttr> vaRanges{};
